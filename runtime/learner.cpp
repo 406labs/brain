@@ -4,11 +4,13 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QLockFile>
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #ifdef Q_OS_MACOS
+#include <cerrno>
 #include <unistd.h>
 #endif
 
@@ -307,7 +309,58 @@ QJsonObject claudeResult(const QByteArray &output, bool importing)
     return result;
 }
 
-Outcome scheduleLearning(bool enabled, QString agent)
+Outcome installScheduler(const QString &path, const QByteArray &bytes, bool loaded,
+                         const std::function<bool(bool)> &setLoaded, const FinishSetup &finish)
+{
+    QFile previous(path);
+    const bool existed = previous.exists();
+    if (QFileInfo(path).isSymLink() || (loaded && !existed) || (existed && !previous.open(QIODevice::ReadOnly)))
+        return Outcome::error("Cannot preserve the existing Brain scheduler.");
+    const auto old = existed ? previous.readAll() : QByteArray();
+    if (previous.error() != QFile::NoError)
+        return Outcome::error("Cannot read the existing Brain scheduler.");
+    previous.close();
+    const bool changed = !existed || old != bytes;
+    auto complete = [&] { return finish ? finish() : Outcome::success(); };
+    // A normal retry must not re-register a healthy login item.
+    if (loaded && !changed)
+        return complete();
+    auto restore = [&] {
+        if (!changed)
+            return true;
+        QFile current(path);
+        if (QFileInfo(path).isSymLink() || !current.open(QIODevice::ReadOnly) || current.readAll() != bytes)
+            return false;
+        current.close();
+        if (!existed)
+            return QFile::remove(path);
+        QSaveFile file(path);
+        return file.open(QIODevice::WriteOnly) && file.write(old) == old.size() && file.commit();
+    };
+    // Stage before stopping. Publish after unload so an interrupted retry
+    // can't mistake old running code plus a new file for a completed install.
+    QSaveFile staged(path);
+    if (changed && (!staged.open(QIODevice::WriteOnly) || staged.write(bytes) != bytes.size()))
+        return Outcome::error("Could not write the Brain scheduler.");
+    if (loaded && !setLoaded(false))
+        return Outcome::error("Could not unload the Brain scheduler.");
+    if (changed && !staged.commit()) {
+        if (loaded && !setLoaded(true))
+            return Outcome::error("Could not restart the prior scheduler. Check Login Items.");
+        return Outcome::error("Could not write the Brain scheduler.");
+    }
+    const bool started = setLoaded(true);
+    const auto result = started ? complete() : Outcome::error("Could not start learning. Check Login Items.");
+    if (result)
+        return result;
+    const bool stopped = !started || setLoaded(false);
+    const bool restored = restore();
+    if (!stopped || !restored || (loaded && !setLoaded(true)))
+        return Outcome::error(result.message() + " Could not restore the prior scheduler. Check Login Items.");
+    return result;
+}
+
+Outcome scheduleLearning(bool enabled, QString agent, const FinishSetup &finish)
 {
 #ifdef Q_OS_MACOS
     if (qEnvironmentVariableIsSet("BRAIN_DATA_DIR"))
@@ -319,15 +372,32 @@ Outcome scheduleLearning(bool enabled, QString agent)
     auto domain = QString("gui/%1").arg(getuid());
     QString folder = QDir::homePath() + "/Library/LaunchAgents";
     auto path = folder + "/" + label + ".plist";
+    if (!QDir().mkpath(folder))
+        return Outcome::error("Cannot create the LaunchAgents folder");
+    QLockFile lock(path + ".brain-lock");
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock())
+        return Outcome::busy("Learning setup is already running.");
     if (QFileInfo(path).isSymLink())
         return Outcome::error("Unexpected scheduler link");
-    auto command = [](QStringList args) {
+    auto command = [](QStringList args) -> int {
         QProcess p;
         p.start("/bin/launchctl", args);
-        return p.waitForFinished(5000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+        if (!p.waitForFinished(5000) || p.exitStatus() != QProcess::NormalExit)
+            return -1;
+        return p.exitCode();
+    };
+    const auto status = command({"print", domain + "/" + label});
+    // launchctl returns ESRCH or a missing-service error for an unregistered job.
+    if (status != 0 && status != ESRCH && status != 113)
+        return Outcome::error("Could not check the Brain scheduler. Check Login Items.");
+    const bool loaded = status == 0;
+    auto setLoaded = [&](bool start) {
+        return start ? command({"bootstrap", domain, path}) == 0
+                     : command({"bootout", domain + "/" + label}) == 0;
     };
     if (!enabled) {
-        if (command({"print", domain + "/" + label}) && !command({"bootout", domain + "/" + label}))
+        if (loaded && !setLoaded(false))
             return Outcome::error("Could not unload the Brain scheduler");
         if (QFile::exists(path) && !QFile::remove(path))
             return Outcome::error("Could not remove the Brain scheduler");
@@ -336,8 +406,6 @@ Outcome scheduleLearning(bool enabled, QString agent)
     if (executable(spec->protocol).isEmpty())
         return Outcome::error("Install the " + spec->name + " CLI and sign in first.");
     auto cli = QCoreApplication::applicationFilePath();
-    if (!QDir().mkpath(folder))
-        return Outcome::error("Cannot create the LaunchAgents folder");
     auto bytes = QString(R"(<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>%2</string>
@@ -348,17 +416,9 @@ Outcome scheduleLearning(bool enabled, QString agent)
 </dict></plist>)")
                      .arg(cli.toHtmlEscaped(), label, agent)
                      .toUtf8();
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-        return Outcome::error("Could not write the Brain scheduler");
-    if (command({"print", domain + "/" + label}))
-        command({"bootout", domain + "/" + label});
-    if (!command({"bootstrap", domain, path})) {
-        QFile::remove(path);
-        return Outcome::error("Could not start learning. Check Login Items in System Settings.");
-    }
-    return {};
+    return installScheduler(path, bytes, loaded, setLoaded, finish);
 #else
+    Q_UNUSED(finish)
     Q_UNUSED(enabled)
     Q_UNUSED(agent)
     return Outcome::error("Schedule brain learning run with your system scheduler.");

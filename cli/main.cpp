@@ -399,13 +399,10 @@ QJsonValue run(QString cmd, Args &a)
             }
             if (spec->checkSubscription && extractorFor(*spec).quota().blocked)
                 throw Outcome::error("Sign in with a " + spec->name + " subscription first.");
-            check(scheduleLearning(true, agent));
-            auto install = configureHooks(agent, true, false, true);
-            if (!install) {
-                (void)scheduleLearning(false, agent);
-                throw install.outcome();
-            }
-            check(learning.configure("enable"));
+            check(scheduleLearning(true, agent, [&] {
+                auto install = configureHooks(agent, true, false, true, [&] { return learning.configure("enable"); });
+                return install.outcome();
+            }));
         } else if (QStringList{"pause", "resume", "disable", "routine", "auto", "review",
                                "auto-on", "recall-on", "recall-off"}.contains(op)) {
             check(learning.configure(op));

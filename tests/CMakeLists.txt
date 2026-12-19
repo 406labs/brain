@@ -27,6 +27,8 @@ brain_add_test(tst_backup)
 brain_add_test(tst_export)
 brain_add_test(tst_reconcile)
 brain_add_test(tst_learning brain-runtime)
+brain_add_test(tst_integration brain-runtime)
+target_sources(tst_integration PRIVATE ../cli/integration.cpp)
 target_compile_definitions(tst_learning PRIVATE CLI_PATH="$<TARGET_FILE:brain>")
 add_dependencies(tst_learning brain)
 

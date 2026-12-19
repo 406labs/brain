@@ -82,7 +82,8 @@ void addContext(Learning &learner, const QJsonObject &payload, QJsonObject &stat
 
 const QStringList events{"SessionStart", "UserPromptSubmit"};
 } // namespace
-Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool learning)
+Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool learning,
+                                   const std::function<Outcome()> &finish)
 {
     const auto spec = providerFor(agent);
     if (!spec)
@@ -110,18 +111,19 @@ Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool l
             return Outcome::error("Invalid event configuration");
         auto groups = hooks.value(event).toArray();
         auto group = entry(agent, event);
-        int found = -1;
-        for (qsizetype i = 0; i < groups.size(); ++i)
-            if (groups.at(i) == group)
-                found = i;
-        if (found >= 0)
+        const bool found = groups.contains(group);
+        if (found)
             ++count;
-        if (install == (found >= 0))
+        if (install == found)
             continue;
         if (install)
             groups.append(group);
-        else
-            groups.removeAt(found);
+        else {
+            // Config merges can leave multiple identical registrations.
+            for (qsizetype i = groups.size(); i > 0; --i)
+                if (groups.at(i - 1) == group)
+                    groups.removeAt(i - 1);
+        }
         if (groups.isEmpty())
             hooks.remove(event);
         else
@@ -139,7 +141,7 @@ Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool l
                        {"notice", "Recalled data goes to your agent provider. Shell permissions unchanged."}};
     if (!spec->trustHint.isEmpty())
         report["trust"] = spec->trustHint + " Trust is not verified by Brain.";
-    if (dry || delta.isEmpty())
+    if (dry || (delta.isEmpty() && !finish))
         return report;
     auto dir = QFileInfo(path).absolutePath();
     auto ready = Paths::ensureDir(dir);
@@ -151,6 +153,12 @@ Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool l
     if (file.exists() != exists || (exists && (!file.open(QIODevice::ReadOnly) || file.readAll() != old)))
         return Outcome::conflict("Configuration changed, retry");
     file.close();
+    if (delta.isEmpty()) {
+        const auto result = finish();
+        if (!result)
+            return result;
+        return report;
+    }
     QString backup = path + ".brain-" + QUuid::createUuid().toString(QUuid::Id128) + ".bak";
     if (exists) {
         if (!save(backup, old))
@@ -160,8 +168,9 @@ Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool l
     // Recover original formatting only if the effective config is unchanged.
     auto updated = QJsonDocument(root).toJson();
     auto marker = path + ".brain-original";
+    const bool newMarker = install && !QFile::exists(marker);
     if (install) {
-        if (!QFile::exists(marker) && !save(marker, exists ? old : QByteArray()))
+        if (newMarker && !save(marker, exists ? old : QByteArray()))
             return Outcome::error("Cannot save original configuration");
     } else {
         QFile original(marker);
@@ -180,8 +189,25 @@ Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool l
         }
     }
     auto permissions = exists ? QFile::permissions(path) : QFile::ReadOwner | QFile::WriteOwner;
-    if (!save(path, updated, permissions))
+    if (!save(path, updated, permissions)) {
+        if (newMarker)
+            QFile::remove(marker);
         return Outcome::error("Cannot write settings");
+    }
+    if (install && finish) {
+        const auto result = finish();
+        if (!result) {
+            // External editors do not take our lock. Never overwrite a later edit.
+            const bool unchanged = !QFileInfo(path).isSymLink() && file.open(QIODevice::ReadOnly)
+                                   && file.readAll() == updated;
+            file.close();
+            if (!unchanged || !(exists ? save(path, old, permissions) : QFile::remove(path)))
+                return Outcome::error(result.message() + " Check the hook settings. Automatic restore failed.");
+            if (newMarker)
+                QFile::remove(marker);
+            return result;
+        }
+    }
     if (!install)
         QFile::remove(marker);
     report["registered"] = install;

@@ -308,6 +308,17 @@ class CliTest : public QObject
                 QVERIFY(!f.readAll().contains("Stop"));
                 f.close();
             }
+            // A config merge may have duplicated an entire Brain group.
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            auto root = QJsonDocument::fromJson(f.readAll()).object();
+            f.close();
+            auto hooks = root["hooks"].toObject();
+            auto groups = hooks["SessionStart"].toArray();
+            QCOMPARE(groups.size(), 2);
+            groups.append(groups.last().toObject());
+            hooks["SessionStart"] = groups;
+            root["hooks"] = hooks;
+            write(path, QJsonDocument(root).toJson());
             json({"uninstall", "--agent", agent});
             QCOMPARE(QFile::permissions(path), permissions);
             QVERIFY(f.open(QIODevice::ReadOnly));
