@@ -1732,7 +1732,24 @@ class WindowTest : public QObject
         auto saved=w.review(true);
         QCOMPARE(saved.size(),1);
         QVERIFY(saved.first().toMap()["autoSaved"].toBool());
+        QVERIFY(saved.first().toMap()["canUndoSave"].toBool());
         const auto savedId=saved.first().toMap()["id"].toString();
+        Document file;
+        file.name = "shelf.txt";
+        file.bytes = "notes";
+        file.digest = "example";
+        MemoryFields fields;
+        fields.body = fact;
+        fields.sensitivity = Sensitivity::Normal;
+        Documents documents(f.db);
+        VERIFY_OK(documents.save(savedId, 1, fields, {}, {file}));
+        QVERIFY(!w.review(true).first().toMap()["canUndoSave"].toBool());
+        QVERIFY(!w.apply("undoSave", savedId, 1, {}));
+        QCOMPARE(f.store->get(savedId)->status, MemoryStatus::Active);
+        auto files = documents.list(savedId);
+        VERIFY_OK(files);
+        QCOMPARE(files->size(), 1);
+        VERIFY_OK(documents.save(savedId, 1, fields, {{files->first().id, file.name}}, {}));
         for (QString text:{"Morning routines","The kitchen window faces east.","The garden is next to the kitchen.","Always water the herbs before breakfast."}) {
             auto p=addRequest(text,"project/garden");
             p.fields.sensitivity=Sensitivity::Private;

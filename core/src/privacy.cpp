@@ -125,6 +125,7 @@ Result<QJsonObject> classifyImports(Database &db, bool dryRun, bool undo)
     Store store(db);
     MemoryFilter filter;
     filter.status = MemoryStatus::Active;
+    filter.withoutDocuments = undo;
     auto notes = store.list(filter);
     if (!notes)
         return notes.outcome();

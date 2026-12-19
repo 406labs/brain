@@ -6,6 +6,14 @@
 #include <cmath>
 
 namespace brain {
+Result<bool> Documents::hasFiles(const QString &memoryId)
+{
+    auto q = db.prepare("SELECT EXISTS(SELECT 1 FROM documents WHERE memory_id=?)");
+    if (!q.bind(1, memoryId).next())
+        return q.outcome();
+    return q.intValue(0) != 0;
+}
+
 Result<QList<Document>> Documents::list(const QString &memoryId)
 {
     auto q = db.prepare("SELECT d.id,t.name,d.digest,length(d.bytes),length(t.content)>0,d.partial "

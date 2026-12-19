@@ -9,6 +9,7 @@
 #include <QUuid>
 #include <brain/area.h>
 #include <brain/backup.h>
+#include <brain/documents.h>
 #include <brain/imports.h>
 #include <brain/privacy.h>
 #include <brain/reconcile.h>
@@ -260,7 +261,11 @@ Result<QJsonObject> undoImport(Database &db, QString id)
             const auto untouched = onlyPrivacyChanges(store, *m);
             if (!untouched)
                 return untouched.outcome();
-            if (!*untouched || m->importBatchId != id)
+            // File-only edits leave the text revision unchanged.
+            auto files = Documents(db).hasFiles(m->id);
+            if (!files)
+                return files.outcome();
+            if (!*untouched || m->importBatchId != id || *files)
                 return Outcome::conflict("An imported memory changed. Nothing was rolled back.");
             auto archived = store.archive(m->id, m->rev, Actor::user(), "Import rollback");
             if (!archived)

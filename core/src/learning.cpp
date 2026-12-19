@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <brain/area.h>
+#include <brain/documents.h>
 #include <brain/learning.h>
 #include <brain/paths.h>
 #include <brain/privacy.h>
@@ -65,13 +66,20 @@ QString safeProject(QString folder)
         return "Personal";
     return name;
 }
+
+constexpr int questionLimit = 1500;
+constexpr int answerLimit = 2000;
+
 // A verbatim substring can still reverse the claim by dropping a qualifier or negation.
-bool hasClaim(const QString &source, const QString &body)
+bool hasClaim(const QString &source, const QString &body, int limit)
 {
     static const QRegularExpression boundary(R"((?<=[.!?])\s+|\n+)");
     if (body.endsWith('?') || body.startsWith(QStringLiteral("¿")))
         return false;
-    const auto sentences = source.split(boundary, Qt::SkipEmptyParts);
+    auto sentences = source.split(boundary, Qt::SkipEmptyParts);
+    // At the capture limit the final sentence may be missing a qualification.
+    if (source.size() >= limit && !sentences.isEmpty())
+        sentences.removeLast();
     for (const auto &sentence : sentences)
         if (sentence.trimmed() == body)
             return true;
@@ -142,6 +150,30 @@ Outcome Learning::configure(QString op)
         return tx.commit();
     }
     return Outcome::error("Unknown learning setting");
+}
+
+Result<Memory> Learning::undoSave(Database &db, const QString &id)
+{
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    auto saved = db.prepare("SELECT 1 FROM proposals WHERE status='accepted' AND action='add' "
+                            "AND decided_reason='auto-saved' AND result_memory_id=? LIMIT 1");
+    if (!saved.bind(1, id).next()) {
+        BRAIN_TRY(saved.outcome());
+        return Outcome::conflict("This memory was not automatically saved.");
+    }
+    saved.reset();
+    // A second window may have attached files since Activity was opened.
+    const auto files = Documents(db).hasFiles(id);
+    if (!files)
+        return files.outcome();
+    if (*files)
+        return Outcome::conflict("This memory now has files. Open it to archive it.");
+    auto archived = Store(db).archive(id, 1, Actor::user(), "Undo auto-save");
+    if (!archived)
+        return archived.outcome();
+    BRAIN_TRY(tx.commit());
+    return archived;
 }
 
 Outcome Learning::setBrainPaused(Database &db, bool paused)
@@ -279,7 +311,7 @@ Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now)
         if (!q.bind(1, session)
                  .bind(2, turn)
                  .bind(3, project)
-                 .bind(4, text.left(1500))
+                 .bind(4, text.left(questionLimit))
                  .bind(5, now)
                  .bind(6, agent)
                  .run())
@@ -290,7 +322,7 @@ Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now)
         const auto folder = p["cwd"].toString();
         const auto former = project.startsWith(unverified) && !QDir(folder).exists()
                                 ? project.mid(unverified.size()) : QString();
-        if (!q.bind(1, text.left(2000)).bind(2, now).bind(3, session).bind(4, turn).bind(5, agent)
+        if (!q.bind(1, text.left(answerLimit)).bind(2, now).bind(3, session).bind(4, turn).bind(5, agent)
                  .bind(6, project).bind(7, folder.isEmpty() ? QStringLiteral("") : folder)
                  .bind(8, former).run())
             return q.outcome();
@@ -683,7 +715,8 @@ Outcome Learning::process(Extractor provider, qint64 now)
                 const auto question = turn.toObject()["question"].toString();
                 quoted |= question == body;
                 if (*kind != Kind::Preference && quote == body)
-                    supported |= hasClaim(question, body) || hasClaim(turn.toObject()["reply"].toString(), body);
+                    supported |= hasClaim(question, body, questionLimit) ||
+                                 hasClaim(turn.toObject()["reply"].toString(), body, answerLimit);
             }
             supported =
                 supported && quote.size() >= 15 && quote.size() <= 240 && !looksLikeInstruction(quote);

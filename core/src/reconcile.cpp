@@ -407,7 +407,8 @@ Result<QByteArray> maintenanceKey(Database &db, const Clock &clock)
     // comparison when its inputs change or the hourly freshness check is due.
     auto rows = db.prepare(
         "SELECT 'm',id,rev FROM memories WHERE status='active' AND sensitivity!='sealed' "
-        "UNION ALL SELECT 'p',id,content_hash FROM proposals WHERE status='pending' AND action='add' "
+        "UNION ALL SELECT 'p',id,content_hash FROM proposals WHERE status='pending' "
+        "UNION ALL SELECT DISTINCT 'd',memory_id,0 FROM documents "
         "UNION ALL SELECT 's',key,value FROM settings WHERE key='model' OR key LIKE 'compared/%' "
         "UNION ALL SELECT 'e',memory_id,content_hash FROM embeddings WHERE "
         "model_id=(SELECT value||'-q8-v1' FROM settings WHERE key='model') ORDER BY 1,2");
@@ -432,6 +433,15 @@ Result<Reconciliation> reconcile(Database &db, const QString &focus, const Memor
     auto pending = store.proposals();
     if (!pending)
         return pending.outcome();
+    // Text revisions and hashes don't cover attachments or pending changes.
+    QSet<QString> protectedIds;
+    auto documents = db.prepare("SELECT DISTINCT memory_id FROM documents");
+    while (documents.next())
+        protectedIds.insert(documents.text(0));
+    BRAIN_TRY(documents.outcome());
+    for (const auto &p : *pending)
+        if (p.targetId)
+            protectedIds.insert(*p.targetId);
     QHash<QString, QString> accepted, folders;
     auto ids =
         db.prepare("SELECT result_memory_id,id FROM proposals WHERE status='accepted' AND action='add'");
@@ -543,7 +553,8 @@ Result<Reconciliation> reconcile(Database &db, const QString &focus, const Memor
                     }
                 }
             }
-            const bool exact = a.body == b.body && a.title == b.title && sameScope(a, b);
+            const bool exact = a.body == b.body && a.title == b.title && sameScope(a, b)
+                               && !protectedIds.contains(a.id) && !protectedIds.contains(b.id);
             // Never automatically discard a manually written or revised note.
             QString extra;
             if (exact && b.automatic && !redundant.contains(a.id))

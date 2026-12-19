@@ -1,4 +1,5 @@
 #include "testsupport.h"
+#include <brain/documents.h>
 #include <brain/learning.h>
 #include <brain/reconcile.h>
 using namespace brain;
@@ -191,6 +192,39 @@ class ReconcileTest : public QObject
             VERIFY_OK(f.store->restore(id, theUser(), 2));
         }
         QCOMPARE(*maintainLibrary(f.db, f.clock), 0);
+    }
+    void fileAndProposalProtection()
+    {
+        for (int scenario : {0, 1, 2}) {
+            TestStore f;
+            auto a = add(f, "codex", early);
+            VERIFY_OK(a);
+            auto existing = f.store->accept(a->id, theUser());
+            VERIFY_OK(existing);
+            auto manual = f.store->create(a->fields, theUser());
+            VERIFY_OK(manual);
+            auto id = existing->memory.id;
+            auto before = maintenanceKey(f.db, f.clock);
+            VERIFY_OK(before);
+            if (scenario == 2) {
+                ProposalRequest edit;
+                edit.action = ProposalAction::Update;
+                edit.targetId = id;
+                edit.fields.body = late;
+                VERIFY_OK(f.store->propose(edit, Actor::forAgent("claude")));
+            } else {
+                Document file;
+                file.name = "hours.txt";
+                file.bytes = "schedule";
+                file.digest = "example";
+                VERIFY_OK(Documents(f.db).save(scenario ? manual->id : id, 1, a->fields, {}, {file}));
+            }
+            auto result = reconcileLibrary(f.db, false);
+            VERIFY_OK(result);
+            QCOMPARE(result->value("removed").toInt(), 0);
+            QCOMPARE(f.store->get(id)->status, MemoryStatus::Active);
+            QVERIFY(*maintenanceKey(f.db, f.clock) != *before);
+        }
     }
     void retrospective()
     {

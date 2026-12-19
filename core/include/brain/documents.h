@@ -26,6 +26,7 @@ class Documents {
     Database &db;
 public:
     explicit Documents(Database &database) : db(database) {}
+    Result<bool> hasFiles(const QString &memoryId);
     Result<QList<Document>> list(const QString &memoryId);
     Result<QByteArray> bytes(const QString &memoryId, qint64 id);
     Result<QString> text(const QString &memoryId, qint64 id);

@@ -387,7 +387,7 @@ ApplicationWindow {
         }, dismiss, warning);
     }
     function undoSave(id) {
-        if (brain.apply("archive", id, 1, {})) {
+        if (brain.apply("undoSave", id, 1, {})) {
             toastText.text = "Moved to Archive. You can restore it there.";
             toast.open();
             refresh("", true);
@@ -1757,7 +1757,7 @@ ApplicationWindow {
                             }
                         }
                         Txt {
-                            text: reviewMode === 2 ? "Imported headings, keywords and references. Dismiss any you don’t need." : savedView ? (session.items.some(m => m.autoSaved && m.rev === 1) ? "Undo save moves just that note to Archive." : "These memories are in your library.") : "Agents can’t use suggestions unless you save them."
+                            text: reviewMode === 2 ? "Imported headings, keywords and references. Dismiss any you don’t need." : savedView ? (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.") : "Agents can’t use suggestions unless you save them."
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
                             color: muted
@@ -1845,7 +1845,7 @@ ApplicationWindow {
                                     }
                                     Btn {
                                         objectName: "undoAutoSave"
-                                        visible: savedView && !!suggestion.m.autoSaved && suggestion.m.rev === 1
+                                        visible: savedView && !!suggestion.m.canUndoSave
                                         text: "Undo save"
                                         onClicked: undoSave(suggestion.m.id)
                                     }

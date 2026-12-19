@@ -578,6 +578,10 @@ class Window : public QObject
                 if (note->area.startsWith("project/") && (folderGroup || batch.startsWith("learn_")))
                     project = memoryProject(note->area, agent, QDir::fromNativeSeparators(note->sourceRef.value_or("")), importFolders);
                 m["autoSaved"] = p.decidedReason == "auto-saved" && p.action == ProposalAction::Add;
+                if (m["autoSaved"].toBool() && note->rev == 1) {
+                    const auto files = Documents(db).hasFiles(note->id);
+                    m["canUndoSave"] = files && !*files;
+                }
             }
             if (project.isEmpty() || project == "general")
                 project = "General";
@@ -745,6 +749,8 @@ class Window : public QObject
             success = ok(store.accept(id, who, *fields));
         else if (op == "reject")
             success = ok(store.reject(id, who));
+        else if (op == "undoSave")
+            return ok(Learning::undoSave(db, id));
         else if (op == "archive")
             success = ok(store.archive(id, rev, who));
         else if (op == "restore")

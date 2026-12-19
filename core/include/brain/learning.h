@@ -35,6 +35,7 @@ class Learning
     {
     }
     Outcome configure(QString operation);
+    static Result<Memory> undoSave(Database &db, const QString &id);
     static Outcome setBrainPaused(Database &db, bool paused);
     static bool brainPaused(Database &db);
     // Per-agent choice. Global pause takes precedence without changing it.

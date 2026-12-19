@@ -910,6 +910,57 @@ class LearningTest : public QObject
         QVERIFY(scopes.decide(root)->allows("project/orchard"));
         QVERIFY(!scopes.decide(root + "/src")->allows("project/orchard"));
     }
+    void truncatedClaim()
+    {
+        for (bool reply : {false, true}) {
+            TestStore f;
+            Learning l(f.db);
+            VERIFY_OK(l.configure("enable"));
+            VERIFY_OK(l.configure("routine"));
+            const QString quote = "The build supports Linux";
+            const int cap = reply ? 2000 : 1500;
+            auto turn = payload();
+            turn[reply ? "last_assistant_message" : "prompt"] =
+                QString(cap - quote.size() - 2, 'x') + ". " + quote + " only in a test fixture.";
+            pair(l, turn);
+            auto fact = note(quote);
+            fact["kind"] = "fact";
+            fact["change"] = false;
+            fact["quote"] = quote;
+            Extractor provider{[] { return Allowance{12, 100000}; },
+                               [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{fact}}}; }};
+            VERIFY_OK(l.process(provider, 800));
+            QCOMPARE(l.status(800)["saved"].toInt(), 0);
+            QCOMPARE(l.status(800)["pending"].toInt(), 1);
+        }
+    }
+    void rollbackWithFiles()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.configure("enable"));
+        VERIFY_OK(f.store->setSetting("learning_auto", "yes"));
+        pair(l, payload());
+        Extractor provider{[] { return Allowance{12, 100000}; },
+                           [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{note(preference)}}}; }};
+        VERIFY_OK(l.process(provider, 800));
+        auto notes = f.store->list();
+        VERIFY_OK(notes);
+        QCOMPARE(notes->size(), 1);
+        auto m = notes->first();
+        MemoryFields fields;
+        fields.sensitivity = m.sensitivity;
+        fields.body = m.body;
+        Document file;
+        file.name = "plan.txt";
+        file.bytes = "draft";
+        file.digest = "example";
+        VERIFY_OK(Documents(f.db).save(m.id, m.rev, fields, {}, {file}));
+        QVERIFY(m.importBatchId);
+        QCOMPARE(undoImport(f.db, *m.importBatchId).code(), ResultCode::Conflict);
+        QCOMPARE(f.store->get(m.id)->status, MemoryStatus::Active);
+        QCOMPARE(Documents(f.db).list(m.id)->size(), 1);
+    }
     void routinePolicy()
     {
         TestStore f;
@@ -1276,6 +1327,20 @@ class LearningTest : public QObject
         QCOMPARE(classifyImports(f.db, true)->value("changed").toInt(), 0);
         QCOMPARE(classifyImports(f.db, true, true)->value("changed").toInt(), 1);
         QCOMPARE(f.store->get(id)->rev, 2);
+        Document file;
+        file.name = "notes.txt";
+        file.bytes = "unique";
+        file.digest = "example";
+        MemoryFields fields;
+        fields.body = note->body;
+        fields.sensitivity = note->sensitivity;
+        Documents documents(f.db);
+        VERIFY_OK(documents.save(id, 2, fields, {}, {file}));
+        QCOMPARE(classifyImports(f.db, true, true)->value("changed").toInt(), 0);
+        auto files = documents.list(id);
+        VERIFY_OK(files);
+        QCOMPARE(files->size(), 1);
+        VERIFY_OK(documents.save(id, 2, fields, {{files->first().id, file.name}}, {}));
         VERIFY_OK(classifyImports(f.db, false, true));
         const auto restored = f.store->get(id);
         VERIFY_OK(restored);
