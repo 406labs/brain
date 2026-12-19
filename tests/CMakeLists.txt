@@ -1,0 +1,43 @@
+find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
+
+set(CMAKE_AUTOMOC ON)
+
+# One Qt Test executable per area. Every test points BRAIN_DATA_DIR and BRAIN_CACHE_DIR at a
+# temporary folder itself (see testsupport.h); the environment below is a second guard so that
+# nothing can reach the real data folder even if a test forgets.
+function(brain_add_test name)
+    add_executable(${name} ${name}.cpp testsupport.h)
+    target_link_libraries(${name} PRIVATE ${ARGN} brain-core Qt6::Test)
+    brain_enable_warnings(${name})
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES
+        ENVIRONMENT "BRAIN_DATA_DIR=${CMAKE_CURRENT_BINARY_DIR}/unused-data;BRAIN_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/unused-cache"
+        TIMEOUT 600
+    )
+endfunction()
+
+brain_add_test(tst_foundation)
+brain_add_test(tst_secretfilter)
+brain_add_test(tst_store)
+brain_add_test(tst_proposals)
+brain_add_test(tst_concurrency)
+brain_add_test(tst_scopes)
+brain_add_test(tst_search)
+brain_add_test(tst_backup)
+brain_add_test(tst_export)
+
+# The migration tests build a foreign SQLite file and run a failing migration, so they alone
+# reach under brain-core's public interface.
+brain_add_test(tst_migrations)
+target_include_directories(tst_migrations PRIVATE "${PROJECT_SOURCE_DIR}/core/src" "${PROJECT_SOURCE_DIR}/third_party/sqlite")
+
+brain_add_test(tst_cli)
+target_compile_definitions(tst_cli PRIVATE CLI_PATH="$<TARGET_FILE:brain>" WINDOW_PATH="$<TARGET_FILE:brain-window>")
+add_dependencies(tst_cli brain-window)
+
+find_package(Qt6 6.4 REQUIRED COMPONENTS Quick QuickControls2)
+brain_add_test(tst_window brain-runtime Qt6::Quick Qt6::QuickControls2)
+target_sources(tst_window PRIVATE ../app/window.h)
+target_include_directories(tst_window PRIVATE ../app)
+qt_add_resources(tst_window test_ui PREFIX "/" BASE "../app" FILES "../app/Main.qml")
+set_property(TEST tst_window APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")

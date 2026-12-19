@@ -1,6 +1,6 @@
 # Brain: plan (v2, revised after GPT-6.3 Astra review)
 
-Status: plan only, nothing built. Target repo: `~/Developer/brain` (new). §15 lists what changed after the review.
+Status: Local MVP implemented. See [verification](verification.md) for measured results, changes and outstanding checks.
 
 ## 1. Goal
 

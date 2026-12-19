@@ -1,0 +1,488 @@
+#include "searchterms_p.h"
+
+#include <QSet>
+
+#include <algorithm>
+
+namespace brain::detail {
+
+namespace {
+
+constexpr int kIdentifierMaxLength = 100; // longer "words" are blobs, not identifiers
+
+bool isTokenChar(char32_t c)
+{
+    switch (QChar::category(c)) {
+    case QChar::Letter_Uppercase:
+    case QChar::Letter_Lowercase:
+    case QChar::Letter_Titlecase:
+    case QChar::Letter_Modifier:
+    case QChar::Letter_Other:
+    case QChar::Number_DecimalDigit:
+    case QChar::Number_Letter:
+    case QChar::Number_Other:
+    case QChar::Other_PrivateUse:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isMark(char32_t c)
+{
+    switch (QChar::category(c)) {
+    case QChar::Mark_NonSpacing:
+    case QChar::Mark_SpacingCombining:
+    case QChar::Mark_Enclosing:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The code point at `i` and how many UTF-16 units it takes. A lone surrogate is returned as is.
+char32_t codePointAt(QStringView text, qsizetype i, int *width)
+{
+    const QChar c = text.at(i);
+    if (c.isHighSurrogate() && i + 1 < text.size() && text.at(i + 1).isLowSurrogate()) {
+        *width = 2;
+        return QChar::surrogateToUcs4(c, text.at(i + 1));
+    }
+    *width = 1;
+    return c.unicode();
+}
+
+int codePoints(QStringView text)
+{
+    int count = 0;
+    for (qsizetype i = 0; i < text.size();) {
+        int width = 1;
+        codePointAt(text, i, &width);
+        i += width;
+        ++count;
+    }
+    return count;
+}
+
+const QSet<QString> &stopwords()
+{
+    static const QSet<QString> set = [] {
+        // Folded forms: lowercase, no accents. Apostrophes split words, hence "s", "t", "ll"...
+        static const char *const words[] = {
+            // English
+            "a", "about", "after", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be", "been",
+            "before", "being", "but", "by", "can", "could", "d", "did", "do", "does", "doing", "don", "down",
+            "for", "from", "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+            "i", "if", "in", "into", "is", "it", "its", "just", "ll", "m", "me", "my", "no", "nor", "not",
+            "of", "off", "on", "only", "or", "our", "ours", "out", "over", "re", "s", "she", "should", "so",
+            "some", "such", "t", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+            "this", "those", "to", "too", "up", "ve", "very", "was", "we", "were", "what", "when", "where",
+            "which", "while", "who", "whom", "why", "will", "with", "would", "you", "your", "yours",
+            // Spanish
+            "al", "algo", "como", "con", "cual", "cuando", "de", "del", "desde", "donde", "e", "el", "ella",
+            "ellas", "ellos", "en", "entre", "era", "eran", "eres", "es", "esa", "esas", "ese", "eso",
+            "esos", "esta", "estaba", "estan", "estar", "estas", "este", "esto", "estos", "estoy", "fue",
+            "fueron", "ha", "han", "hasta", "hay", "la", "las", "le", "les", "lo", "los", "mas", "mi",
+            "mis", "muy", "ni", "nos", "o", "os", "para", "pero", "por", "porque", "que", "quien", "se",
+            "ser", "si", "sin", "sobre", "son", "soy", "su", "sus", "tambien", "te", "tu", "tus", "u",
+            "un", "una", "unas", "uno", "unos", "y", "ya", "yo",
+        };
+        QSet<QString> out;
+        for (const char *word : words)
+            out.insert(QString::fromLatin1(word));
+        return out;
+    }();
+    return set;
+}
+
+bool isEdgeQuote(QChar c)
+{
+    switch (c.unicode()) {
+    case '"':
+    case '\'':
+    case '`':
+    case '*':
+    case 0x00AB: // «
+    case 0x00BB: // »
+    case 0x2018:
+    case 0x2019:
+    case 0x201C:
+    case 0x201D:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isLeadingNoise(QChar c)
+{
+    return isEdgeQuote(c) || QStringLiteral("([{<,;\u00BF\u00A1").contains(c);
+}
+
+bool isTrailingNoise(QChar c)
+{
+    return isEdgeQuote(c) || QStringLiteral(")]}>.,;:!?").contains(c);
+}
+
+bool isIdentifierSymbol(QChar c)
+{
+    return QStringLiteral("-_./:#@+").contains(c);
+}
+
+struct WordShape
+{
+    int letters = 0;
+    int digits = 0;
+    int others = 0;
+    bool symbol = false;      // one of the identifier symbols
+    bool allUpper = true;     // every letter is an uppercase letter
+    bool allCased = true;     // every letter has a case (not CJK, Arabic, ...)
+};
+
+WordShape shapeOf(QStringView word)
+{
+    WordShape shape;
+    for (qsizetype i = 0; i < word.size();) {
+        int width = 1;
+        const char32_t c = codePointAt(word, i, &width);
+        i += width;
+        if (QChar::isDigit(c)) {
+            ++shape.digits;
+        } else if (QChar::isLetter(c)) {
+            ++shape.letters;
+            if (!QChar::isUpper(c))
+                shape.allUpper = false;
+            if (!QChar::isUpper(c) && !QChar::isLower(c))
+                shape.allCased = false;
+        } else {
+            ++shape.others;
+            if (c < 0x80 && isIdentifierSymbol(QChar(ushort(c))))
+                shape.symbol = true;
+        }
+    }
+    return shape;
+}
+
+QStringView trimmedWord(QStringView word)
+{
+    while (!word.isEmpty() && isLeadingNoise(word.first()))
+        word = word.mid(1);
+    while (!word.isEmpty() && isTrailingNoise(word.last()))
+        word.chop(1);
+    return word;
+}
+
+// Words as a person sees them: split at white space and control characters only.
+QList<QStringView> rawWords(QStringView text)
+{
+    QList<QStringView> out;
+    qsizetype start = -1;
+    for (qsizetype i = 0; i <= text.size(); ++i) {
+        const bool separator = i == text.size() || text.at(i).isSpace() || text.at(i).unicode() < 0x20
+                               || text.at(i).unicode() == 0x7f;
+        if (separator) {
+            if (start >= 0)
+                out << text.mid(start, i - start);
+            start = -1;
+        } else if (start < 0) {
+            start = i;
+        }
+    }
+    return out;
+}
+
+void appendEllipsis(QString &text, bool front)
+{
+    if (front)
+        text.prepend(QChar(0x2026));
+    else
+        text.append(QChar(0x2026));
+}
+
+} // namespace
+
+QList<Token> tokenize(QStringView text)
+{
+    QList<Token> out;
+    qsizetype start = -1;
+    for (qsizetype i = 0; i <= text.size();) {
+        int width = 1;
+        bool inToken = false;
+        if (i < text.size()) {
+            const char32_t c = codePointAt(text, i, &width);
+            inToken = isTokenChar(c) || (start >= 0 && isMark(c));
+        }
+        if (inToken) {
+            if (start < 0)
+                start = i;
+        } else if (start >= 0) {
+            Token token;
+            token.start = start;
+            token.length = i - start;
+            token.folded = foldTerm(text.mid(start, i - start));
+            if (!token.folded.isEmpty())
+                out << token;
+            start = -1;
+        }
+        i += width;
+    }
+    return out;
+}
+
+QString foldTerm(QStringView text)
+{
+    bool ascii = true;
+    for (const QChar c : text)
+        ascii = ascii && c.unicode() < 0x80;
+    if (ascii)
+        return text.toString().toLower();
+
+    const QString decomposed = text.toString().normalized(QString::NormalizationForm_D);
+    QString out;
+    out.reserve(decomposed.size());
+    for (qsizetype i = 0; i < decomposed.size();) {
+        int width = 1;
+        const char32_t c = codePointAt(decomposed, i, &width);
+        if (!isMark(c))
+            out.append(QStringView(decomposed).mid(i, width));
+        i += width;
+    }
+    return out.toLower();
+}
+
+QString caseFold(const QString &text)
+{
+    return text.toCaseFolded();
+}
+
+bool isStopword(const QString &folded)
+{
+    return stopwords().contains(folded);
+}
+
+QList<KeywordTerm> keywordTerms(const QString &query, bool dropStopwords, int maxTerms)
+{
+    QList<KeywordTerm> out;
+    QSet<QString> seen;
+    const QList<Token> tokens = tokenize(query);
+    for (const Token &token : tokens) {
+        if (out.size() >= maxTerms)
+            break;
+        if (dropStopwords && isStopword(token.folded))
+            continue;
+        if (seen.contains(token.folded))
+            continue;
+        seen.insert(token.folded);
+        out << KeywordTerm{query.mid(token.start, token.length), token.folded};
+    }
+    return out;
+}
+
+QString ftsQuery(const QList<KeywordTerm> &terms)
+{
+    QString out;
+    for (const KeywordTerm &term : terms) {
+        QString quoted = term.text;
+        quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
+        if (!out.isEmpty())
+            out += QLatin1String(" OR ");
+        out += QLatin1Char('"') + quoted + QLatin1Char('"');
+    }
+    return out;
+}
+
+QList<IdentifierTerm> identifierTerms(const QString &query, bool shortWords, int maxTerms)
+{
+    QList<IdentifierTerm> out;
+    if (maxTerms <= 0)
+        return out;
+
+    struct Word
+    {
+        QStringView text;
+        WordShape shape;
+    };
+    QList<Word> words;
+    int withLetters = 0;
+    int shouted = 0;
+    const QList<QStringView> raw = rawWords(query);
+    for (const QStringView rawWord : raw) {
+        const QStringView word = trimmedWord(rawWord);
+        const WordShape shape = shapeOf(word);
+        if (shape.letters + shape.digits == 0)
+            continue; // punctuation only
+        if (shape.letters > 0) {
+            ++withLetters;
+            if (shape.allUpper)
+                ++shouted;
+        }
+        words << Word{word, shape};
+    }
+    // A whole sentence in capitals is shouting, not a list of acronyms.
+    const bool capitalsMeanSomething = !(withLetters >= 3 && shouted == withLetters);
+
+    QSet<QString> seen;
+    for (const Word &word : std::as_const(words)) {
+        if (out.size() >= maxTerms)
+            break;
+        const WordShape &shape = word.shape;
+        const int length = codePoints(word.text);
+        if (length > kIdentifierMaxLength)
+            continue;
+        if (shape.letters == 0 && shape.others == 0 && shape.digits < 3)
+            continue; // "2", "10": a small number says nothing
+        if (isStopword(foldTerm(word.text)))
+            continue;
+
+        const bool capitals = capitalsMeanSomething && shape.letters >= 2 && shape.allUpper;
+        const bool identifier = shape.digits > 0 || shape.symbol || capitals || (shortWords && length <= 3);
+        if (!identifier)
+            continue;
+
+        IdentifierTerm term;
+        term.folded = caseFold(word.text.toString());
+        // A bare word or number has to stand alone: "api" must not be found inside "capital".
+        // With punctuation in it, or in a script without word spacing, any occurrence counts.
+        term.wholeWord = shape.others == 0 && shape.allCased;
+        if (term.folded.isEmpty() || seen.contains(term.folded))
+            continue;
+        seen.insert(term.folded);
+        out << term;
+    }
+    return out;
+}
+
+bool containsWord(QStringView text, QStringView term)
+{
+    if (term.isEmpty())
+        return false;
+    for (qsizetype from = 0;;) {
+        const qsizetype at = text.indexOf(term, from);
+        if (at < 0)
+            return false;
+        const qsizetype end = at + term.size();
+
+        bool boundBefore = true;
+        if (at > 0) {
+            char32_t before = text.at(at - 1).unicode();
+            if (text.at(at - 1).isLowSurrogate() && at > 1 && text.at(at - 2).isHighSurrogate())
+                before = QChar::surrogateToUcs4(text.at(at - 2), text.at(at - 1));
+            boundBefore = !QChar::isLetterOrNumber(before);
+        }
+        bool boundAfter = true;
+        if (end < text.size()) {
+            int width = 1;
+            boundAfter = !QChar::isLetterOrNumber(codePointAt(text, end, &width));
+        }
+        if (boundBefore && boundAfter)
+            return true;
+        from = at + 1;
+    }
+}
+
+QStringList significantTerms(const QString &text)
+{
+    QStringList out;
+    QSet<QString> seen;
+    const QList<Token> tokens = tokenize(text);
+    for (const Token &token : tokens) {
+        if (token.folded.size() < 2 || isStopword(token.folded) || seen.contains(token.folded))
+            continue;
+        seen.insert(token.folded);
+        out << token.folded;
+    }
+    return out;
+}
+
+QString snippet(const QString &body, const QList<KeywordTerm> &terms, const QList<IdentifierTerm> &identifiers,
+                int maxChars)
+{
+    const QString plain = body.simplified();
+    if (maxChars < 20)
+        maxChars = 20;
+    if (plain.size() <= maxChars)
+        return plain;
+
+    // Where the best match is: an identifier if one occurs, else the stretch of text with the
+    // most different query terms in it.
+    qsizetype anchorStart = -1;
+    qsizetype anchorEnd = -1;
+    const QString folded = caseFold(plain);
+    const bool sameLength = folded.size() == plain.size(); // case folding can change lengths
+    if (sameLength) {
+        for (const IdentifierTerm &id : identifiers) {
+            const qsizetype at = folded.indexOf(id.folded);
+            if (at >= 0 && (anchorStart < 0 || id.folded.size() > anchorEnd - anchorStart)) {
+                anchorStart = at;
+                anchorEnd = at + id.folded.size();
+            }
+        }
+    }
+    if (anchorStart < 0 && !terms.isEmpty()) {
+        QSet<QString> wanted;
+        for (const KeywordTerm &term : terms)
+            wanted.insert(term.folded);
+
+        QList<Token> hits;
+        const QList<Token> tokens = tokenize(plain);
+        for (const Token &token : tokens) {
+            if (wanted.contains(token.folded))
+                hits << token;
+        }
+        const qsizetype span = maxChars * 3 / 4;
+        int best = 0;
+        for (qsizetype i = 0; i < hits.size(); ++i) {
+            QSet<QString> distinct;
+            qsizetype end = hits.at(i).start;
+            for (qsizetype j = i; j < hits.size(); ++j) {
+                const qsizetype hitEnd = hits.at(j).start + hits.at(j).length;
+                if (hitEnd - hits.at(i).start > span && j > i)
+                    break;
+                distinct.insert(hits.at(j).folded);
+                end = hitEnd;
+            }
+            if (distinct.size() > best) {
+                best = int(distinct.size());
+                anchorStart = hits.at(i).start;
+                anchorEnd = end;
+            }
+            if (best == wanted.size())
+                break;
+        }
+    }
+    if (anchorStart < 0) {
+        anchorStart = 0;
+        anchorEnd = 0;
+    }
+
+    // Centre the window on the match, then move its ends to word boundaries when one is near.
+    const qsizetype anchorLength = std::min<qsizetype>(anchorEnd - anchorStart, maxChars);
+    qsizetype start = std::max<qsizetype>(0, anchorStart - (maxChars - anchorLength) / 2);
+    qsizetype end = std::min<qsizetype>(plain.size(), start + maxChars);
+    start = std::max<qsizetype>(0, end - maxChars);
+
+    const qsizetype slack = 24;
+    if (start > 0) {
+        const qsizetype space = plain.indexOf(QLatin1Char(' '), start);
+        if (space >= 0 && space - start <= slack && space < anchorStart)
+            start = space + 1;
+        else if (plain.at(start).isLowSurrogate())
+            ++start;
+    }
+    if (end < plain.size()) {
+        const qsizetype space = plain.lastIndexOf(QLatin1Char(' '), end);
+        if (space >= 0 && end - space <= slack && space > std::max(anchorEnd, start))
+            end = space;
+        else if (plain.at(end - 1).isHighSurrogate())
+            --end;
+    }
+
+    QString out = plain.mid(start, end - start).trimmed();
+    if (start > 0)
+        appendEllipsis(out, true);
+    if (end < plain.size())
+        appendEllipsis(out, false);
+    return out;
+}
+
+} // namespace brain::detail

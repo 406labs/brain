@@ -1,0 +1,480 @@
+#include "integration.h"
+#include "models.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QTextStream>
+#include <brain/backup.h>
+#include <brain/exporter.h>
+#include <brain/imports.h>
+#include <brain/search.h>
+#include <brain/store.h>
+#include <brain/version.h>
+
+using namespace brain;
+namespace
+{
+using Object = QJsonObject;
+using Array = QJsonArray;
+const QMap<QString, QString> usage{
+    {"search", "QUERY... [--area AREA] [--limit N] [--private] [--cwd DIR]"},
+    {"get", "ID [--cwd DIR]"},
+    {"add", "TEXT... --area AREA [--title T] [--kind K] [--private] [--keywords LIST]"},
+    {"update",
+     "ID [--rev N] [--text TEXT] [--title T] [--area AREA] [--kind K] [--keywords LIST] [--reason R]"},
+    {"supersede", "ID TEXT... [--title T] [--rev N] [--reason R]"},
+    {"forget", "ID [--reason R] [--rev N]"},
+    {"user",
+     "add|update|supersede|archive|restore|history [ID] [fields] [--sensitivity normal|private|sealed]"},
+    {"inbox", "list [--area A] [--agent NAME] | show ID | accept ID... | accept --all [--area A] [--agent "
+              "NAME] | reject ID... [--reason R]"},
+    {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR"},
+    {"backup", ""},
+    {"doctor", ""},
+    {"reindex", ""},
+    {"export", "--markdown DIR [--force] (includes sealed notes)"},
+    {"import", "--source claude|codex|file [--file PATH] [--dry-run] [--limit N] | rollback BATCH"},
+    {"install", "--agent claude|codex [--dry-run]"},
+    {"uninstall", "--agent claude|codex [--dry-run]"},
+    {"hook", "session-start|prompt|compact --agent claude|codex"}};
+struct Usage {};
+void require(bool valid)
+{
+    if (!valid)
+        throw Usage{};
+}
+void check(const Outcome &o)
+{
+    if (!o)
+        throw o;
+}
+template <class T> T take(Result<T> r)
+{
+    check(r.outcome());
+    return r.take();
+}
+
+struct Args {
+    QStringList words;
+    QMap<QString, QString> options;
+    bool json = false;
+    explicit Args(QStringList rest)
+    {
+        const QStringList flags{"private", "allow-private", "all", "force", "dry-run", "json"};
+        while (!rest.isEmpty()) {
+            QString w = rest.takeFirst();
+            if (w == "--") {
+                words += rest;
+                break;
+            }
+            if (!w.startsWith("--")) {
+                words << w;
+                continue;
+            }
+            auto k = w.mid(2);
+            require(!options.contains(k));
+            if (flags.contains(k))
+                options[k] = "true";
+            else {
+                require(!rest.isEmpty() && !rest.first().startsWith("--"));
+                options[k] = rest.takeFirst();
+            }
+        }
+        json = options.remove("json");
+    }
+    void allow(QStringList names = {}) const
+    {
+        for (auto it = options.begin(); it != options.end(); ++it)
+            require(names.contains(it.key()));
+    }
+    QString opt(QString k, QString fallback = {}) const { return options.value(k, fallback); }
+    bool has(QString k) const { return options.contains(k); }
+    int number(QString k, int fallback) const
+    {
+        if (!has(k))
+            return fallback;
+        bool ok;
+        int n = opt(k).toInt(&ok);
+        require(ok && n > 0);
+        return n;
+    }
+    QString pop()
+    {
+        require(!words.isEmpty());
+        return words.takeFirst();
+    }
+    QString one()
+    {
+        require(words.size() == 1);
+        return pop();
+    }
+    QString text()
+    {
+        require(!words.isEmpty());
+        auto s = words.join(' ');
+        words.clear();
+        return input(s);
+    }
+    static QString input(QString s)
+    {
+        if (s != "-")
+            return s;
+        QFile f;
+        require(f.open(stdin, QIODevice::ReadOnly));
+        return QString::fromUtf8(f.readAll()).trimmed();
+    }
+};
+Object ruleJson(const ScopeRule &r)
+{
+    return {{"id", r.id},
+            {"pattern", r.pattern},
+            {"allow", Array::fromStringList(r.areasAllowed)},
+            {"deny", Array::fromStringList(r.areasDenied)},
+            {"allow_private", r.allowPrivate},
+            {"priority", r.priority}};
+}
+QJsonValue scopeCommand(Args &a, Scopes &s)
+{
+    auto op = a.pop();
+    if (op == "add") {
+        a.allow({"allow", "deny", "allow-private", "priority"});
+        require(a.has("allow") || a.has("deny"));
+        ScopeRule r;
+        r.pattern = a.one();
+        r.areasAllowed = a.opt("allow").split(',', Qt::SkipEmptyParts);
+        r.areasDenied = a.opt("deny").split(',', Qt::SkipEmptyParts);
+        r.allowPrivate = a.has("allow-private");
+        r.priority = a.number("priority", 0);
+        return ruleJson(take(s.addRule(r, Actor::user())));
+    }
+    a.allow();
+    if (op == "list") {
+        require(a.words.isEmpty());
+        Array list;
+        for (auto &r : take(s.rules()))
+            list.append(ruleJson(r));
+        return list;
+    }
+    if (op == "remove") {
+        auto id = a.one().toLongLong();
+        require(id > 0);
+        check(s.removeRule(id, Actor::user()));
+        return Object{{"removed", id}};
+    }
+    require(op == "test");
+    auto d = take(s.decide(a.one()));
+    return Object{{"folder", d.folder.path},
+                  {"allow", Array::fromStringList(d.allowedAreas)},
+                  {"deny", Array::fromStringList(d.deniedAreas)},
+                  {"allow_private", d.allowPrivate}};
+}
+QJsonValue inbox(Args &a, Store &store)
+{
+    auto op = a.pop();
+    if (op == "show") {
+        a.allow();
+        return take(store.proposal(a.one())).toJson();
+    }
+    Array results;
+    if (op == "list" || (op == "accept" && a.has("all"))) {
+        a.allow(op == "list" ? QStringList{"area", "agent"} : QStringList{"all", "area", "agent"});
+        require(a.words.isEmpty());
+        ProposalFilter f;
+        f.agent = a.opt("agent");
+        f.areaPrefix = a.opt("area");
+        require((!a.has("agent") || !f.agent.trimmed().isEmpty()) &&
+                (!a.has("area") || !f.areaPrefix.trimmed().isEmpty()));
+        for (auto &p : take(store.proposals(f))) {
+            if (op == "list")
+                results.append(p.toJson());
+            else
+                a.words << p.id;
+        }
+        if (op == "list")
+            return results;
+    } else {
+        require((op == "accept" || op == "reject") && !a.words.isEmpty());
+        a.allow(op == "reject" ? QStringList{"reason"} : QStringList{});
+    }
+    for (auto &id : a.words) {
+        if (op == "accept")
+            results.append(take(store.accept(id, Actor::user())).memory.toJson());
+        else
+            results.append(take(store.reject(id, Actor::user(), a.opt("reason"))).toJson());
+    }
+    return results;
+}
+
+Memory visible(Store &s, const ScopeDecision &scope, const QString &id)
+{
+    auto m = s.getForAgent(id, scope.allowPrivate);
+    if (!m && m.code() != ResultCode::NotFound)
+        throw m.outcome();
+    if (!m || !scope.allows(m->area))
+        throw Outcome::notFound("memory not found");
+    return m.take();
+}
+QJsonValue change(QString op, Args &a, Store &s, Scopes &scopes)
+{
+    const bool user = op == "user";
+    if (user)
+        op = a.pop();
+    const auto who = Actor::user();
+    QString id;
+    if (op != "add")
+        id = a.pop();
+    if (user && op == "history") {
+        a.allow();
+        require(a.words.isEmpty());
+        Array rows;
+        for (const auto &r : take(s.history(id)))
+            rows.append(Object{{"snapshot", r.snapshot.toJson()},
+                               {"rev", r.rev},
+                               {"reason", r.reason},
+                               {"changed_by", r.changedBy},
+                               {"at", r.at}});
+        return rows;
+    }
+    QStringList opts{"reason"};
+    if (!user)
+        opts << "session" << "agent";
+    if (op != "add")
+        opts << "rev";
+    if (op == "add" || op == "update" || op == "supersede") {
+        opts << "title" << "keywords" << "area" << "kind" << "private" << "valid-from" << "valid-until";
+        if (user)
+            opts << "sensitivity";
+        if (op == "update")
+            opts << "text";
+    }
+    a.allow(opts);
+    Object fields;
+    for (const auto &key : {"title", "area", "kind", "keywords", "sensitivity", "valid-from", "valid-until"})
+        if (a.has(key))
+            fields[QString(key).replace('-', '_')] = a.opt(key);
+    if (a.has("private")) {
+        require(!a.has("sensitivity"));
+        fields["sensitivity"] = "private";
+    }
+    if (op == "add" || op == "supersede")
+        fields["body"] = a.text();
+    if (a.has("text"))
+        fields["body"] = Args::input(a.opt("text"));
+    require(a.words.isEmpty());
+    auto draft = take(MemoryFields::fromJson(fields));
+    QString reason = a.opt("reason");
+    int rev = a.number("rev", 0);
+    if (user) {
+        if (op == "add")
+            return take(s.create(draft, who, reason)).toJson();
+        if (!rev)
+            rev = take(s.get(id)).rev;
+        if (op == "update")
+            return take(s.update(id, rev, draft, who, reason)).toJson();
+        if (op == "archive")
+            return take(s.archive(id, rev, who, reason)).toJson();
+        if (op == "restore")
+            return take(s.restore(id, who, rev, reason)).toJson();
+        require(op == "supersede");
+        return take(s.supersede(id, rev, draft, who, reason)).current.toJson();
+    }
+    auto scope = take(scopes.decide(QDir::currentPath()));
+    ProposalRequest p;
+    p.fields = draft;
+    p.targetId = id;
+    p.action = take(parseProposalAction(op));
+    p.reason = reason;
+    if (!id.isEmpty()) {
+        auto target = visible(s, scope, id);
+        p.targetRev = rev ? rev : target.rev;
+    }
+    auto env = [](const char *k) { return qEnvironmentVariable(k); };
+    QString agent = env("BRAIN_AGENT"), session = env("BRAIN_SESSION");
+    if (agent.isEmpty())
+        agent = !env("CODEX_THREAD_ID").isEmpty() ? "codex" : env("CLAUDECODE") == "1" ? "claude" : "cli";
+    if (session.isEmpty())
+        session = agent == "codex" ? env("CODEX_THREAD_ID") : env("CLAUDE_CODE_SESSION_ID");
+    auto added = s.propose(p, Actor::forAgent(a.opt("agent", agent), a.opt("session", session)));
+    if (added.rejectReason() == RejectReason::Duplicate) {
+        auto match = s.getForAgent(added.relatedId(), scope.allowPrivate);
+        if (!match || !scope.allows(match->area))
+            throw Outcome::rejected(RejectReason::Duplicate, "duplicate content");
+    }
+    auto proposal = take(std::move(added));
+    Array flags;
+    for (const auto &flag : proposal.flags) {
+        if (flag.startsWith("similar:")) {
+            auto m = s.getForAgent(flag.mid(8), scope.allowPrivate);
+            if (!m || !scope.allows(m->area))
+                continue;
+        }
+        flags.append(flag);
+    }
+    return Object{{"id", proposal.id},
+                  {"flags", flags},
+                  {"status", "pending"},
+                  {"message", "waiting for approval in the inbox"}};
+}
+
+QJsonValue run(QString cmd, Args &a)
+{
+    if (cmd == "install" || cmd == "uninstall") {
+        a.allow({"agent", "dry-run"});
+        require(a.words.isEmpty() && a.has("agent"));
+        return take(configureHooks(a.opt("agent"), cmd == "install", a.has("dry-run")));
+    }
+    const auto paths = Paths::fromEnvironment();
+    Database db;
+    bool read = cmd == "search" || cmd == "get";
+    check(db.open(paths.databasePath(), {read ? Database::Mode::ReadOnly : Database::Mode::ReadWrite, 3000}));
+    Store s(db);
+    Scopes scopes(db);
+    if (cmd == "scope")
+        return scopeCommand(a, scopes);
+    if (cmd == "inbox")
+        return inbox(a, s);
+    if (cmd == "get") {
+        a.allow({"cwd"});
+        return visible(s, take(scopes.decide(a.opt("cwd", QDir::currentPath()))), a.one()).toJson();
+    }
+    if (cmd == "search") {
+        a.allow({"cwd", "area", "private", "limit"});
+        SearchRequest r;
+        r.scope = take(scopes.decide(a.opt("cwd", QDir::currentPath())));
+        r.query = a.text();
+        r.areaFilter = a.opt("area");
+        r.limit = a.number("limit", 10);
+        require(r.limit <= 200);
+        r.includePrivate = a.has("private");
+        Array rows;
+        for (const auto &m : take(hybrid(db, r))) {
+            Object evidence{{"exact", m.evidence.exact}};
+            if (m.evidence.cosine)
+                evidence["cosine"] = *m.evidence.cosine;
+            if (m.evidence.bm25)
+                evidence["bm25"] = *m.evidence.bm25;
+            rows.append(Object{{"id", m.id},
+                               {"title", m.title},
+                               {"snippet", m.snippet},
+                               {"area", m.area},
+                               {"kind", toText(m.kind)},
+                               {"sensitivity", toText(m.sensitivity)},
+                               {"rev", m.rev},
+                               {"provenance", toText(m.provenance)},
+                               {"updated_at", m.updatedAt},
+                               {"evidence", evidence}});
+        }
+        return rows;
+    }
+    if (cmd == "import") {
+        if (!a.words.isEmpty()) {
+            a.allow();
+            require(a.pop() == "rollback");
+            return take(undoImport(db, a.one()));
+        }
+        a.allow({"source", "file", "limit", "dry-run"});
+        require(a.has("source"));
+        return take(importNotes(db, a.opt("source"), a.opt("file"), a.number("limit", 0), a.has("dry-run")));
+    }
+    if (cmd == "export") {
+        a.allow({"markdown", "force"});
+        require(a.words.isEmpty() && !a.opt("markdown").isEmpty());
+        auto x = take(Exporter(db).toMarkdown(a.opt("markdown"), a.has("force")));
+        return Object{{"path", x.directory}, {"files", x.files}};
+    }
+    if (cmd == "backup" || cmd == "reindex" || cmd == "doctor") {
+        a.allow();
+        require(a.words.isEmpty());
+        if (cmd == "backup")
+            return Object{{"path", take(Backup(db, paths).create()).path}};
+        if (cmd == "reindex") {
+            check(s.rebuildSearchIndex());
+            return Object{{"fts", "rebuilt"}, {"embedded", take(indexNotes(db, activeModel(db)))}};
+        }
+        check(db.integrityCheck());
+        check(s.checkSearchIndex());
+        return Object{{"database", db.path()},
+                      {"cache", paths.cacheDir()},
+                      {"schema", take(db.schemaVersion())},
+                      {"integrity", "ok"},
+                      {"fts5", true},
+                      {"memories", take(s.list()).size()},
+                      {"pending", take(s.proposals()).size()},
+                      {"model", activeModel(db)},
+                      {"hooks", hookStatus()}};
+    }
+    return change(cmd, a, s, scopes);
+}
+QString line(const Object &o)
+{
+    if (o.contains("message"))
+        return o["id"].toString() + " " + o["message"].toString() + " " +
+               o["flags"].toVariant().toStringList().join(", ");
+    if (o.contains("title"))
+        return o["id"].toString() + "  " + o["area"].toString() + "  " + o["title"].toString() + "\n" +
+               o.value(o.contains("snippet") ? "snippet" : "body").toString();
+    if (o.contains("fields"))
+        return o["id"].toString() + " " + o["action"].toString() + " " + o["area"].toString() + " " +
+               o["fields"].toObject()["body"].toString() + " " +
+               o["flags"].toVariant().toStringList().join(", ");
+    return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Indented)).trimmed();
+}
+} // namespace
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    app.setApplicationName("Brain");
+    auto args = app.arguments().mid(1);
+    QTextStream out(stdout), err(stderr);
+    QString cmd = args.isEmpty() ? "--help" : args.takeFirst();
+    if (cmd == "--version") {
+        out << "brain " << version() << '\n';
+        return 0;
+    }
+    if (cmd == "--help" || cmd == "-h" || (usage.contains(cmd) && args.value(0) == "--help")) {
+        out << "Brain " << version() << "  |  --json for structured output, - for stdin\n";
+        for (auto it = usage.begin(); it != usage.end(); ++it)
+            if (cmd.startsWith('-') || cmd == it.key())
+                out << "  brain " << it.key() << " " << it.value() << '\n';
+        out << "Agent changes await inbox approval. Use --agent NAME and --session ID for attribution.\n";
+        return 0;
+    }
+    try {
+        require(usage.contains(cmd));
+        Args a(args);
+        if (cmd == "hook") {
+            a.allow({"agent"});
+            return hook(a.one(), a.opt("agent"));
+        }
+        auto result = run(cmd, a);
+        if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && args.value(0) == "accept")) {
+            Database db;
+            if (db.open(Paths::fromEnvironment().databasePath())) {
+                auto indexed = indexNotes(db, activeModel(db));
+                if (!indexed)
+                    err << "Saved. Indexing deferred. " << indexed.message() << '\n';
+            }
+        }
+        if (a.json)
+            out << (result.isArray() ? QJsonDocument(result.toArray()) : QJsonDocument(result.toObject()))
+                       .toJson(QJsonDocument::Compact)
+                << '\n';
+        else if (result.isArray()) {
+            for (auto item : result.toArray())
+                out << line(item.toObject()) << '\n';
+        } else
+            out << line(result.toObject()) << '\n';
+        return 0;
+    } catch (const Usage &) {
+        if (cmd == "hook")
+            return 0;
+        err << "Usage: brain " << (usage.contains(cmd) ? cmd + " " + usage[cmd] : "--help") << '\n';
+        return 2;
+    } catch (const Outcome &o) {
+        if (cmd == "hook")
+            return 0;
+        err << o.message() << '\n';
+        return o.isConflict() ? 4 : o.isRejected() ? 3 : 1;
+    }
+}
