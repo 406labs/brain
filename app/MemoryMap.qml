@@ -8,7 +8,7 @@ Rectangle {
     required property var host
     property var collection: null
     readonly property var items: collection ? collection.entries : host.library
-    color: "#eef6ff"
+    color: host.mapGround
     clip: true
     property real yaw: 0
     property real pitch: 0
@@ -32,8 +32,8 @@ Rectangle {
     property bool automatic: false
     property string eventKind: ""
     property var pendingWrites: []
-    readonly property color eventColor: eventKind === "learned" ? "#008569" :
-                                        eventKind === "updated" ? "#8242cc" : "#e55512"
+    readonly property color eventColor: eventKind === "learned" ? host.healthy :
+                                        eventKind === "updated" ? (host.dark ? "#d19aff" : "#8242cc") : (host.dark ? "#ffab69" : "#e55512")
     function showAccess(agent, ids, delivery, change = "") {
         eventKind = change || (delivery ? "recalled" : "looked up")
         automatic = delivery
@@ -210,7 +210,7 @@ Rectangle {
         ToolTip.text: text
         ToolTip.delay: 400
         background: Rectangle {
-            color: control.hovered || control.down ? "#dbeaff" : "transparent"
+            color: control.hovered || control.down ? host.hoverFill : "transparent"
             border.color: control.visualFocus ? host.accent : "transparent"
             radius: 7
         }
@@ -280,15 +280,15 @@ Rectangle {
             host.navigate(3)
         }
         background: Rectangle {
-            color: state.hovered ? "#dceaff" : "white"
+            color: state.hovered ? host.hoverFill : host.paper
             radius: 17
-            border.color: state.visualFocus ? host.accent : "#d5e4f4"
+            border.color: state.visualFocus ? host.accent : host.edge
         }
         contentItem: RowLayout {
             spacing: 7
             Rectangle {
                 width: 7; height: 7; radius: 4
-                color: host.brainPaused ? "#ad651b" : map.liveIds.length ? map.eventColor : host.learningOn ? "#06826b" : host.accent
+                color: host.brainPaused ? host.warningInk : map.liveIds.length ? map.eventColor : host.learningOn ? host.healthy : host.accent
                 Rectangle {
                     anchors.centerIn: parent
                     id: beacon
@@ -307,6 +307,7 @@ Rectangle {
     }
     Cortex {
         id: surface
+        dark: host.dark
         objectName: map.collection ? "documentCortex" : "cortex"
         anchors.fill: parent
         anchors.topMargin: heading.y + heading.height + 12
@@ -394,7 +395,7 @@ Rectangle {
                       (parent.note?.fileCount ? " · " + parent.note.fileCount + (parent.note.fileCount === 1 ? " file" : " files") : "")
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
-                color: "white"; font.pixelSize: 13
+                color: host.paper; font.pixelSize: 13
             }
         }
     }
@@ -409,7 +410,7 @@ Rectangle {
         y: map.height - height - 72
         onOpened: topicList.positionViewAtBeginning()
         onClosed: map.hoverId = ""
-        background: Rectangle { radius: 12; color: "white"; border.color: host.edge }
+        background: Rectangle { radius: 12; color: host.paper; border.color: host.edge }
         contentItem: ListView {
             id: topicList
             clip: true
@@ -427,7 +428,7 @@ Rectangle {
                     if (map.collection) map.collection.activate("group:" + name)
                     else host.filterTopic(name)
                 }
-                background: Rectangle { radius: 7; color: parent.hovered || parent.visualFocus ? "#e7f1ff" : "transparent" }
+                background: Rectangle { radius: 7; color: parent.hovered || parent.visualFocus ? host.hoverFill : "transparent" }
                 contentItem: RowLayout {
                     spacing: 10
                     Label {
@@ -465,7 +466,7 @@ Rectangle {
         anchors.rightMargin: 10
         anchors.verticalCenter: tools.verticalCenter
         width: 100; height: 40
-        color: "white"; radius: 10; border.color: "#d5e4f4"
+        color: host.paper; radius: 10; border.color: host.edge
         Row {
             anchors.centerIn: parent
             Repeater {
@@ -483,12 +484,12 @@ Rectangle {
                     onClicked: map.switchView(planar)
                     background: Rectangle {
                         radius: 7
-                        color: mode.checked ? host.accent : mode.hovered ? "#eaf2ff" : "transparent"
+                        color: mode.checked ? host.accent : mode.hovered ? host.hoverFill : "transparent"
                         border.color: mode.visualFocus ? host.ink : "transparent"
                     }
                     contentItem: Label {
                         text: mode.text
-                        color: mode.checked ? "white" : host.ink
+                        color: mode.checked ? host.accentInk : host.ink
                         font.pixelSize: 13; font.weight: Font.DemiBold
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
@@ -502,7 +503,7 @@ Rectangle {
         anchors.bottom: parent.bottom
         anchors.right: parent.right
         anchors.margins: 20
-        color: "white"; radius: 10; border.color: "#d5e4f4"
+        color: host.paper; radius: 10; border.color: host.edge
         width: 116; height: 40
         Row {
             anchors.centerIn: parent

@@ -73,7 +73,7 @@ struct Sample { float x,y,z,light; };
 
 // Gouraud shading plus the mesh's measured sulcal depth. Rasterize to a fixed
 // working size so hovering, highlighting and zooming never rebuild the cortex.
-QImage render(const Camera &camera, int size)
+QImage render(const Camera &camera, int size, bool dark)
 {
     QImage image(size,size,QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
@@ -90,7 +90,7 @@ QImage render(const Camera &camera, int size)
     QRgb tint[256];
     for (int i=0; i<256; ++i) {
         const float f = i/255.f;
-        tint[i] = qRgb(37+196*f,82+163*f,148+107*f);
+        tint[i] = dark ? qRgb(9+57*f, 22+76*f, 44+91*f) : qRgb(37+196*f,82+163*f,148+107*f);
     }
     for (int i=0; i<model.indices.size(); i+=3) {
         const auto a = points[model.indices[i]], b = points[model.indices[i+1]], c = points[model.indices[i+2]];
@@ -497,11 +497,14 @@ void Cortex::paint(QPainter *p)
 {
     if (width()<1 || height()<1) return;
     if (!flat && (surface.isNull() || cachedYaw!=yaw || cachedPitch!=pitch)) {
-        surface = render(Camera(yaw,pitch),1024);
+        surface = render(Camera(yaw,pitch),1024,darkMode);
         cachedYaw=yaw;
         cachedPitch=pitch;
     }
     p->setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    const QColor keyline(darkMode ? "#091629" : "#ffffff");
+    const QColor ground(darkMode ? "#0b1728" : "#eef6ff");
+    const QColor labelInk(darkMode ? "#eef5ff" : "#183857");
     const auto side = scale()*200.;
     if (!flat) p->drawImage(QRectF((width()-side)/2,(height()-side)/2,side,side),surface);
     QList<int> children(flat ? pins.size() : 0,0);
@@ -518,7 +521,7 @@ void Cortex::paint(QPainter *p)
         const bool incident = pin.id==hovered || prev.id==hovered;
         const bool emphasize = incident || live.contains(pin.id) || live.contains(prev.id);
         p->setOpacity(emphasize ? .95 : inspecting ? .09 : searching ? .14 : distant ? .21 : .73);
-        p->setPen(QPen(Qt::white,2.6));
+        p->setPen(QPen(keyline,2.6));
         p->drawPath(path);
         p->setPen(QPen(groups[pin.group].color, inspecting && incident ? 2.6 : 1.25));
         p->drawPath(path);
@@ -551,21 +554,21 @@ void Cortex::paint(QPainter *p)
             QPainterPath path(start);
             path.lineTo((start.x()+end.x())*.5,start.y());
             path.lineTo(end);
-            p->setPen(QPen(QColor("#ffffff"),2.7));
+            p->setPen(QPen(keyline,2.7));
             p->drawPath(path);
             p->setPen(QPen(g.color,1.15));
             p->drawPath(path);
             p->setOpacity(1);
-            p->setBrush(QColor("#eef6ff"));
+            p->setBrush(ground);
             p->setPen(Qt::NoPen);
             p->drawRoundedRect(box.adjusted(-6,1,5,-1),7,7);
             p->setBrush(g.color);
             p->drawEllipse(QPointF(box.left()+5,box.center().y()),4.3,4.3);
-            p->setPen(QColor("#183857"));
+            p->setPen(labelInk);
             p->drawText(box.adjusted(16,0,0,g.detail.isEmpty() ? 0 : -17),Qt::AlignVCenter|Qt::AlignLeft,label);
             if (!g.detail.isEmpty()) {
                 p->setFont(titleFont());
-                p->setPen(QColor("#506884"));
+                p->setPen(QColor(darkMode ? "#adc3dc" : "#506884"));
                 p->drawText(box.adjusted(16,box.height()-24,0,-7),Qt::AlignVCenter|Qt::AlignLeft,g.detail);
                 p->setFont(labelFont());
             }
@@ -592,16 +595,16 @@ void Cortex::paint(QPainter *p)
                 p->drawEllipse(center,r+10,r+10);
             }
             if (focus) {
-                p->setBrush(QColor(255,255,255,150));
+                p->setBrush(darkMode ? QColor(9,22,41,200) : QColor(255,255,255,150));
                 p->setPen(QPen(color,2));
                 p->drawEllipse(center,r+5,r+5);
             }
-            p->setPen(QPen(Qt::white,focus || anchors.contains(i) ? 2.2 : 1.4));
+            p->setPen(QPen(keyline,focus || anchors.contains(i) ? 2.2 : 1.4));
             p->setBrush(color);
             p->drawEllipse(center,r,r);
             if (collection) {
                 p->setPen(Qt::NoPen);
-                p->setBrush(Qt::white);
+                p->setBrush(keyline);
                 for (const auto &offset : {QPointF(0,-2.6), QPointF(-2.6,2), QPointF(2.6,2)})
                     p->drawEllipse(center + offset, 1.65, 1.65);
             }
@@ -613,9 +616,9 @@ void Cortex::paint(QPainter *p)
             const bool dim = inspecting && !nearby.contains(label.id) && !live.contains(label.id) && !chosen.contains(label.id);
             p->setOpacity(dim ? .24 : 1);
             p->setPen(Qt::NoPen);
-            p->setBrush(QColor("#eef6ff"));
+            p->setBrush(ground);
             p->drawRoundedRect(label.box,4,4);
-            p->setPen(QColor("#183857"));
+            p->setPen(labelInk);
             p->drawText(label.box,Qt::AlignCenter,label.text);
         }
     }

@@ -17,6 +17,8 @@ int main(int argc, char **argv)
         return 2;
     if (app.arguments().contains("--smoke") && qEnvironmentVariableIsSet("BRAIN_DATA_DIR")) {
         auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        if (qEnvironmentVariableIsSet("BRAIN_CAPTURE_DARK"))
+            root->setProperty("dark", qEnvironmentVariableIntValue("BRAIN_CAPTURE_DARK") != 0);
         if (qEnvironmentVariableIsSet("BRAIN_CAPTURE_MIN"))
             root->resize(root->minimumSize());
         const int page = qEnvironmentVariableIntValue("BRAIN_CAPTURE_PAGE");

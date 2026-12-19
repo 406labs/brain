@@ -94,7 +94,7 @@ Item {
         rightPadding: 12
         background: Rectangle {
             radius: 8
-            color: action.hovered ? "#e7f1ff" : "white"
+            color: action.hovered ? view.host.hoverFill : view.host.paper
             border.color: action.visualFocus ? view.host.accent : view.host.edge
         }
         contentItem: Caption {
@@ -186,7 +186,7 @@ Item {
                         onClicked: directory ? view.showFolder(modelData.path) : view.activate(modelData.id)
                         background: Rectangle {
                             radius: 8
-                            color: row.selected ? "#e2efff" : row.hovered ? "#f2f7fd" : "transparent"
+                            color: row.selected ? view.host.selectedFill : row.hovered ? view.host.subtle : "transparent"
                             border.color: tree.activeFocus && row.ListView.isCurrentItem ? view.host.accent : "transparent"
                         }
                         contentItem: RowLayout {

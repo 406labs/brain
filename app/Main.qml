@@ -14,11 +14,35 @@ ApplicationWindow {
     visible: true
     title: "Brain"
     color: paper
-    readonly property color paper: "#ffffff"
-    readonly property color ink: "#152e4b"
-    readonly property color muted: "#506884"
-    readonly property color accent: "#175cc9"
-    readonly property color edge: "#dce6f0"
+    SystemPalette { id: systemColors }
+    property bool dark: systemColors.window.hslLightness < systemColors.windowText.hslLightness
+    readonly property color paper: dark ? "#152235" : "#ffffff"
+    readonly property color ink: dark ? "#eef5ff" : "#152e4b"
+    readonly property color muted: dark ? "#adc3dc" : "#506884"
+    readonly property color accent: dark ? "#82baff" : "#175cc9"
+    readonly property color accentInk: dark ? "#071c34" : "#ffffff"
+    readonly property color accentHover: dark ? "#a4ceff" : "#104dab"
+    readonly property color accentDown: dark ? "#68aaf6" : "#103e88"
+    readonly property color edge: dark ? "#34485f" : "#dce6f0"
+    readonly property color outline: dark ? "#506985" : "#c9d8ea"
+    readonly property color subtle: dark ? "#101c2c" : "#f3f7fc"
+    readonly property color hoverFill: dark ? "#213550" : "#eaf2ff"
+    readonly property color selectedFill: dark ? "#264360" : "#e2efff"
+    readonly property color warningInk: dark ? "#ffc982" : "#865016"
+    readonly property color dangerInk: dark ? "#ff998d" : "#a23c2d"
+    readonly property color healthy: dark ? "#54dfbd" : "#008569"
+    readonly property color mapGround: dark ? "#0b1728" : "#eef6ff"
+    palette.window: paper
+    palette.base: paper
+    palette.text: ink
+    palette.windowText: ink
+    palette.button: paper
+    palette.buttonText: ink
+    palette.highlight: accent
+    palette.highlightedText: accentInk
+    palette.placeholderText: muted
+    palette.toolTipBase: ink
+    palette.toolTipText: paper
     property int page: 0
     property alias settingsTab: settingsView.tab
     property bool inbox: page === 1
@@ -55,7 +79,10 @@ ApplicationWindow {
     readonly property bool libraryList: page === 0 && !fresh && (browseAll || filtersOpen || narrowed)
     onLibraryListChanged: if (!libraryList) listHover = ""
     property bool hideSealedFolders: brain.hideSealedFolders()
-    readonly property var mapColors: ["#125ad4", "#9145cb", "#008579", "#d66018", "#be386e",
+    readonly property var mapColors: dark
+        ? ["#64b2ff", "#d19aff", "#50dfc1", "#ffab69", "#ff82b0", "#b7df72",
+           "#e2b598", "#9bb9ff", "#ff9382", "#5bd4f9", "#ae9bff", "#ffd672"]
+        : ["#125ad4", "#9145cb", "#008579", "#d66018", "#be386e",
         "#547c24", "#83573e", "#4265a3", "#b54436", "#08759b", "#69458b", "#ad7310"]
     readonly property var mapTopics: rankTopics(library)
     readonly property var clusters: groupsForMap(mapTopics, memoryMap.labelLimit, "Other topics", topic)
@@ -103,7 +130,7 @@ ApplicationWindow {
             for (const g of hidden)
                 for (const id of g.ids) ids.push(id)
             while (ranked.some(g => g.name === overflow)) overflow += "…"
-            groups.push({name:overflow, color:"#455588", ids, hidden})
+            groups.push({name:overflow, color:dark ? "#a5b7da" : "#455588", ids, hidden})
         }
         return groups
     }
@@ -615,7 +642,7 @@ ApplicationWindow {
             radius: 12
             border.color: accent
             border.width: 2
-            color: "#f5eef6ff"
+            color: dark ? "#f50b1728" : "#f5eef6ff"
             Column {
                 anchors.centerIn: parent
                 spacing: 12
@@ -792,14 +819,14 @@ ApplicationWindow {
         opacity: enabled ? 1 : 0.45
         background: Rectangle {
             radius: 7
-            color: b.primary ? (b.down ? "#103e88" : b.hovered ? "#104dab" : accent) : (b.down ? "#dae8fa" : b.hovered ? "#eaf2ff" : b.quiet ? "transparent" : "#ffffff")
+            color: b.primary ? (b.down ? win.accentDown : b.hovered ? win.accentHover : accent) : (b.down ? win.selectedFill : b.hovered ? win.hoverFill : b.quiet ? "transparent" : win.paper)
             border.color: b.activeFocus ? accent : b.primary ? accent : b.quiet ? "transparent" : edge
         }
         contentItem: Txt {
             font.pixelSize: 13
             text: b.text
             font.weight: Font.DemiBold
-            color: b.primary ? "white" : b.danger ? "#a23c2d" : b.quiet ? muted : ink
+            color: b.primary ? win.accentInk : b.danger ? win.dangerInk : b.quiet ? muted : ink
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
@@ -828,7 +855,7 @@ ApplicationWindow {
         background: Rectangle {
             radius: 7
             border.color: f.activeFocus ? accent : edge
-            color: "white"
+            color: win.paper
         }
     }
     component Pick: ComboBox {
@@ -837,13 +864,13 @@ ApplicationWindow {
         font.pixelSize: 13
         palette.text: ink
         palette.buttonText: ink
-        palette.base: "white"
-        palette.window: "white"
+        palette.base: win.paper
+        palette.window: win.paper
         palette.highlight: accent
         background: Rectangle {
             radius: 7
             border.color: p.activeFocus ? accent : edge
-            color: "white"
+            color: win.paper
         }
     }
     Dialog {
@@ -864,7 +891,7 @@ ApplicationWindow {
         header: null
         footer: null
         Overlay.modal: Rectangle {
-            color: "#6611221e"
+            color: dark ? "#99040911" : "#6611221e"
         }
         background: Rectangle {
             objectName: "confirmationSurface"
@@ -899,7 +926,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 visible: !!dialog.warning
                 text: dialog.warning
-                color: "#865016"
+                color: win.warningInk
                 font.weight: Font.DemiBold
                 wrapMode: Text.Wrap
                 elide: Text.ElideNone
@@ -945,7 +972,7 @@ ApplicationWindow {
         contentItem: Txt {
             id: toastText
             objectName: "toastMessage"
-            color: "white"
+            color: win.paper
             width: Math.min(implicitWidth, 680)
             wrapMode: Text.Wrap
         }
@@ -967,7 +994,7 @@ ApplicationWindow {
         ToolTip.text: text
         background: Rectangle {
             radius: 9
-            color: control.active || control.hovered ? "#e6efff" : "transparent"
+            color: control.active || control.hovered ? win.hoverFill : "transparent"
             border.color: control.visualFocus ? accent : "transparent"
         }
         contentItem: Item {
@@ -1013,8 +1040,8 @@ ApplicationWindow {
                 Accessible.name: placeholderText
                 background: Rectangle {
                     radius: 12
-                    border.color: query.activeFocus ? accent : "#cfdeec"
-                    color: query.activeFocus ? "white" : "#f3f7fc"
+                    border.color: query.activeFocus ? accent : win.outline
+                    color: query.activeFocus ? win.paper : win.subtle
                 }
                 Glyph { anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter; symbol: "search"; ink: muted }
                 Hint {
@@ -1075,7 +1102,7 @@ ApplicationWindow {
                 primary: true
                 leftPadding: 37
                 implicitHeight: 38
-                Glyph { anchors.left: parent.left; anchors.leftMargin: 11; anchors.verticalCenter: parent.verticalCenter; symbol: "plus"; ink: "white"; width: 18; height: 18 }
+                Glyph { anchors.left: parent.left; anchors.leftMargin: 11; anchors.verticalCenter: parent.verticalCenter; symbol: "plus"; ink: win.accentInk; width: 18; height: 18 }
                 onClicked: note()
             }
             IconButton { symbol: "activity"; text: "Activity"; active: inbox; objectName: "activityButton"; onClicked: navigate(inbox ? 0 : 1) }
@@ -1191,7 +1218,7 @@ ApplicationWindow {
                     visible: page !== 0 || libraryList
                     Layout.preferredWidth: Math.max(330, Math.min(415, win.width * 0.323))
                     Layout.fillHeight: true
-                    color: "white"
+                    color: win.paper
                     ColumnLayout {
                         anchors.fill: parent
                         spacing: 0
@@ -1221,7 +1248,7 @@ ApplicationWindow {
                                     }
                                     background: Rectangle {
                                         radius: 6
-                                        color: parent.index === reviewMode ? "#dfebff" : parent.hovered ? "#eff5ff" : "transparent"
+                                        color: parent.index === reviewMode ? win.selectedFill : parent.hovered ? win.hoverFill : "transparent"
                                         border.color: parent.visualFocus ? accent : "transparent"
                                     }
                                     onClicked: {
@@ -1320,14 +1347,14 @@ ApplicationWindow {
                                     anchors.leftMargin: 10
                                     anchors.rightMargin: 10
                                     radius: 8
-                                    color: candidate.ListView.isCurrentItem ? "#dae8fa" : candidate.hovered ? "#e9eeeb" : "transparent"
+                                    color: candidate.ListView.isCurrentItem ? win.selectedFill : candidate.hovered ? win.hoverFill : "transparent"
                                 }
                                 contentItem: ColumnLayout {
                                     id: summary
                                     spacing: 5
                                     Hint {
                                         Layout.fillWidth: true
-                                        color: candidate.modelData.kind === "conflict" ? "#865016" : accent
+                                        color: candidate.modelData.kind === "conflict" ? win.warningInk : accent
                                         font.weight: Font.DemiBold
                                         text: comparisonLabel(candidate.modelData)
                                     }
@@ -1370,7 +1397,7 @@ ApplicationWindow {
                                     anchors.rightMargin: 9
                                     anchors.topMargin: task.first ? 37 : 1
                                     radius: 8
-                                    color: task.modelData.key === session.key ? "#dae8fa" : task.hovered ? "#e9eeeb" : "transparent"
+                                    color: task.modelData.key === session.key ? win.selectedFill : task.hovered ? win.hoverFill : "transparent"
                                     border.color: task.visualFocus ? accent : "transparent"
                                 }
                                 contentItem: Item {
@@ -1452,7 +1479,7 @@ ApplicationWindow {
                                     anchors.leftMargin: 10; anchors.rightMargin: 10
                                     radius: 10
                                     border.color: resultList.activeFocus && card.ListView.isCurrentItem ? accent : "transparent"
-                                    color: card.chosen || card.viewing ? "#e4efff" : card.hovered ? "#f0f6fc" : "transparent"
+                                    color: card.chosen || card.viewing ? win.selectedFill : card.hovered ? win.subtle : "transparent"
                                 }
                                 contentItem: ColumnLayout {
                                     anchors.fill: parent
@@ -1503,9 +1530,9 @@ ApplicationWindow {
                                     Accessible.name: "Select " + card.modelData.title
                                     indicator: Rectangle {
                                         anchors.centerIn: parent; width: 17; height: 17; radius: 5
-                                        color: pickNote.checked ? accent : "white"
-                                        border.color: pickNote.hovered || pickNote.checked || pickNote.visualFocus ? accent : "#aabed2"
-                                        Glyph { anchors.fill: parent; anchors.margins: 1; visible: pickNote.checked; ink: "white"; symbol: "check" }
+                                        color: pickNote.checked ? accent : win.paper
+                                        border.color: pickNote.hovered || pickNote.checked || pickNote.visualFocus ? accent : win.outline
+                                        Glyph { anchors.fill: parent; anchors.margins: 1; visible: pickNote.checked; ink: win.accentInk; symbol: "check" }
                                     }
                                     onClicked: togglePick(card.modelData.id)
                                 }
@@ -1778,7 +1805,7 @@ ApplicationWindow {
                                 Txt {
                                     visible: !!text
                                     text: [suggestion.m.reviewReason, ...(suggestion.m.flags || []).map(x => x === "instruction-like" ? "Contains instructions" : x.startsWith("similar:") ? "Similar to an existing memory" : x)].filter(Boolean).join("  ·  ")
-                                    color: "#865016"
+                                    color: win.warningInk
                                     Layout.fillWidth: true
                                     wrapMode: Text.Wrap
                                 }
@@ -1924,7 +1951,7 @@ ApplicationWindow {
                             visible: inbox && text.length > 0
                             Layout.fillWidth: true
                             text: (current.flags || []).join("   ·   ")
-                            color: "#985413"
+                            color: win.warningInk
                         }
                         Txt {
                             visible: inbox && !!current.target_id
@@ -1978,7 +2005,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap
                                 elide: Text.ElideNone
-                                color: "#865016"
+                                color: win.warningInk
                                 text: {
                                     const h = currentHint
                                     if (!h) return ""
@@ -2064,7 +2091,7 @@ ApplicationWindow {
                                     Hint {
                                         visible: body.length > 0
                                         text: characterCount.toLocaleString(Qt.locale(), 'f', 0) + " / 20,000"
-                                        color: characterCount > 20000 ? "#aa382f" : muted
+                                        color: characterCount > 20000 ? win.dangerInk : muted
                                         Layout.rightMargin: 6
                                     }
                                     IconButton { symbol: "undo"; text: "Undo"; enabled: body.canUndo; opacity: enabled ? 1 : .34; onClicked: { body.undo(); body.forceActiveFocus() } }

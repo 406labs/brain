@@ -100,15 +100,15 @@ Item {
         background: Rectangle {
             radius: 7
             border.width: button.visualFocus ? 2 : 1
-            border.color: button.visualFocus ? view.host.ink : button.primary ? view.host.accent : button.quiet ? "transparent" : "#c9d8ea"
-            color: button.primary ? (button.down ? "#103e88" : button.hovered ? "#104dab" : view.host.accent) : button.down ? "#dae8fa" : button.hovered ? "#eaf2ff" : button.quiet ? "transparent" : "white"
+            border.color: button.visualFocus ? view.host.ink : button.primary ? view.host.accent : button.quiet ? "transparent" : view.host.outline
+            color: button.primary ? (button.down ? view.host.accentDown : button.hovered ? view.host.accentHover : view.host.accent) : button.down ? view.host.selectedFill : button.hovered ? view.host.hoverFill : button.quiet ? "transparent" : view.host.paper
         }
         contentItem: Label {
             font.pixelSize: 13
             font.weight: Font.DemiBold
             text: button.text
             textFormat: Text.PlainText
-            color: button.primary ? "white" : button.danger ? "#a23c2d" : button.quiet ? view.host.accent : view.host.ink
+            color: button.primary ? view.host.accentInk : button.danger ? view.host.dangerInk : button.quiet ? view.host.accent : view.host.ink
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
         }
@@ -196,8 +196,8 @@ Item {
             }
             background: Rectangle {
                 radius: 6
-                color: "white"
-                border.color: amountBox.activeFocus ? view.host.accent : "#b5c8bf"
+                color: view.host.paper
+                border.color: amountBox.activeFocus ? view.host.accent : view.host.outline
             }
         }
         CopyText {
@@ -244,7 +244,7 @@ Item {
                 width: 17
                 height: 17
                 radius: 9
-                color: "white"
+                color: view.host.paper
             }
         }
     }
@@ -325,10 +325,10 @@ Item {
             radius: 9
             border.width: choice.checked ? 5 : 1
             border.color: choice.checked ? view.host.accent : view.host.muted
-            color: "white"
+            color: view.host.paper
         }
         background: Rectangle {
-            color: choice.down ? "#dfebfa" : choice.hovered ? "#f3f7fc" : "transparent"
+            color: choice.down ? view.host.selectedFill : choice.hovered ? view.host.subtle : "transparent"
             border.color: choice.visualFocus ? view.host.accent : "transparent"
             radius: 8
         }
@@ -360,7 +360,7 @@ Item {
         rightPadding: 8
         background: Rectangle {
             radius: 6
-            color: link.hovered ? "#eef5ff" : "transparent"
+            color: link.hovered ? view.host.hoverFill : "transparent"
             border.color: link.visualFocus ? view.host.accent : "transparent"
         }
         contentItem: RowLayout {
@@ -393,7 +393,7 @@ Item {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: view.width < 1080 ? 222 : 248
-        color: "#f5f8fc"
+        color: view.host.subtle
         Rectangle {
             anchors.right: parent.right
             height: parent.height
@@ -429,7 +429,7 @@ Item {
                     leftPadding: 14
                     background: Rectangle {
                         radius: 8
-                        color: entry.selected ? "#deebff" : entry.hovered ? "#e9f0f9" : "transparent"
+                        color: entry.selected ? view.host.selectedFill : entry.hovered ? view.host.hoverFill : "transparent"
                         border.color: entry.visualFocus ? view.host.accent : "transparent"
                     }
                     contentItem: RowLayout {
@@ -628,7 +628,7 @@ Item {
                                 implicitWidth: 8
                                 implicitHeight: 8
                                 radius: 4
-                                color: source.paused || source.waiting ? "#ad651b" : source.running ? "#008579" : "#7990aa"
+                                color: source.paused || source.waiting ? view.host.warningInk : source.running ? view.host.healthy : "#7990aa"
                             }
                             CopyText {
                                 objectName: "status-" + source.key
@@ -649,7 +649,7 @@ Item {
                             visible: source.paused || source.waiting || (source.running && !!source.stateData.due)
                             text: source.paused ? "New chats won’t be collected. Queued sessions wait until you resume."
                                   : source.waiting ? source.stateData.notice : source.stateData.due ? "Ready after " + view.timestamp(source.stateData.due) : ""
-                            color: source.waiting ? "#865016" : view.host.muted
+                            color: source.waiting ? view.host.warningInk : view.host.muted
                             font.pixelSize: 13
                         }
                         Disclosure {

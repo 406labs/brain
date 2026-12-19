@@ -11,6 +11,7 @@
 class Cortex : public QQuickPaintedItem
 {
     Q_OBJECT
+    Q_PROPERTY(bool dark READ dark WRITE setDark NOTIFY darkChanged)
     Q_PROPERTY(int semanticCount READ semanticCount NOTIFY layoutChanged)
     Q_PROPERTY(int pinCount READ pinCount NOTIFY layoutChanged)
     int generation = 0, placed = 0;
@@ -32,6 +33,7 @@ class Cortex : public QQuickPaintedItem
     bool searching = false, flat = false;
     QPointF pan;
     float yaw = 0, pitch = 0, zoom = 1;
+    bool darkMode = false;
     QImage surface;
     float cachedYaw = -1, cachedPitch = -1;
     QVector3D project(QVector3D p) const;
@@ -41,6 +43,14 @@ class Cortex : public QQuickPaintedItem
 public:
     using QQuickPaintedItem::QQuickPaintedItem;
     ~Cortex() override;
+    bool dark() const { return darkMode; }
+    void setDark(bool value) {
+        if (darkMode == value) return;
+        darkMode = value;
+        surface = {};
+        update();
+        emit darkChanged();
+    }
     int semanticCount() const { return placed; }
     int pinCount() const { return pins.size(); }
     QVector3D location(const QString &id) const;
@@ -67,6 +77,7 @@ public:
         update();
     }
 signals:
+    void darkChanged();
     void layoutChanged();
 private:
     QList<TitleLabel> labels;

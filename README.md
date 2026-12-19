@@ -4,6 +4,8 @@ A local memory library for everyday life and project work. The Qt Quick app, com
 
 ## Using the app
 
+Brain follows the system’s light or dark appearance, including both maps. Changing appearance keeps the current selection and view.
+
 - **Browse** opens the full list beside the map. Typing a search or choosing a topic also opens the list. With the search field empty, press ↓ or Return to browse from the keyboard. Escape closes an open memory first, then returns to the full map. Selections stay available across searches.
 - **Search** is ready when the window opens. Use ⌘F on macOS or Ctrl+F elsewhere. Press Return to open the first match. Search results show matching words or “Related by meaning”. Common English and Spanish words like “to” are ignored when the query also contains useful terms. Supersede keeps the old note in Archive. Edits check revisions to avoid overwriting another change.
 - **Short searches** like `brain cli` show notes containing both words when a full match is available. Brain can still find partial and related matches when there’s no full match. A GitHub CLI search recognizes both `gh` and `GitHub CLI`. The app groups lower-ranked results behind **Show more** when the top results score much higher. Expanding them also updates the map.

@@ -2,6 +2,8 @@
 #include "window.h"
 #include <QCryptographicHash>
 #include <QSignalSpy>
+#include <QScopeGuard>
+#include <QPalette>
 #include <QQuickItem>
 #include <QMimeData>
 #include <QPainter>
@@ -665,6 +667,36 @@ class WindowTest : public QObject
             QVERIFY2(draft.preview(i).contains("Orchard", Qt::CaseInsensitive), qPrintable(draft.preview(i)));
     }
 #endif
+    void appearanceFollowsSystem()
+    {
+        TestStore f;
+        VERIFY_OK(f.opened);
+        VERIFY_OK(f.store->create(draft("Orchard", "general"), theUser()));
+        Window w;
+        QVERIFY(w.open());
+        const auto original = QGuiApplication::palette();
+        const auto restore = qScopeGuard([&] { QGuiApplication::setPalette(original); });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto cortex = root->findChild<Cortex *>("cortex");
+        QVERIFY(cortex);
+        for (bool dark : {false, true, false}) {
+            auto palette = original;
+            palette.setColor(QPalette::Window, dark ? Qt::black : Qt::white);
+            palette.setColor(QPalette::WindowText, dark ? Qt::white : Qt::black);
+            QGuiApplication::setPalette(palette);
+            QTRY_COMPARE(root->property("dark").toBool(), dark);
+            QTRY_COMPARE(cortex->dark(), dark);
+            QCOMPARE(root->property("paper").value<QColor>().lightness() < 128, dark);
+            QCOMPARE(root->property("ink").value<QColor>().lightness() > 128, dark);
+            QCOMPARE(root->property("accentInk").value<QColor>().lightness() < 128, dark);
+            QTRY_COMPARE(cortex->pinCount(), 1);
+        }
+    }
     void rememberMapView()
     {
         TestStore f;
@@ -1749,9 +1781,9 @@ class WindowTest : public QObject
         click("saveGroup");
         QTRY_VERIFY(find("confirmationSurface"));
         capture("confirmation");
-        QCOMPARE(find("confirmationSurface")->property("color").value<QColor>(),QColor("#ffffff"));
+        QCOMPARE(find("confirmationSurface")->property("color").value<QColor>(),root->property("paper").value<QColor>());
         QVERIFY(find("confirmationMessage"));
-        QCOMPARE(find("confirmationMessage")->property("color").value<QColor>(),QColor("#152e4b"));
+        QCOMPARE(find("confirmationMessage")->property("color").value<QColor>(),root->property("ink").value<QColor>());
         QVERIFY(find("confirmationWarning"));
         QVERIFY(find("confirmationWarning")->property("text").toString().startsWith("1 suggestion"));
         QVERIFY(find("acceptConfirmation"));
