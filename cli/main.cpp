@@ -434,19 +434,27 @@ QJsonValue run(QString cmd, Args &a)
         return inbox(a, s, db);
     if (cmd == "get") {
         a.allow({"cwd"});
-        return visible(s, take(scopes.decide(a.opt("cwd", QDir::currentPath()))), a.one()).toJson();
+        Transaction snapshot(db, Database::TransactionMode::Deferred);
+        check(snapshot.status());
+        auto note = visible(s, take(scopes.decide(a.opt("cwd", QDir::currentPath()))), a.one());
+        check(snapshot.commit());
+        return note.toJson();
     }
     if (cmd == "search") {
         a.allow({"cwd", "area", "private", "limit"});
         SearchRequest r;
-        r.scope = take(scopes.decide(a.opt("cwd", QDir::currentPath())));
+        const auto cwd = a.opt("cwd", QDir::currentPath());
+        r.scope = take(scopes.decide(cwd));
         r.query = a.text();
         r.areaFilter = a.opt("area");
         r.limit = a.number("limit", 10);
         require(r.limit <= 200);
         r.includePrivate = a.has("private");
         Array rows;
-        for (const auto &m : take(hybrid(db, r))) {
+        const auto hits = take(hybrid(db, r));
+        if (!hits.isEmpty() && !canDeliver(db, cwd, hits, {}, r.includePrivate))
+            throw Outcome::conflict("Memory or access changed during search. Try again.");
+        for (const auto &m : hits) {
             Object evidence{{"exact", m.evidence.exact}};
             if (m.evidence.cosine)
                 evidence["cosine"] = *m.evidence.cosine;

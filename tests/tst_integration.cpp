@@ -107,6 +107,58 @@ private slots:
             QCOMPARE(read(path), "{\"later\":true}");
         }
     }
+
+    void deliveryRechecksRankedResults()
+    {
+        TestStore f;
+        const auto folder = f.env.root();
+        Database reader;
+        VERIFY_OK(reader.open(f.env.databasePath(), {Database::Mode::ReadOnly, 30}));
+        auto fields = draft("The reference shelf holds ATLAS-519.", "general");
+        auto note = f.store->create(fields, theUser());
+        VERIFY_OK(note);
+        SearchRequest request;
+        request.query = "ATLAS-519";
+        request.mode = SearchMode::Injection;
+        request.scope = *Scopes(reader).decide(folder);
+        auto ranked = Search(reader).run(request);
+        VERIFY_OK(ranked);
+        QCOMPARE(ranked->size(), 1);
+        VERIFY_OK(Learning::setBrainPaused(f.db, true));
+        QVERIFY(!canDeliver(reader, folder, *ranked, "codex"));
+        QVERIFY(canDeliver(reader, folder, *ranked, {}));
+        VERIFY_OK(Learning::setBrainPaused(f.db, false));
+        for (const auto &agent : providerIds()) {
+            Learning learner(f.db, agent);
+            QVERIFY(canDeliver(reader, folder, *ranked, agent));
+            VERIFY_OK(learner.configure("recall-off"));
+            QVERIFY(!canDeliver(reader, folder, *ranked, agent));
+            VERIFY_OK(learner.configure("recall-on"));
+        }
+        ScopeRule rule;
+        rule.pattern = folder;
+        rule.areasAllowed = {"prefs"};
+        Scopes scopes(f.db);
+        auto deny = scopes.addRule(rule, theUser());
+        VERIFY_OK(deny);
+        QVERIFY(!canDeliver(reader, folder, *ranked, "codex"));
+        QVERIFY(!canDeliver(reader, folder, *ranked, {}));
+        VERIFY_OK(scopes.removeRule(deny->id, theUser()));
+        QVERIFY(canDeliver(reader, folder, *ranked, "claude"));
+        Document file;
+        file.name = "notes.txt";
+        file.digest = "example";
+        file.bytes = "personal";
+        fields.sensitivity = Sensitivity::Normal;
+        auto attached = Documents(f.db).save(note->id, note->rev, fields, {}, {file});
+        VERIFY_OK(attached);
+        QCOMPARE(attached->rev, note->rev);
+        QVERIFY(!canDeliver(reader, folder, *ranked, "claude"));
+        QVERIFY(canDeliver(reader, folder, *ranked, {}));
+        fields.sensitivity = Sensitivity::Sealed;
+        VERIFY_OK(f.store->update(note->id, note->rev, fields, theUser()));
+        QVERIFY(!canDeliver(reader, folder, *ranked, {}, true));
+    }
 };
 
 QTEST_GUILESS_MAIN(IntegrationTest)

@@ -1247,7 +1247,11 @@ Result<Memory> Store::getForAgent(const QString &id, bool allowPrivate)
     const Result<Memory> loaded = d->load(id);
     if (!loaded)
         return loaded;
-    const bool hidden = loaded->sensitivity == Sensitivity::Sealed
+    const auto now = d->now();
+    const bool hidden = loaded->status != MemoryStatus::Active
+                        || (loaded->validFrom && *loaded->validFrom > now)
+                        || (loaded->validUntil && *loaded->validUntil < now)
+                        || loaded->sensitivity == Sensitivity::Sealed
                         || (loaded->sensitivity == Sensitivity::Private && !allowPrivate);
     // The same answer as for an id that does not exist, so nothing can be inferred from it.
     return hidden ? Result<Memory>(noMemory(id)) : loaded;

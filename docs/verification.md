@@ -35,5 +35,6 @@ profiles and simulated learning providers.
 - Migration tests open each older schema with a Private memory twice and check the search index.
 - Recovery tests reopen a backup in a separate location and verify sealed attachment bytes and search.
 - Setup tests simulate scheduler failures and retries with temporary files. They also force a failed settings write after hook installation for each agent and check that concurrent edits survive rollback. They leave the system login items alone.
+- Delivery tests rank a note on a read-only connection, change access, privacy or attachments from another connection and check the final decision before delivery.
 - The long-session test advances a simulated clock through 145 turns per provider. It reopens
   the database between batches and checks that each eligible turn reaches its provider once.

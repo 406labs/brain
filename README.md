@@ -35,6 +35,8 @@ The app keeps notes and embeddings on this device. Any text recalled into an age
 - **Private** notes require an explicit lookup from a personal scope. Agent search needs `--private`. Direct lookup by ID also checks the scope. New notes under money, health, and people default to private.
 - **Sealed** notes never appear in agent results or hooks. Owner commands such as history, backups and Markdown exports include sensitive content. Protect those files.
 
+Agent search and direct lookup by ID return only active memories within their validity dates. After you archive or replace a memory, an agent with its old ID gets the same response as for a missing memory. You can still inspect its history.
+
 ## Writing and attaching files
 
 Choose **New memory** or drop files or folders onto the library. Add a title and note if you like. Use the toolbar to turn selected lines into bullets, checklists or quotes. Return continues a list and a second Return ends it. Save with ⌘S on macOS or Ctrl+S elsewhere.

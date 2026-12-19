@@ -54,6 +54,7 @@ private slots:
     void privateAreasComeFromSettings();
     void movingIntoAPrivateAreaRaisesSensitivity();
     void userMaySetAnySensitivity();
+    void agentReadsRequireActiveAndCurrent();
     void agentReadsNeverShowSealedOrUnallowedPrivate();
     void secretsAreRefusedEverywhere();
     void onlyTheUserChangesMemoriesDirectly();
@@ -792,6 +793,37 @@ void StoreTest::userMaySetAnySensitivity()
     const auto normal = store().create(open, theUser());
     VERIFY_OK(normal);
     QCOMPARE(normal->sensitivity, Sensitivity::Normal);
+}
+
+void StoreTest::agentReadsRequireActiveAndCurrent()
+{
+    auto fields = draft("A short lived announcement.", "general");
+    fields.validFrom = formatTime(t->clock.now().addSecs(1));
+    fields.validUntil = formatTime(t->clock.now().addSecs(2));
+    const auto note = store().create(fields, theUser());
+    VERIFY_OK(note);
+    auto checkHidden = [&](const QString &id) {
+        VERIFY_OK(store().get(id));
+        for (bool allow : {false, true})
+            QCOMPARE(store().getForAgent(id, allow).code(), ResultCode::NotFound);
+    };
+    checkHidden(note->id);
+    for (int i = 0; i < 2; ++i) {
+        t->clock.advanceSecs(1);
+        VERIFY_OK(store().getForAgent(note->id, false));
+    }
+    t->clock.advanceSecs(1);
+    checkHidden(note->id);
+    const auto old = store().create(draft("The old schedule.", "general"), theUser());
+    VERIFY_OK(old);
+    auto next = store().supersede(old->id, 1, draft("The new schedule.", "general"), theUser());
+    VERIFY_OK(next);
+    checkHidden(old->id);
+    const auto id = next->current.id;
+    VERIFY_OK(store().archive(id, 1, theUser()));
+    checkHidden(id);
+    VERIFY_OK(store().restore(id, theUser()));
+    VERIFY_OK(store().getForAgent(id, false));
 }
 
 void StoreTest::agentReadsNeverShowSealedOrUnallowedPrivate()

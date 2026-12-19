@@ -15,6 +15,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <brain/learning.h>
+#include <brain/documents.h>
 #include <brain/store.h>
 #include <cstdlib>
 namespace brain
@@ -224,6 +225,40 @@ QJsonObject hookStatus()
     }
     return status;
 }
+bool canDeliver(Database &db, const QString &cwd, const QList<SearchResult> &results,
+                const QString &automaticAgent, bool includePrivate)
+{
+    // Ranking may have waited for the embedding helper. Check the actual
+    // delivery against a fresh snapshot, including file-only changes.
+    if (db.inTransaction())
+        return false;
+    const auto before = db.dataVersion();
+    Transaction snapshot(db, Database::TransactionMode::Deferred);
+    if (!before || !snapshot.status())
+        return false;
+    const bool automatic = !automaticAgent.isEmpty();
+    if (automatic && (Learning::brainPaused(db) || !Learning(db, automaticAgent).recallConfigured()))
+        return false;
+    const auto scope = Scopes(db).decide(cwd);
+    if (!scope)
+        return false;
+    Store store(db);
+    for (const auto &hit : results) {
+        const auto note = store.getForAgent(hit.id, !automatic && includePrivate && scope->allowPrivate);
+        if (!note || note->rev != hit.rev || !scope->allows(note->area))
+            return false;
+        if (automatic) {
+            const auto files = Documents(db).hasFiles(hit.id);
+            if (!files || *files)
+                return false;
+        }
+    }
+    if (!snapshot.commit())
+        return false;
+    const auto after = db.dataVersion();
+    return after && *after == *before;
+}
+
 int hook(QString op, QString agent)
 {
     if (qEnvironmentVariableIsSet("BRAIN_EXTRACTING"))
@@ -344,6 +379,7 @@ int hook(QString op, QString agent)
         results = *found;
     }
     QStringList emitted;
+    QList<SearchResult> selected;
     const int used = state["bytes"].toInt();
     int limit = qMin(start ? 600 : 1200, 9000 - used), n = 0;
     for (const auto &m : results) {
@@ -360,6 +396,7 @@ int hook(QString op, QString agent)
         text += line;
         state[m.id] = m.rev;
         emitted << m.id;
+        selected << m;
         if (++n == 5)
             break;
     }
@@ -371,8 +408,8 @@ int hook(QString op, QString agent)
             save(key, QJsonDocument(state).toJson(QJsonDocument::Compact));
         return 0;
     }
-    if (text.toUtf8().size() > limit || budget.hasExpired() || Learning::brainPaused(db) ||
-        !learner.recallConfigured())
+    if (text.toUtf8().size() > limit || budget.hasExpired() || !canDeliver(db, cwd, selected, agent) ||
+        budget.hasExpired())
         return 0;
     state["bytes"] = used + text.toUtf8().size();
     if (!save(key, QJsonDocument(state).toJson(QJsonDocument::Compact)))

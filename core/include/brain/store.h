@@ -112,8 +112,8 @@ public:
 
     // Everything, sealed and private included. For the window and for user commands.
     Result<Memory> get(const QString &id);
-    // What may be shown to an agent: a sealed memory is NotFound, exactly as if it did not exist,
-    // and so is a private one unless `allowPrivate` (the current folder's scope allows private).
+    // Agent lookup follows search visibility. Inactive, out-of-date, sealed and
+    // disallowed private memories are indistinguishable from missing IDs.
     Result<Memory> getForAgent(const QString &id, bool allowPrivate);
     Result<QList<Memory>> list(const MemoryFilter &filter = {});
     // Oldest first: revision 1 is the memory as it was created.
