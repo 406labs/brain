@@ -26,8 +26,7 @@ The earlier [Codex](spike/codex.md), [Claude](spike/claude-hooks.md) and [embedd
 
 ## macOS development build
 
-CI checks out the pinned llama.cpp revision, installs Qt Quick with Homebrew and runs CTest.
-Run the same build commands as in the README on a Mac with Qt installed. The headless tests
+Follow the build commands in the README on a Mac with Qt Quick installed. The headless tests
 need local sockets and access to Apple Vision for the generated OCR fixtures. They use temporary
 profiles and simulated learning providers.
 
