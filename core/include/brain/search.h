@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 #include <optional>
 
@@ -36,9 +37,8 @@ struct ModeSwitch
 
 // Every number the ranking depends on, in one place.
 //
-// PROVISIONAL. None of these has been calibrated: that needs the labelled set planned for
-// Phase 4 (Spanish/English pairs, identifiers, prompts that must inject nothing). The only
-// property to rely on is that Injection is never looser than Explicit.
+// Provisional. Local bilingual recall probes cover a single library and model.
+// Recheck these cutoffs across collections before treating them as calibrated.
 struct SearchTuning
 {
     // A keyword hit makes a memory eligible when its BM25 score is at least this. Scores are
@@ -55,6 +55,10 @@ struct SearchTuning
     double keywordsWeight = 3.0;
     double bodyWeight = 1.0;
 
+    // Keep semantic neighbors within this cosine distance of the best match.
+    double semanticWindow = 2.0;
+    // Interactive retrieval can abstain. Internal duplicate checks need broad candidates.
+    bool focused = false;
     bool requireTwoKeywords = false; // suppress incidental matches in long prompts
     int rrfK = 60;             // reciprocal rank fusion constant
     int candidateLimit = 100;  // how many rows each retriever may return
@@ -85,6 +89,7 @@ struct SearchEvidence
     std::optional<double> bm25;   // keyword score, positive, higher is better
     bool exact = false;           // an identifier from the query appears in it literally
     int exactTerms = 0;           // how many of the query's identifiers do
+    QStringList matchedTerms;     // literal evidence for explicit searches
     std::optional<double> cosine; // similarity to the query, when a current vector exists
 };
 

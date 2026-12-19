@@ -1,0 +1,623 @@
+#include "cortex.h"
+#include "models.h"
+#include <brain/store.h>
+#include <QFile>
+#include <QGuiApplication>
+#include <QPainter>
+#include <QPainterPath>
+#include <QVector2D>
+#include <QtEndian>
+#include <algorithm>
+#include <cmath>
+
+namespace {
+struct Vertex {
+    QVector3D point, normal;
+    float sulcus;
+};
+struct Mesh {
+    QList<Vertex> vertices;
+    QList<int> indices;
+    Mesh()
+    {
+        QFile file(":/atlas/cortex.bin");
+        if (!file.open(QIODevice::ReadOnly) || file.size() != 409632)
+            return;
+        const auto bytes = file.readAll();
+        auto cursor = bytes.constData();
+        auto read = [&]() {
+            auto value = qFromLittleEndian<qint16>(cursor);
+            cursor += 2;
+            return value;
+        };
+        for (int side = 0; side != 2; ++side) {
+            for (int i = 0; i < 10242; ++i) {
+                float x = read()/256.f, y = read()/256.f, z = read()/256.f;
+                vertices << Vertex{{x,y,z}, {}, read()/10000.f};
+            }
+            for (int i = 0; i < 61440; ++i)
+                indices << (read() + side * 10242);
+        }
+        for (int i = 0; i < indices.size(); i += 3) {
+            auto &a = vertices[indices[i]], &b = vertices[indices[i+1]], &c = vertices[indices[i+2]];
+            const auto n = QVector3D::crossProduct(b.point-a.point,c.point-a.point);
+            a.normal += n;
+            b.normal += n;
+            c.normal += n;
+        }
+        for (auto &v : vertices)
+            v.normal.normalize();
+    }
+};
+const Mesh &mesh()
+{
+    static const Mesh model;
+    return model;
+}
+struct Camera {
+    QVector3D right, up, eye;
+    Camera(float yaw, float pitch)
+    {
+        float h = yaw + 1.13f, v = pitch + .48f;
+        right = {std::cos(h),-std::sin(h),0};
+        eye = {std::sin(h)*std::cos(v),std::cos(h)*std::cos(v),std::sin(v)};
+        up = QVector3D::crossProduct(right,eye);
+    }
+    QVector3D transform(QVector3D point) const
+    {
+        return {QVector3D::dotProduct(point,right),-QVector3D::dotProduct(point,up),
+                QVector3D::dotProduct(point,eye)};
+    }
+};
+struct Sample { float x,y,z,light; };
+
+// Gouraud shading plus the mesh's measured sulcal depth. Rasterize to a fixed
+// working size so hovering, highlighting and zooming never rebuild the cortex.
+QImage render(const Camera &camera, int size)
+{
+    QImage image(size,size,QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QVector<float> depth(size*size,-1000);
+    QVector<Sample> points;
+    const auto &model = mesh();
+    points.reserve(model.vertices.size());
+    for (const auto &v : model.vertices) {
+        auto n = camera.transform(v.normal), p = camera.transform(v.point);
+        const float diffuse = -.38f*n.x() - .65f*n.y() + .62f*n.z();
+        const float value = .51f + .28f*diffuse - .22f*v.sulcus + .0017f*p.z();
+        points << Sample{size*(.5f+p.x()/200), size*(.5f+p.y()/200), p.z(), value};
+    }
+    QRgb tint[256];
+    for (int i=0; i<256; ++i) {
+        const float f = i/255.f;
+        tint[i] = qRgb(37+196*f,82+163*f,148+107*f);
+    }
+    for (int i=0; i<model.indices.size(); i+=3) {
+        const auto a = points[model.indices[i]], b = points[model.indices[i+1]], c = points[model.indices[i+2]];
+        const float det = (b.y-c.y)*(a.x-c.x)+(c.x-b.x)*(a.y-c.y);
+        if (std::abs(det) < .001f) continue;
+        const int x0 = qMax(0,int(std::min({a.x,b.x,c.x}))), x1 = qMin(size-1,int(std::max({a.x,b.x,c.x})));
+        const int y0 = qMax(0,int(std::min({a.y,b.y,c.y}))), y1 = qMin(size-1,int(std::max({a.y,b.y,c.y})));
+        for (int y=y0; y<=y1; ++y) {
+            auto row = reinterpret_cast<QRgb *>(image.scanLine(y));
+            auto z = depth.data()+y*size;
+            for (int x=x0; x<=x1; ++x) {
+                const float u=((b.y-c.y)*(x-c.x)+(c.x-b.x)*(y-c.y))/det;
+                const float v=((c.y-a.y)*(x-c.x)+(a.x-c.x)*(y-c.y))/det;
+                const float w=1-u-v;
+                if (u<0 || v<0 || w<0) continue;
+                const float d = u*a.z+v*b.z+w*c.z;
+                if (d <= z[x]) continue;
+                z[x] = d;
+                row[x] = tint[qBound(0, int(255*(u*a.light+v*b.light+w*c.light)), 255)];
+            }
+        }
+    }
+    return image;
+}
+}
+void Cortex::orient(double horizontal, double vertical, double magnification)
+{
+    yaw = horizontal;
+    pitch = vertical;
+    zoom = magnification;
+    update();
+}
+
+void Cortex::translateMap(QPointF offset, double magnification)
+{
+    pan = offset;
+    zoom = magnification;
+    placeTitles();
+    update();
+}
+
+void Cortex::geometryChange(const QRectF &now, const QRectF &before)
+{
+    QQuickPaintedItem::geometryChange(now,before);
+    if (now.size()!=before.size()) placeTitles();
+}
+
+QVector3D Cortex::project(QVector3D p) const { return flat ? p : Camera(yaw,pitch).transform(p); }
+float Cortex::scale() const { return std::min(width()/224.,height()/180.) * zoom; }
+QPointF Cortex::screen(QVector3D p) const
+{
+    if (flat) {
+        const double margin = std::clamp(width() * .19, 145., 275.);
+        const double rx = std::max(1., (width()*.5 - margin)/.8);
+        const double ry = std::max(1., (height()*.5 - 28)/.8);
+        return QPointF(width()/2,height()/2) + pan + zoom*QPointF(p.x()*rx,p.y()*ry);
+    }
+    return QPointF(width()/2,height()/2) + project(p).toPointF()*scale();
+}
+namespace {
+// Spread sites across a disk with a golden-angle spiral. Lift them onto
+// a shallow unit cap for the same neighbor optimization used by the globe.
+QList<QVector3D> planarSites(int count)
+{
+    QList<QVector3D> sites;
+    for (int i=0; i<count; ++i) {
+        const float r = .8f * std::sqrt(float(i) / std::max(6, count-1));
+        const float angle = i * 2.39996323f;
+        sites.append({r*std::cos(angle), r*std::sin(angle), std::sqrt(1-r*r)});
+    }
+    return sites;
+}
+
+// Use outer folds on both sides. The original camera must never constrain
+// which hemisphere is eligible for a memory.
+QList<QVector3D> surfaceSites(int count)
+{
+    struct Site { QVector3D point, radial; float clearance = 4; };
+    QList<Site> candidates;
+    for (const auto &v : mesh().vertices) {
+        const auto radial = v.point.normalized();
+        if (std::abs(v.point.x()) > 4 && v.sulcus < .15f &&
+            QVector3D::dotProduct(v.normal, radial) > .24f && v.point.length() > 49)
+            candidates.append({v.point, radial});
+    }
+    QList<QVector3D> sites;
+    // The golden angle distributes directions over the sphere. Snap to
+    // mesh vertices while maintaining separation in 3D, even in deep folds.
+    for (int i = 0; i < count && !candidates.isEmpty(); ++i) {
+        const float x = 1 - (2.f*i+1)/count;
+        const float angle = i * 2.39996323f + .64f;
+        const float r = std::sqrt(1-x*x);
+        const QVector3D target(x, r*std::cos(angle), r*std::sin(angle));
+        int best = 0;
+        float score = -1e6;
+        for (int j = 0; j < candidates.size(); ++j) {
+            const auto &v = candidates.at(j);
+            float fit = QVector3D::dotProduct(v.radial, target)
+                      - 3.f * std::max(0.f, 4.f/count - v.clearance);
+            if (v.point.x()*x < 0) fit -= 10;
+            if (fit > score) { score = fit; best = j; }
+        }
+        const auto chosen = candidates.takeAt(best);
+        sites << chosen.point;
+        for (auto &v : candidates)
+            v.clearance = std::min(v.clearance,(chosen.radial-v.radial).lengthSquared());
+    }
+    return sites;
+}
+}
+
+Cortex::~Cortex()
+{
+    layoutWorker.clear();
+    layoutWorker.waitForDone();
+}
+
+void Cortex::populate(const QVariantList &clusters, const QString &model, bool planar, const QVariantMap &names,
+                      const QVariantMap &links)
+{
+    const bool switched = flat != planar;
+    flat = planar;
+    titles = names;
+    ++generation;
+    layoutWorker.clear();
+    QList<MapPin> next;
+    QList<Group> topics;
+    QList<QStringList> members;
+    int total = 0;
+    for (const auto &cluster : clusters) {
+        const auto data = cluster.toMap();
+        auto ids = data["ids"].toStringList();
+        if (ids.isEmpty()) continue;
+        if (total >= 700) break;
+        ids = ids.mid(0,700-total);
+        members << ids;
+        const int files = data["files"].toInt();
+        const int hidden = data["hiddenCount"].toInt();
+        const auto detail = files ? QString::number(files) + (files == 1 ? " file" : " files")
+            : hidden ? QString("Browse %1  ›").arg(hidden) : QString();
+        topics.append({data["name"].toString(),QColor(data["color"].toString()),detail,hidden > 0});
+        total += ids.size();
+    }
+    auto sites = flat ? planarSites(total) : surfaceSites(total);
+    const Camera camera(0,0);
+    const int rows = (topics.size()+1)/2;
+    QStringList ids;
+    for (int round=0; !sites.isEmpty(); ++round) {
+        for (int g=0; g<members.size() && !sites.isEmpty(); ++g) {
+            if (round>=members[g].size()) continue;
+            const float y = rows > 1 ? 1.5f * (g/2) / (rows-1) - .75f : 0;
+            const float x = std::sqrt(1-y*y) * (g%2 ? 1 : -1);
+            const auto target = topics.size()==1 ? QVector3D(0,0,1)
+                : QVector3D(x,y,(g%2 == (g/2)%2) ? .6f : -.6f);
+            const QVector3D planarTarget(target.x()*.54f, target.y()*.70f, 0);
+            int best=0;
+            float score=-10;
+            for (int i=0; i<sites.size(); ++i) {
+                const float fit = flat ? -(sites[i]-planarTarget).toVector2D().lengthSquared()
+                                       : QVector3D::dotProduct(camera.transform(sites[i].normalized()),target);
+                if (fit>score) { score=fit; best=i; }
+            }
+            const auto point = sites.takeAt(best);
+            int parent=-1;
+            float nearest=1e9;
+            for (int k=0;k<next.size();++k) {
+                if (next[k].group!=g || topics[g].overflow) continue;
+                const auto d = (next[k].point-point).lengthSquared();
+                if (d<nearest) { nearest=d; parent=k; }
+            }
+            ids << members[g][round];
+            next.append({ids.last(),point,g,parent});
+        }
+    }
+    if (model == "documents") {
+        // Reserve the ordinary atlas for memories. Document edges come only
+        // from the opened collection, never from the agent embedding index.
+        for (auto &pin : next) pin.parent = -1;
+        for (int i = 0; i < next.size(); ++i) {
+            for (const auto &id : links.value(next[i].id).toStringList()) {
+                const int target = ids.indexOf(id);
+                if (target < 0) continue;
+                int root = target;
+                while (next[root].parent >= 0) root = next[root].parent;
+                if (root == i) continue;
+                next[i].parent = target;
+                break;
+            }
+        }
+    }
+    const auto spec = brain::lookup(model);
+    const bool useVectors = ids.size() >= 2 && !spec.id.isEmpty();
+    // An unrelated database write can refresh the same library. Keep the
+    // settled view until replacement positions arrive, avoiding a flash.
+    if (switched || !useVectors || !placed || previous != clusters) {
+        groups = topics;
+        pins = next;
+        if (flat) relaxGraph(pins);
+        placed = 0;
+        placeTitles();
+        update();
+        emit layoutChanged();
+    } else placeTitles();
+    previous = clusters;
+    if (!useVectors) return;
+
+    // A search or model switch can replace this selection mid-computation.
+    // Keep only the latest pending job and discard stale completions.
+    layoutWorker.setMaxThreadCount(1);
+    const auto path = brain::Paths::fromEnvironment().databasePath();
+    layoutWorker.start([this, path, ids, spec, planar, version=generation, layout=std::move(next)]() mutable {
+        brain::Database db;
+        int count = 0;
+        if (db.open(path, {brain::Database::Mode::ReadOnly,100})) {
+            auto vectors = brain::Store(db).mapEmbeddings(ids,spec.embeddingKey());
+            if (vectors) count = arrangeByMeaning(layout,*vectors);
+        }
+        if (planar) relaxGraph(layout);
+        QMetaObject::invokeMethod(this,[this,version,count,layout=std::move(layout)] {
+            if (version != generation) return;
+            pins = layout;
+            placed = count;
+            placeTitles();
+            update();
+            emit layoutChanged();
+        },Qt::QueuedConnection);
+    });
+}
+QVector3D Cortex::location(const QString &id) const
+{
+    for (const auto &pin : pins)
+        if (pin.id==id) return pin.point;
+    return {};
+}
+bool Cortex::behind(const QString &id) const
+{
+    return project(location(id)).z()<0;
+}
+QPointF Cortex::facing(const QString &id) const
+{
+    const auto v = location(id).normalized();
+    if (v.isNull()) return {yaw,pitch};
+    const float horizontal = std::atan2(v.x(),v.y()) - 1.13f;
+    return {yaw + std::remainder(horizontal-yaw,6.2831853f),std::asin(v.z())-.48f};
+}
+void Cortex::illuminate(const QStringList &results, bool filtering, const QStringList &recalls,
+                        const QStringList &selected, const QString &hover, QColor tint)
+{
+    eventColor = tint;
+    const QSet<QString> next(results.begin(),results.end());
+    const bool changed = searching != filtering || (filtering && matches != next);
+    matches = next;
+    live = QSet<QString>(recalls.begin(),recalls.end());
+    chosen = QSet<QString>(selected.begin(),selected.end());
+    searching = filtering;
+    hovered = hover;
+    if (changed) placeTitles();
+    update();
+}
+static QFont labelFont()
+{
+    auto font = QGuiApplication::font();
+    font.setPixelSize(13);
+    font.setWeight(QFont::DemiBold);
+    return font;
+}
+static QFont titleFont()
+{
+    auto font = QGuiApplication::font();
+    font.setPixelSize(12);
+    font.setWeight(QFont::Medium);
+    return font;
+}
+
+void Cortex::placeTitles()
+{
+    labels.clear();
+    if (!flat || zoom < 1.25f || titles.isEmpty()) return;
+    const QRectF canvas = boundingRect().adjusted(4,4,-4,-4);
+    const QFontMetrics metrics(titleFont());
+    const int maxWidth = std::min(226, int(84*zoom));
+    QList<QRectF> occupied;
+    for (const auto &pin : pins) {
+        const auto point = screen(pin.point);
+        occupied.append(QRectF(point-QPointF(12,12),QSizeF(24,24)));
+        if (pin.parent<0) continue;
+        const auto start = screen(pins[pin.parent].point);
+        const auto delta = point-start;
+        const int steps = int(QLineF(start,point).length()/12);
+        for (int k=1; k<steps; ++k) {
+            const double t = double(k)/steps;
+            const auto mid = start+delta*t+QPointF(-delta.y(),delta.x())*(.16*t*(1-t));
+            if (canvas.contains(mid)) occupied.append(QRectF(mid-QPointF(4,4),QSizeF(8,8)));
+        }
+    }
+    // Prefer the same side as we zoom. Labels never cover another dot,
+    // and both painting and clicks use this exact placement.
+    for (const auto &pin : pins) {
+        const auto point = screen(pin.point);
+        if (!canvas.contains(point) || (searching && !matches.contains(pin.id))) continue;
+        const auto title = titles.value(pin.id).toString().simplified();
+        if (title.isEmpty()) continue;
+        const auto text = metrics.elidedText(title,Qt::ElideRight,maxWidth);
+        const double w = metrics.horizontalAdvance(text)+10, h = metrics.height()+6;
+        for (const auto &offset : {QPointF(-w/2,14), QPointF(-w/2,-14-h),
+                                   QPointF(14,-h/2), QPointF(-14-w,-h/2)}) {
+            const QRectF box(point+offset,QSizeF(w,h));
+            if (!canvas.contains(box)) continue;
+            if (std::any_of(occupied.cbegin(),occupied.cend(),[&](const QRectF &r) { return r.intersects(box); }))
+                continue;
+            labels.append({pin.id,text,box});
+            occupied.append(box.adjusted(-4,-2,4,2));
+            break;
+        }
+    }
+}
+
+QSet<QString> Cortex::neighborhood(const QString &id) const
+{
+    QSet<QString> nearby;
+    if (!flat || id.isEmpty() || id.startsWith("group:")) return nearby;
+    for (const auto &pin : pins) {
+        if (pin.id == id) nearby.insert(id);
+        if (pin.parent < 0) continue;
+        const auto &parent = pins[pin.parent];
+        if (pin.id == id) nearby.insert(parent.id);
+        if (parent.id == id) nearby.insert(pin.id);
+    }
+    return nearby;
+}
+
+QPointF Cortex::tooltipPosition(const QString &id, qreal w, qreal h) const
+{
+    const auto anchor = position(id);
+    const auto nearby = neighborhood(id);
+    const QRectF canvas = boundingRect().adjusted(5,5,-5,-5);
+    for (double gap : {18.,52.,86.}) {
+        for (const auto &offset : {QPointF(-w/2,-h-gap),QPointF(-w/2,gap),
+                                   QPointF(gap,-h/2),QPointF(-gap-w,-h/2)}) {
+            const QRectF box(anchor+offset,QSizeF(w,h));
+            if (!canvas.contains(box)) continue;
+            const auto expanded = box.adjusted(-10,-10,10,10);
+            if (std::none_of(nearby.cbegin(),nearby.cend(),[&](const QString &key) {
+                    return expanded.contains(position(key));
+                })) return box.topLeft();
+        }
+    }
+    return {qBound(5.,anchor.x()-w/2,std::max(5.,width()-w-5)),
+            anchor.y()>h+22 ? anchor.y()-h-18 : anchor.y()+18};
+}
+QRectF Cortex::labelRect(int g, QString *text) const
+{
+    const QFontMetrics metrics(labelFont());
+    // Give the margins back to the labels when the window widens or the
+    // model is zoomed out. Bound the height to keep adjacent topics clear.
+    const int available = flat ? int(std::clamp(width()*.19,145.,275.)-57.)
+                               : int(std::clamp((width()-scale()*164.)/2-51., 100., 310.));
+    QString rest = groups[g].title.simplified();
+    QStringList lines;
+    while (lines.size() < 2 && metrics.horizontalAdvance(rest) > available) {
+        int split = rest.lastIndexOf(' ');
+        while (split > 0 && metrics.horizontalAdvance(rest.left(split)) > available)
+            split = rest.lastIndexOf(' ', split - 1);
+        if (split <= 0)
+            break;
+        lines << rest.left(split);
+        rest = rest.mid(split + 1);
+    }
+    lines << metrics.elidedText(rest, Qt::ElideRight, available);
+    int widest = 0;
+    for (const auto &line : lines)
+        widest = std::max(widest, metrics.horizontalAdvance(line));
+    if (text) *text = lines.join('\n');
+    const auto &detail = groups[g].detail;
+    const double w = std::max(widest, metrics.horizontalAdvance(detail)) + 21;
+    const double h = 32 + (lines.size()-1)*metrics.lineSpacing() + (detail.isEmpty() ? 0 : 17);
+    const int rows = (groups.size()+1)/2;
+    const double y = rows == 1 ? .20 : .138 + .72 * (g/2) / (rows-1);
+    return {g%2 ? width()-w-20 : 20, y*height()-h/2,w,h};
+}
+QPointF Cortex::position(const QString &id) const
+{
+    for (const auto &pin : pins)
+        if (pin.id==id) return screen(pin.point);
+    return {-1,-1};
+}
+QString Cortex::hit(double x,double y) const
+{
+    double radius = 11;
+    QString best;
+    for (const auto &pin : pins) {
+        double d=QLineF(screen(pin.point),QPointF(x,y)).length();
+        if (d<radius && (!searching || matches.contains(pin.id))) { radius=d; best=pin.id; }
+    }
+    if (best.isEmpty() && zoom<=1.08 && (!flat || pan.isNull()))
+        for (int i=0;i<groups.size();++i)
+            if (labelRect(i).contains(x,y)) return "group:" + groups[i].title;
+    if (best.isEmpty() && flat && zoom>=1.25)
+        for (const auto &label : titleLabels())
+            if (label.box.contains(x,y)) return label.id;
+    return best;
+}
+void Cortex::paint(QPainter *p)
+{
+    if (width()<1 || height()<1) return;
+    if (!flat && (surface.isNull() || cachedYaw!=yaw || cachedPitch!=pitch)) {
+        surface = render(Camera(yaw,pitch),1024);
+        cachedYaw=yaw;
+        cachedPitch=pitch;
+    }
+    p->setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    const auto side = scale()*200.;
+    if (!flat) p->drawImage(QRectF((width()-side)/2,(height()-side)/2,side,side),surface);
+    QList<int> children(flat ? pins.size() : 0,0);
+    const auto nearby = neighborhood(hovered);
+    const bool inspecting = !nearby.isEmpty();
+    for (const auto &pin : pins) {
+        if (pin.parent<0) continue;
+        if (flat) ++children[pin.parent];
+        const auto &prev = pins[pin.parent];
+        const QPointF a = screen(prev.point), b = screen(pin.point), delta=b-a;
+        QPainterPath path(a);
+        path.quadTo((a+b)*.5+QPointF(-delta.y(),delta.x())*(flat ? .08 : .18),b);
+        const bool distant = project(pin.point).z()<0 || project(prev.point).z()<0;
+        const bool incident = pin.id==hovered || prev.id==hovered;
+        const bool emphasize = incident || live.contains(pin.id) || live.contains(prev.id);
+        p->setOpacity(emphasize ? .95 : inspecting ? .09 : searching ? .14 : distant ? .21 : .73);
+        p->setPen(QPen(Qt::white,2.6));
+        p->drawPath(path);
+        p->setPen(QPen(groups[pin.group].color, inspecting && incident ? 2.6 : 1.25));
+        p->drawPath(path);
+    }
+    QSet<int> anchors;
+    if (zoom<=1.08 && (!flat || pan.isNull())) {
+        p->setFont(labelFont());
+        for (int i=0;i<groups.size();++i) {
+            const auto &g=groups[i];
+            QString label;
+            const auto box=labelRect(i, &label);
+            const auto start=QPointF(i%2 ? box.left()-6 : box.right()+6,box.center().y());
+            // A topic can span multiple semantic neighborhoods. Lead to a
+            // nearby example on this side instead of drawing across the map.
+            int anchor=-1;
+            double shortest=1e9;
+            for (int j=0; j<pins.size(); ++j) {
+                const auto &pin = pins.at(j);
+                if (pin.group!=i) continue;
+                const double score = QLineF(start,screen(pin.point)).length()
+                    + (project(pin.point).z()<0 ? .15*width() : 0)
+                    + (searching && !matches.contains(pin.id) ? width() : 0);
+                if (score < shortest) { shortest=score; anchor=j; }
+            }
+            if (anchor<0) continue;
+            anchors.insert(anchor);
+            const auto end=screen(pins[anchor].point);
+            p->setOpacity(inspecting ? .16 : .84);
+            p->setBrush(Qt::NoBrush);
+            QPainterPath path(start);
+            path.lineTo((start.x()+end.x())*.5,start.y());
+            path.lineTo(end);
+            p->setPen(QPen(QColor("#ffffff"),2.7));
+            p->drawPath(path);
+            p->setPen(QPen(g.color,1.15));
+            p->drawPath(path);
+            p->setOpacity(1);
+            p->setBrush(QColor("#eef6ff"));
+            p->setPen(Qt::NoPen);
+            p->drawRoundedRect(box.adjusted(-6,1,5,-1),7,7);
+            p->setBrush(g.color);
+            p->drawEllipse(QPointF(box.left()+5,box.center().y()),4.3,4.3);
+            p->setPen(QColor("#183857"));
+            p->drawText(box.adjusted(16,0,0,g.detail.isEmpty() ? 0 : -17),Qt::AlignVCenter|Qt::AlignLeft,label);
+            if (!g.detail.isEmpty()) {
+                p->setFont(titleFont());
+                p->setPen(QColor("#506884"));
+                p->drawText(box.adjusted(16,box.height()-24,0,-7),Qt::AlignVCenter|Qt::AlignLeft,g.detail);
+                p->setFont(labelFont());
+            }
+        }
+    }
+    for (int pass=0;pass<2;++pass) {
+        for (int i=0;i<pins.size();++i) {
+            const auto &n=pins[i];
+            const auto &group=groups[n.group];
+            const bool focus=hovered==n.id || hovered=="group:"+group.title || chosen.contains(n.id) || live.contains(n.id) ||
+                             (!inspecting && searching && matches.contains(n.id));
+            if (focus!=bool(pass)) continue;
+            auto center=screen(n.point);
+            const auto color=live.contains(n.id) ? eventColor : group.color;
+            p->setOpacity(focus || nearby.contains(n.id) ? 1 : inspecting ? .17 : searching ? .16 : project(n.point).z()<0 ? .32 : 1);
+            const double normal = flat ? std::clamp(6.-pins.size()*.008, 3., 5.5) + std::min(3,children[i]) : 3.8;
+            const bool collection = collections.contains(n.id);
+            const double r = collection ? 8. : focus ? std::max(6.4,normal) : anchors.contains(i) ? std::max(6.,normal) : normal;
+            if (live.contains(n.id)) {
+                QColor halo = color;
+                halo.setAlpha(48);
+                p->setBrush(halo);
+                p->setPen(QPen(color,1.5));
+                p->drawEllipse(center,r+10,r+10);
+            }
+            if (focus) {
+                p->setBrush(QColor(255,255,255,150));
+                p->setPen(QPen(color,2));
+                p->drawEllipse(center,r+5,r+5);
+            }
+            p->setPen(QPen(Qt::white,focus || anchors.contains(i) ? 2.2 : 1.4));
+            p->setBrush(color);
+            p->drawEllipse(center,r,r);
+            if (collection) {
+                p->setPen(Qt::NoPen);
+                p->setBrush(Qt::white);
+                for (const auto &offset : {QPointF(0,-2.6), QPointF(-2.6,2), QPointF(2.6,2)})
+                    p->drawEllipse(center + offset, 1.65, 1.65);
+            }
+        }
+    }
+    if (flat && zoom>=1.25) {
+        p->setFont(titleFont());
+        for (const auto &label : titleLabels()) {
+            const bool dim = inspecting && !nearby.contains(label.id) && !live.contains(label.id) && !chosen.contains(label.id);
+            p->setOpacity(dim ? .24 : 1);
+            p->setPen(Qt::NoPen);
+            p->setBrush(QColor("#eef6ff"));
+            p->drawRoundedRect(label.box,4,4);
+            p->setPen(QColor("#183857"));
+            p->drawText(label.box,Qt::AlignCenter,label.text);
+        }
+    }
+    p->setOpacity(1);
+}

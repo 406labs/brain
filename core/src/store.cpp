@@ -2,6 +2,8 @@
 
 #include "brain/area.h"
 #include "brain/contenthash.h"
+#include "brain/privacy.h"
+#include "brain/reconcile.h"
 #include "brain/proposalflags.h"
 #include "brain/search.h"
 #include "internal_p.h"
@@ -976,6 +978,11 @@ Result<Proposal> Store::propose(const ProposalRequest &request, const Actor &by)
         // the area's default but not go below.
         const Sensitivity byArea = d->defaultSensitivity(*fields.area);
         Sensitivity wanted = fields.sensitivity.value_or(byArea);
+        // The local policy can seal a suggestion. Providers themselves cannot.
+        if (restricted && !request.importBatchId.isEmpty()) {
+            const bool inferImport = by.kind == ActorKind::Import && !fields.sensitivity;
+            wanted = stricter(wanted, classifyPrivacy(fields, inferImport));
+        }
         if (restricted)
             wanted = stricter(wanted, byArea);
         fields.sensitivity = wanted;
@@ -1029,6 +1036,14 @@ Result<Proposal> Store::propose(const ProposalRequest &request, const Actor &by)
                          : QStringLiteral("the same text is already waiting in the inbox as %1").arg(*duplicate),
                 *duplicate);
         }
+    }
+
+    if (action == ProposalAction::Add && restricted) {
+        auto same = duplicateBody(d->db, p);
+        if (!same)
+            return same.outcome();
+        if (*same)
+            return Outcome::rejected(RejectReason::Duplicate, "duplicate content");
     }
 
     // Flags are advice for the reviewer. They never stop a proposal.
@@ -1097,6 +1112,14 @@ Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, c
         merged.validFrom = edits.validFrom;
     if (edits.validUntil)
         merged.validUntil = edits.validUntil;
+
+    if (p.action == ProposalAction::Add) {
+        auto review = reconcile(d->db, proposalId, &merged);
+        if (!review)
+            return review.outcome();
+        if (review->held.contains(proposalId))
+            return Outcome::conflict("Compare these notes in Activity before saving.");
+    }
 
     // The user vouches for the text only if they changed it while accepting.
     const bool textEdited = (edits.title && edits.title != p.fields.title)
@@ -1236,10 +1259,12 @@ Result<QList<Memory>> Store::list(const MemoryFilter &filter)
         "SELECT " BRAIN_MEMORY_COLUMNS " FROM memories "
         "WHERE (?1 = '' OR status = ?1) "
         "AND (?2 = '' OR area = ?2 OR substr(area, 1, length(?2) + 1) = ?2 || '/') "
+        "AND (?4 = 0 OR NOT EXISTS (SELECT 1 FROM documents WHERE memory_id=memories.id)) "
         "ORDER BY area, created_at, rowid LIMIT ?3");
     st.bind(1, filter.status ? toText(*filter.status) : QString())
         .bind(2, area::normalized(filter.areaPrefix))
-        .bind(3, filter.limit > 0 ? filter.limit : -1);
+        .bind(3, filter.limit > 0 ? filter.limit : -1)
+        .bind(4, int(filter.withoutDocuments));
 
     QList<Memory> out;
     while (st.next()) {
@@ -1368,6 +1393,26 @@ Outcome Store::checkSearchIndex()
     return Outcome::error(QStringLiteral("the keyword index does not match the memories (%1); "
                                          "run `brain reindex` to rebuild it")
                               .arg(checked.message()));
+}
+
+Result<QHash<QString, std::vector<float>>> Store::mapEmbeddings(const QStringList &ids, const QString &modelId)
+{
+    QHash<QString, std::vector<float>> vectors;
+    auto st = d->db.prepare(
+        "SELECT e.vector FROM embeddings e JOIN memories m ON m.id=e.memory_id "
+        "WHERE e.memory_id=?1 AND e.model_id=?2 AND m.status='active' AND m.content_hash=e.content_hash");
+    for (const auto &id : ids) {
+        st.bind(1, id).bind(2, modelId);
+        if (st.next()) {
+            auto vector = embedding::decode(st.blob(0));
+            if (vector && embedding::cosine(*vector, *vector))
+                vectors.insert(id, std::move(*vector));
+        }
+        if (st.failed())
+            return st.outcome();
+        st.reset();
+    }
+    return vectors;
 }
 
 Outcome Store::putEmbedding(const QString &memoryId, const QString &modelId, const QString &contentHashAtEmbedTime,

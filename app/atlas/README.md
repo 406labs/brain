@@ -1,0 +1,9 @@
+# Brain surface
+
+The app renders the two pial surfaces of the fsaverage5 template. The geometry and sulcal depth data come from [Nilearn's bundled fsaverage5 dataset](https://github.com/nilearn/nilearn/tree/5fda1b5e3d90f3171f7f99715c1d669d8178708a/nilearn/datasets/data/fsaverage5). See the [Nilearn license](LICENSE). This is a general reference surface. The dots represent memories. Their locations have no anatomical meaning.
+
+Brain distributes sites over the sphere at golden-angle intervals and snaps them to outward-facing folds on the mesh. A topic layout provides the initial positions. A background worker reads only current vectors for active memories on the map, using the selected model's versioned key. For each indexed note it weights up to ten neighbors by cosine similarity above that note's median, with more weight for higher ranks. Swaps shorten those weighted distances on the unit sphere while preserving the occupied sites. The projection favors local neighborhoods over exact global distances. Thin links show a subset of close pairs among each note's four nearest neighbors. Color continues to identify the topic.
+
+To reproduce `cortex.bin`, download `pial_left.gii.gz`, `pial_right.gii.gz`, `sulc_left.gii.gz` and `sulc_right.gii.gz` from the linked revision into one directory. Run `python3 app/atlas/pack.py DIRECTORY OUTPUT`. This one-time conversion uses the Python standard library. Building and running the app requires neither Python nor a network connection for the map.
+
+The little-endian stream stores the left hemisphere followed by the right. Each has 10,242 vertices with four signed 16-bit values per vertex. Coordinates are centered at (0, −18, 14) and scaled by 256. Sulcal depth is scaled by 10,000. Each set of vertices is followed by 20,480 triangles of three unsigned 16-bit local vertex indices. Qt embeds the mesh and license as resources.

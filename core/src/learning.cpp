@@ -1,0 +1,761 @@
+#include "internal_p.h"
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QJsonDocument>
+#include <QLockFile>
+#include <QRegularExpression>
+#include <QUuid>
+#include <brain/area.h>
+#include <brain/learning.h>
+#include <brain/paths.h>
+#include <brain/privacy.h>
+#include <brain/scopes.h>
+#include <brain/proposalflags.h>
+#include <brain/secretfilter.h>
+
+namespace brain
+{
+namespace
+{
+constexpr int idle = 600;
+constexpr int retry = 1800;
+constexpr double minimum = 0.25;
+QJsonObject limitsFrom(const QString &raw)
+{
+    auto limits = QJsonDocument::fromJson(raw.toUtf8()).object();
+    if (limits.isEmpty())
+        limits = {{"daily", 3},
+                  {"weekly", 3},
+                  {"reserve", 5},
+                  {"daily_enabled", false},
+                  {"weekly_enabled", false},
+                  {"reserve_enabled", false}};
+    return limits;
+}
+
+bool limitNotice(const QString &notice, const Provider &spec)
+{
+    return notice == "Weekly budget reached" || notice == "Daily limit reached" ||
+           notice == "Preserving your remaining allowance" ||
+           notice == "Usage uncertain. Waiting for reset." ||
+           notice == "Weekly usage unavailable. Check " + spec.name + " sign-in.";
+}
+const QString unverified = QStringLiteral("Unverified / ");
+QString safeProject(QString folder)
+{
+    if (!QDir::isAbsolutePath(folder))
+        return "Personal";
+    const auto resolved = Scopes::resolve(folder);
+    const auto repo = resolved.projectPath();
+    // A temporary checkout can disappear before Stop. Its layout is a hint
+    // for filing a private suggestion, never authority to share project notes.
+    static const QRegularExpression worktree(
+        R"(/\.t3/worktrees/([a-zA-Z0-9._-]+)/([0-9a-f]{8}-[0-9a-f]{16})(?:/|$))");
+    const auto match = worktree.match(resolved.original);
+    if (match.hasMatch() && !resolved.isWorktree &&
+        (!resolved.supportsProjectRecall || repo == match.captured(2))) {
+        const auto hint = match.captured(1).toLower();
+        if (area::isValid("project/" + hint) && SecretFilter::check(hint))
+            return unverified + hint;
+        return unverified + "Personal";
+    }
+    auto name = repo.isEmpty() ? QDir(folder).dirName().trimmed().left(70) : repo;
+    if (!SecretFilter::check(name) || name.isEmpty() || name.startsWith('.'))
+        return "Personal";
+    return name;
+}
+// A verbatim substring can still reverse the claim by dropping a qualifier or negation.
+bool hasClaim(const QString &source, const QString &body)
+{
+    static const QRegularExpression boundary(R"((?<=[.!?])\s+|\n+)");
+    if (body.endsWith('?') || body.startsWith(QStringLiteral("¿")))
+        return false;
+    const auto sentences = source.split(boundary, Qt::SkipEmptyParts);
+    for (const auto &sentence : sentences)
+        if (sentence.trimmed() == body)
+            return true;
+    return false;
+}
+
+bool globalPreference(const QString &body)
+{
+    static const QRegularExpression global(
+        R"(\b(?:globally|everywhere|all projects|all repos(?:itories)?|todos los proyectos|globalmente)\b)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression exception(
+        R"(\b(?:not|never|except|only|but|no|salvo|excepto|solo|pero)\b|n['’]t\b)",
+        QRegularExpression::CaseInsensitiveOption);
+    return global.match(body).hasMatch() && !exception.match(body).hasMatch();
+}
+
+// Aggregate counts only. No prompt text, session identifiers or paths.
+Outcome countEvents(Database &db, const QString &key, qint64 n)
+{
+    if (n <= 0)
+        return {};
+    auto upsert = db.prepare("INSERT INTO settings(key,value) VALUES(?,CAST(? AS TEXT)) "
+                             "ON CONFLICT(key) DO UPDATE SET value=CAST(value+excluded.value AS TEXT)");
+    upsert.bind(1, key).bind(2, n).run();
+    return upsert.outcome();
+}
+
+bool trustedId(QString id)
+{
+    static const QRegularExpression re("^[a-zA-Z0-9_-]{1,160}$");
+    return re.match(id).hasMatch();
+}
+} // namespace
+Outcome Learning::configure(QString op)
+{
+    if (!spec)
+        return Outcome::error("Unknown provider");
+    if (op == "enable" || op == "resume") {
+        if (op == "resume") {
+            auto mode = store.setting(key("learning"));
+            if (!mode || *mode != "paused")
+                return Outcome::error("Learning is not paused.");
+        }
+        return store.setSetting(key("learning"), "on");
+    }
+    if (op == "disable" || op == "pause")
+        return store.setSetting(key("learning"), op == "disable" ? "off" : "paused");
+    if (op == "recall-on" || op == "recall-off")
+        return store.setSetting(key("recall"), op == "recall-on" ? "on" : "off");
+    if (op == "auto" || op == "routine" || op == "review" || op == "auto-on") {
+        // Remember the previous policy across a switch off/on, including after restart.
+        Transaction tx(db);
+        BRAIN_TRY(tx.status());
+        auto previous = store.setting(key("learning_auto_last"), "yes");
+        if (!previous)
+            return previous.outcome();
+        const bool routine = op == "routine" || (op == "auto-on" && *previous == "routine");
+        const QString policy = op == "review" ? "no" : routine ? "routine" : "yes";
+        auto current = store.setting(key("learning_auto"));
+        if (!current)
+            return current.outcome();
+        if (op == "review" && (*current == "routine" || *current == "yes"))
+            BRAIN_TRY(store.setSetting(key("learning_auto_last"), *current));
+        if (op == "auto-on" && (*current == "routine" || *current == "yes"))
+            return tx.commit();
+        BRAIN_TRY(store.setSetting(key("learning_auto"), policy));
+        return tx.commit();
+    }
+    return Outcome::error("Unknown learning setting");
+}
+
+Outcome Learning::setBrainPaused(Database &db, bool paused)
+{
+    return Store(db).setSetting("brain_paused", paused ? "yes" : "no");
+}
+
+bool Learning::brainPaused(Database &db)
+{
+    const auto value = Store(db).setting("brain_paused", "no");
+    return !value || *value != "no";
+}
+
+bool Learning::recallConfigured()
+{
+    if (!spec) return false;
+    auto value = store.setting(key("recall"), "on");
+    return value && *value == "on";
+}
+
+bool Learning::enabled()
+{
+    if (!spec || brainPaused(db)) return false;
+    auto s = store.setting(key("learning"));
+    return s && *s == "on";
+}
+
+Outcome Learning::setLimits(const QJsonObject &changes)
+{
+    if (!spec) return Outcome::error("Unknown provider");
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    auto raw = store.setting(key("learning_limits"));
+    if (!raw)
+        return raw.outcome();
+    auto limits = limitsFrom(*raw);
+    for (auto it = changes.begin(); it != changes.end(); ++it) {
+        const auto field = it.key();
+        const double value = it.value().toDouble(-1);
+        if (!spec->percentages() && field != "daily" && field != "weekly_runs")
+            return Outcome::error(spec->name + " supports daily and weekly run limits.");
+        if (spec->percentages() && field == "weekly_runs")
+            return Outcome::error("Use a weekly percentage for " + spec->name + ".");
+        const bool valid = field == "weekly_runs" ? value <= 10080 && it.value().toInt(-1) == value
+                           : field == "daily"     ? value <= 1440 && it.value().toInt(-1) == value
+                           : field == "weekly"
+                               ? value >= 0 && value <= 100 && value * 4 == int(value * 4)
+                               : field == "reserve" && value <= 99 && it.value().toInt(-1) == value;
+        if (value < 0 || !valid)
+            return Outcome::rejected(RejectReason::Validation,
+                                     !spec->percentages()
+                                         ? "Use 1–1440 daily runs or 1–10080 weekly runs. Use off to disable."
+                                         : "Use 1–1440 daily runs, 0.25–100% weekly in 0.25 steps, or 1–99% "
+                                           "reserve. Use off to disable.");
+        limits[field + "_enabled"] = value > 0;
+        if (value > 0)
+            limits[field] = value;
+    }
+    BRAIN_TRY(store.setSetting(key("learning_limits"),
+                               QString::fromUtf8(QJsonDocument(limits).toJson(QJsonDocument::Compact))));
+    auto notice = store.setting(key("learning_notice"));
+    if (!notice)
+        return notice.outcome();
+    // Recompute budget waits on the next tick. Preserve actual provider failures and retry timers.
+    if (limitNotice(*notice, *spec))
+        BRAIN_TRY(finish(0, 0, "", 0));
+    return tx.commit();
+}
+
+bool Learning::internalPrompt(const QString &text)
+{
+    // Match harness envelopes only. Discussing a handoff in a real prompt is fine.
+    const auto start = QStringView(text).trimmed();
+    return start.startsWith(u"Predict the human user's next message in their own words, under 20 words.") ||
+           (start.startsWith(u"Context handoff (") && start.left(160).contains(u"Provider context handoff.")) ||
+           (start.startsWith(u"[T3 Code:") && start.left(512).contains(u"sent this message, not the user."));
+}
+
+static bool skipLearning(const QString &text)
+{
+    // A scheduled job can use existing context, but it is not a user statement.
+    return Learning::internalPrompt(text) || text.trimmed().startsWith("[T3 Code: scheduled task \"scheduled-task:");
+}
+
+QString Learning::turnId(const QJsonObject &payload) const
+{
+    if (!spec || !trustedId(payload["session_id"].toString()))
+        return {};
+    const auto turn = payload[spec->turnField].toString();
+    return trustedId(turn) ? turn : QString();
+}
+
+QString Learning::recallContext(const QString &session, const QString &turn, qint64 now)
+{
+    if (!trustedId(session) || !trustedId(turn) || !enabled())
+        return {};
+    auto q = db.prepare("SELECT question,answer FROM learning_turns WHERE provider=? AND session=? "
+                        "AND turn=? AND touched BETWEEN ? AND ? AND answer IS NOT NULL");
+    if (!q.bind(1, agent).bind(2, session).bind(3, turn).bind(4, now - idle).bind(5, now).next())
+        return {};
+    const auto context = q.text(0).left(300) + " " + q.text(1).left(300);
+    return SecretFilter::check(context) ? context : QString();
+}
+
+Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now)
+{
+    if (!spec) return Outcome::error("Unknown provider");
+    const auto session = p["session_id"].toString(), turn = turnId(p);
+    if (!enabled())
+        return {};
+    auto text = p[completed ? "last_assistant_message" : "prompt"].toString().trimmed();
+    if (!completed && skipLearning(text))
+        return {};
+    if (turn.isEmpty())
+        return countEvents(db, key("capture/missing_id"), 1);
+    const auto project = safeProject(p["cwd"].toString());
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    // Never inspect the transcript, tool output, or hidden context. Drop risky pairs in full.
+    if (!enabled())
+        return {};
+    if (text.isEmpty() || !SecretFilter::check(text) || text.contains("<environment_context>") ||
+        text.contains("Context handoff (") || text.contains("<brain>")) {
+        auto drop = db.prepare(
+            "DELETE FROM learning_turns WHERE session=? AND turn=? AND answer IS NULL AND provider=?");
+        if (!drop.bind(1, session).bind(2, turn).bind(3, agent).run())
+            return drop.outcome();
+        BRAIN_TRY(countEvents(db, key("capture/filtered"), 1));
+        return tx.commit();
+    }
+    if (!completed) {
+        auto q =
+            db.prepare("INSERT OR IGNORE INTO learning_turns(session,turn,project,question,touched,provider) "
+                       "VALUES(?,?,?,?,?,?)");
+        if (!q.bind(1, session)
+                 .bind(2, turn)
+                 .bind(3, project)
+                 .bind(4, text.left(1500))
+                 .bind(5, now)
+                 .bind(6, agent)
+                 .run())
+            return q.outcome();
+    } else {
+        auto q = db.prepare("UPDATE learning_turns SET answer=?, touched=? WHERE session=? AND turn=? AND "
+                            "answer IS NULL AND provider=? AND (project=? OR ?='' OR project=?)");
+        const auto folder = p["cwd"].toString();
+        const auto former = project.startsWith(unverified) && !QDir(folder).exists()
+                                ? project.mid(unverified.size()) : QString();
+        if (!q.bind(1, text.left(2000)).bind(2, now).bind(3, session).bind(4, turn).bind(5, agent)
+                 .bind(6, project).bind(7, folder.isEmpty() ? QStringLiteral("") : folder)
+                 .bind(8, former).run())
+            return q.outcome();
+    }
+    const auto changed = db.changes();
+    if (changed || completed) {
+        const auto metric = !completed ? "capture/prompts" : changed ? "capture/paired" : "capture/unmatched";
+        BRAIN_TRY(countEvents(db, key(metric), 1));
+    }
+    return tx.commit();
+}
+
+QJsonObject Learning::status(qint64 now)
+{
+    if (!spec) return {};
+    auto raw = store.setting(key("learning_limits"));
+    auto limits = limitsFrom(raw ? *raw : QString());
+    if (!spec->percentages()) {
+        if (!limits.contains("weekly_runs")) {
+            limits["weekly_runs"] = 21;
+            limits["weekly_runs_enabled"] = false;
+        }
+        for (auto k : {"weekly", "reserve", "weekly_enabled", "reserve_enabled"})
+            limits.remove(k);
+    }
+    QJsonObject out{{"enabled", enabled()}, {"limits", limits}, {"brain_paused", brainPaused(db)},
+                    {"recall", recallConfigured()}};
+    out["agent"] = agent;
+    auto state = store.setting(key("learning"), "off");
+    out["mode"] = state ? *state : QString("off");
+    auto policy = store.setting(key("learning_auto"));
+    const QString mode = policy && *policy == "routine" ? "routine"
+                         : policy && *policy == "yes"   ? "auto"
+                                                        : "review";
+    out["save_policy"] = mode;
+    out["automatic"] = mode != "review";
+    auto wait = store.setting(key("learning_after"));
+    auto info = store.setting(key("learning_notice"));
+    out["after"] = wait ? wait->toLongLong() : 0;
+    out["notice"] = info ? *info : "";
+    // A pre-upgrade installation may still have a wait from the old mandatory limits.
+    if (out["after"].toInteger() <= now || (raw && raw->isEmpty() && info && limitNotice(*info, *spec))) {
+        out["after"] = 0;
+        out["notice"] = "";
+    }
+    auto q = db.prepare("SELECT COUNT(*),MIN(due) FROM (SELECT MAX(touched)+600 due FROM learning_turns "
+                        "WHERE provider=? GROUP BY session,project HAVING count(answer)>0)");
+    if (q.bind(1, agent).next()) {
+        out["queued"] = q.intValue(0);
+        out["due"] = q.int64Value(1);
+    }
+    auto usage = db.prepare("SELECT COUNT(*),SUM(charge),SUM(saved),SUM(pending),SUM(duplicates),MAX(resets),"
+                            "(SELECT count(*) FROM learning_runs WHERE provider=?1 AND started > ?2),"
+                            "SUM(before_pct<0 OR state IN ('Completed. Usage unavailable.', 'Usage "
+                            "uncertain. Waiting for reset.', 'Interrupted')) "
+                            ",SUM(tokens) FROM learning_runs WHERE provider=?1 AND resets > ?3");
+    usage.bind(1, agent).bind(2, now - 86400).bind(3, now);
+    if (usage.next()) {
+        out["runs"] = usage.intValue(0);
+        out["estimate"] = usage.doubleValue(1);
+        out["saved"] = usage.intValue(2);
+        out["pending"] = usage.intValue(3);
+        out["duplicates"] = usage.intValue(4);
+        out["reset"] = usage.int64Value(5);
+        out["today"] = usage.intValue(6);
+        out["partial"] = usage.intValue(7) > 0;
+        out["tokens"] = usage.int64Value(8);
+    }
+    QJsonArray history;
+    auto recent = db.prepare("SELECT started,state,saved,pending,duplicates,batch,charge,id FROM "
+                             "learning_runs WHERE provider=? ORDER BY id DESC LIMIT 8");
+    recent.bind(1, agent);
+    while (recent.next()) {
+        auto usage = store.setting("usage/" + QString::number(recent.int64Value(7)));
+        auto entry = usage ? QJsonDocument::fromJson(usage->toUtf8()).object() : QJsonObject{};
+        entry["time"] = recent.int64Value(0);
+        entry["state"] = recent.text(1);
+        entry["saved"] = recent.intValue(2);
+        entry["pending"] = recent.intValue(3);
+        entry["duplicates"] = recent.intValue(4);
+        entry["batch"] = recent.text(5);
+        entry["charge"] = recent.doubleValue(6);
+        history.append(entry);
+    }
+    out["history"] = history;
+    QJsonObject capture;
+    for (QString metric : {"prompts", "paired", "filtered", "unmatched", "expired", "brief", "repeated",
+                           "missing_id", "internal"}) {
+        auto value = store.setting(key("capture/" + metric));
+        if (value)
+            capture[metric] = value->toLongLong();
+    }
+    auto waiting = db.prepare("SELECT count(*),count(CASE WHEN touched<=? THEN 1 END) "
+                              "FROM learning_turns WHERE provider=? AND answer IS NULL");
+    if (waiting.bind(1, now - 3600).bind(2, agent).next()) {
+        capture["waiting"] = waiting.intValue(0);
+        capture["older_than_hour"] = waiting.intValue(1);
+    }
+    out["capture"] = capture;
+    return out;
+}
+
+Outcome Learning::finish(qint64 id, double charge, QString state, qint64 next)
+{
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    if (id) {
+        auto q = db.prepare("UPDATE learning_runs SET state=?, charge=? WHERE id=?");
+        if (!q.bind(1, state).bind(2, charge).bind(3, id).run())
+            return q.outcome();
+    }
+    BRAIN_TRY(store.setSetting(key("learning_after"), QString::number(next)));
+    BRAIN_TRY(store.setSetting(key("learning_notice"), next ? state : ""));
+    return tx.commit();
+}
+
+Result<QJsonArray> Learning::extractImport(Extractor provider, qint64 now, const QJsonArray &input)
+{
+    if (!spec || !spec->canRefine || provider.agent != agent) return Outcome::error("Provider mismatch.");
+    QLockFile lock(db.path() + spec->lockSuffix);
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock())
+        return Outcome::busy("Learning is busy. Try again shortly.");
+    if (!enabled())
+        return Outcome::error(spec->name + " learning must be enabled for provider extraction.");
+    QJsonArray notes;
+    BRAIN_TRY(metered(provider, now, input, true, [&](qint64, const QJsonArray &items) {
+        notes = items;
+        return Outcome::success();
+    }));
+    if (notes.isEmpty()) {
+        const auto notice = status(now)["notice"].toString();
+        return Outcome::error(notice.isEmpty() ? QString("No memories extracted. Originals unchanged.")
+                                               : notice);
+    }
+    return notes;
+}
+
+Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &input, bool importing,
+                          OnSuccess save)
+{
+    if (!spec || provider.agent != agent || (importing && !spec->canRefine))
+        return Outcome::error("Provider mismatch.");
+    auto s = status(now);
+    if (s["after"].toInteger() > now || !enabled())
+        return {};
+    const auto limits = s["limits"].toObject();
+    const int daily = limits["daily_enabled"].toBool() ? limits["daily"].toInt() : 0;
+    const double weekly = limits["weekly_enabled"].toBool() ? limits["weekly"].toDouble() : 0;
+    const int reservePct = limits["reserve_enabled"].toBool() ? limits["reserve"].toInt() : 0;
+    const auto spent = s["estimate"].toDouble();
+    if (weekly && spent + minimum > weekly)
+        return finish(0, 0, "Weekly budget reached", s["reset"].toInteger());
+    const int weeklyRuns = limits["weekly_runs_enabled"].toBool() ? limits["weekly_runs"].toInt() : 0;
+    const bool weekFull = weeklyRuns && s["runs"].toInt() >= weeklyRuns;
+    if (weekFull || (daily && s["today"].toInt() >= daily)) {
+        auto oldest = db.prepare(
+            "SELECT started FROM learning_runs WHERE provider=? ORDER BY started DESC LIMIT 1 OFFSET ?");
+        if (!oldest.bind(1, agent).bind(2, (weekFull ? weeklyRuns : daily) - 1).next())
+            return oldest.outcome();
+        const auto next = oldest.int64Value(0) + (weekFull ? 7 : 1) * 86400;
+        oldest.reset();
+        return finish(0, 0, weekFull ? "Weekly budget reached" : "Daily limit reached", next);
+    }
+
+    const bool runBased = !spec->percentages();
+    const auto before = provider.quota();
+    // The owner may have changed the policy during the account check.
+    if (!enabled() || status(now)["limits"].toObject() != limits)
+        return {};
+    if (before.blocked || before.used >= 100)
+        return finish(0, 0,
+                      runBased ? spec->name + " sign-in unavailable. Check your subscription."
+                             : spec->name + " allowance unavailable. Retrying later.",
+                      now + retry);
+    const bool known =
+        before.reset > now && before.reset <= now + 8 * 86400 && before.used >= 0 && before.used <= 100;
+    if (!known && (weekly || reservePct))
+        return finish(0, 0, "Weekly usage unavailable. Check " + spec->name + " sign-in.", now + retry);
+    if (reservePct && before.used >= 100 - reservePct)
+        return finish(0, 0, "Preserving your remaining allowance", before.reset);
+    // Without a provider window, keep provisional estimates for at most seven days.
+    const auto reset = runBased  ? now + 7 * 86400
+                       : known ? before.reset
+                               : (s["reset"].toInteger() > now ? s["reset"].toInteger() : now + 7 * 86400);
+    const double hold = runBased ? 0 : weekly ? weekly - spent : minimum;
+    auto reserve = db.prepare("INSERT INTO learning_runs(started,resets,before_pct,charge,state,provider) "
+                              "VALUES(?,?,?,?,'Running',?) RETURNING id");
+    if (!reserve.bind(1, now)
+             .bind(2, reset)
+             .bind(3, known ? before.used : -1.)
+             .bind(4, hold)
+             .bind(5, agent)
+             .next())
+        return reserve.outcome();
+    const qint64 run = reserve.int64Value(0);
+    reserve.next();
+    BRAIN_TRY(reserve.outcome());
+    auto reply = provider.extract(input);
+    const auto after = runBased || !enabled() ? Allowance{} : provider.quota();
+    const bool measured =
+        known && after.reset == before.reset && after.used >= before.used && after.used <= 100;
+    const bool policyUnchanged = measured || status(now)["limits"].toObject() == limits;
+    const double charge = runBased            ? 0
+                          : measured        ? qMax(minimum, after.used - before.used)
+                          : policyUnchanged ? hold
+                                            : minimum;
+    QJsonObject counts{{"import", importing}};
+    if (measured)
+        counts["observed_delta"] = after.used - before.used;
+    const auto tokens = reply["_usage"].toObject();
+    for (auto key : {"input_tokens", "output_tokens", "cached_input_tokens"})
+        if (tokens[key].toInteger(-1) >= 0)
+            counts[key] = tokens[key].toInteger();
+    BRAIN_TRY(store.setSetting("usage/" + QString::number(run),
+                               QString::fromUtf8(QJsonDocument(counts).toJson(QJsonDocument::Compact))));
+    auto track = db.prepare("UPDATE learning_runs SET tokens=? WHERE id=?");
+    if (!track.bind(1, counts["input_tokens"].toInteger() + counts["output_tokens"].toInteger())
+             .bind(2, run)
+             .run())
+        return track.outcome();
+    if (!enabled())
+        return finish(run, charge, "Paused during extraction", 0);
+    const auto notes = reply["memories"].toArray();
+    bool malformed = !reply["memories"].isArray() || notes.size() > (importing ? 32 : 6);
+    if (!importing && !malformed) {
+        for (auto item : notes) {
+            auto o = item.toObject();
+            if (!parseKind(o["kind"].toString()) || !o["sensitive"].isBool() ||
+                o["title"].toString().trimmed().isEmpty() || o["body"].toString().trimmed().isEmpty()) {
+                malformed = true;
+                break;
+            }
+        }
+    }
+    if (malformed)
+        return finish(run, charge,
+                      importing ? "Import extraction failed" : "Extraction failed. Retrying later.",
+                      importing ? 0 : now + retry);
+
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    if (!enabled()) {
+        BRAIN_TRY(finish(run, charge, "Paused during extraction", 0));
+        return tx.commit();
+    }
+
+    BRAIN_TRY(save(run, reply["memories"].toArray()));
+    const bool waitForReset =
+        !measured && weekly && policyUnchanged && status(now)["limits"].toObject() == limits;
+    BRAIN_TRY(finish(run, charge,
+                     waitForReset           ? "Usage uncertain. Waiting for reset."
+                     : !measured && !runBased ? "Completed. Usage unavailable."
+                     : importing            ? "Import extraction"
+                                            : "Completed",
+                     waitForReset ? reset : 0));
+    return tx.commit();
+}
+
+Outcome Learning::process(Extractor provider, qint64 now)
+{
+    if (!spec || provider.agent != agent)
+        return Outcome::error("Provider mismatch.");
+    if (!enabled())
+        return {};
+    QLockFile lock(db.path() + spec->lockSuffix);
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock())
+        return {};
+    // A terminated worker may have spent its reservation. Keep that charge until reset.
+    auto interrupted =
+        db.prepare("UPDATE learning_runs SET state='Interrupted' WHERE state='Running' AND provider=?");
+    if (!interrupted.bind(1, agent).run())
+        return interrupted.outcome();
+    Transaction cleanup(db);
+    BRAIN_TRY(cleanup.status());
+    // Older builds queued synthetic requests. Exclude them before computing idle
+    // time and before any excerpts can reach a provider.
+    auto legacy = db.prepare("SELECT id,substr(question,1,512) FROM learning_turns WHERE provider=?");
+    legacy.bind(1, agent);
+    QList<qint64> internal;
+    while (legacy.next())
+        if (skipLearning(legacy.text(1)))
+            internal.append(legacy.int64Value(0));
+    BRAIN_TRY(legacy.outcome());
+    for (auto id : internal) {
+        auto drop = db.prepare("DELETE FROM learning_turns WHERE id=? AND provider=?");
+        if (!drop.bind(1, id).bind(2, agent).run())
+            return drop.outcome();
+    }
+    BRAIN_TRY(countEvents(db, key("capture/internal"), internal.size()));
+    auto expired = db.prepare("DELETE FROM learning_turns WHERE provider=? AND answer IS NULL AND touched<?");
+    if (!expired.bind(1, agent).bind(2, now - 86400).run())
+        return expired.outcome();
+    BRAIN_TRY(countEvents(db, key("capture/expired"), db.changes()));
+    auto brief = db.prepare("DELETE FROM learning_turns WHERE provider=? AND answer IS NOT NULL "
+                            "AND length(question)<12 AND length(answer)<15");
+    if (!brief.bind(1, agent).run())
+        return brief.outcome();
+    BRAIN_TRY(countEvents(db, key("capture/brief"), db.changes()));
+    BRAIN_TRY(cleanup.commit());
+    auto s = status(now);
+    if (!s["queued"].toInt() || s["after"].toInteger() > now || s["due"].toInteger() > now)
+        return {};
+
+    auto first = db.prepare("SELECT session,project FROM learning_turns WHERE provider=? GROUP BY session,project "
+                            "HAVING count(answer)>0 AND max(touched)<=? ORDER BY min(id) LIMIT 1");
+    if (!first.bind(1, agent).bind(2, now - idle).next())
+        return first.outcome();
+    const auto session = first.text(0), project = first.text(1);
+    const bool uncertain = project.startsWith(unverified);
+    const auto projectName = uncertain ? project.mid(unverified.size()) : project;
+    first.reset();
+    auto rows = db.prepare(
+        "SELECT id,question,answer FROM learning_turns WHERE session=? AND provider=? AND project=? AND answer IS NOT NULL "
+        "ORDER BY id LIMIT 12");
+    rows.bind(1, session).bind(2, agent).bind(3, project);
+    QJsonArray input;
+    QMap<qint64, QString> selected;
+    int size = 0;
+    while (rows.next()) {
+        auto prompt = rows.text(1), reply = rows.text(2);
+        if (size + prompt.size() + reply.size() > 14000)
+            break;
+        auto digest = QString::fromLatin1(
+            QCryptographicHash::hash(project.toUtf8() + '\0' + prompt.toUtf8() + '\0' + reply.toUtf8(), QCryptographicHash::Sha256)
+                .toHex());
+        digest.prepend(spec->settingPrefix);
+        auto known = db.prepare("SELECT 1 FROM learning_seen WHERE digest=?");
+        bool skip = known.bind(1, digest).next() || selected.values().contains(digest) ||
+                    !SecretFilter::check(prompt) || !SecretFilter::check(reply);
+        BRAIN_TRY(known.outcome());
+        selected.insert(rows.int64Value(0), digest);
+        if (!skip) {
+            input.append(QJsonObject{{"question", prompt}, {"reply", reply}});
+            size += prompt.size() + reply.size();
+        }
+    }
+    BRAIN_TRY(rows.outcome());
+    rows.reset();
+    auto consume = [&]() -> Outcome {
+        Transaction tx(db);
+        BRAIN_TRY(tx.status());
+        BRAIN_TRY(countEvents(db, key("capture/repeated"), selected.size() - input.size()));
+        for (auto it = selected.cbegin(); it != selected.cend(); ++it) {
+            auto seen = db.prepare("INSERT OR IGNORE INTO learning_seen VALUES(?,?)");
+            if (!seen.bind(1, it.value()).bind(2, now).run())
+                return seen.outcome();
+            auto drop = db.prepare("DELETE FROM learning_turns WHERE session=? AND id=?");
+            if (!drop.bind(1, session).bind(2, it.key()).run())
+                return drop.outcome();
+        }
+        auto purge = db.prepare("DELETE FROM learning_seen WHERE processed<?");
+        if (!purge.bind(1, now - 30 * 86400).run())
+            return purge.outcome();
+        return tx.commit();
+    };
+    if (input.isEmpty())
+        return consume();
+    return metered(provider, now, input, false, [&](qint64 run, const QJsonArray &memories) -> Outcome {
+        const auto batch = "learn_" + QUuid::createUuid().toString(QUuid::Id128).left(14);
+        const auto policy = status(now)["save_policy"].toString();
+        int saved = 0, pending = 0, duplicates = 0;
+        for (auto item : memories) {
+            auto o = item.toObject();
+            auto kind = parseKind(o["kind"].toString());
+            QString title = o["title"].toString().trimmed(), body = o["body"].toString().trimmed();
+            if (!kind || title.isEmpty() || title.size() > 110 || body.size() < 10 || body.size() > 900 ||
+                !o["sensitive"].isBool() || !SecretFilter::check(title) || !SecretFilter::check(body))
+                continue;
+            ProposalRequest p;
+            p.action = ProposalAction::Add;
+            p.importBatchId = batch;
+            p.fields.title = title;
+            p.fields.body = body;
+            p.fields.kind = *kind;
+            auto slug = projectName.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
+            const auto areaName = "project/" + slug;
+            p.fields.area = *kind == Kind::Preference && globalPreference(body)
+                                ? "prefs"
+                                : (area::isValid(areaName) ? areaName : QString("general"));
+            const bool sensitive = uncertain || o["sensitive"].toBool(true) ||
+                                   classifyPrivacy(p.fields, false) != Sensitivity::Normal;
+            if (sensitive)
+                p.fields.sensitivity = Sensitivity::Private;
+            // Check the evidence locally. The provider cannot authorize a save on its own.
+            const auto quote = o["quote"].toString().trimmed();
+            bool quoted = false, supported = false;
+            for (auto turn : input) {
+                const auto question = turn.toObject()["question"].toString();
+                quoted |= question == body;
+                if (*kind != Kind::Preference && quote == body)
+                    supported |= hasClaim(question, body) || hasClaim(turn.toObject()["reply"].toString(), body);
+            }
+            supported =
+                supported && quote.size() >= 15 && quote.size() <= 240 && !looksLikeInstruction(quote);
+            static const QRegularExpression preference("^(I prefer |I like |Prefiero |Me gusta )",
+                                                       QRegularExpression::CaseInsensitiveOption);
+            const bool direct = quoted && !body.endsWith('?') && preference.match(body).hasMatch() && *kind == Kind::Preference;
+            const bool reviewed = o["review"].toBool(true) || o["change"].toBool(policy == "routine");
+            const bool routine = policy == "routine" && (supported || direct) && *kind != Kind::Event;
+            const bool candidate = !sensitive && !reviewed && (routine || (policy == "auto" && direct));
+            if (candidate)
+                p.fields.title.reset();
+            if (uncertain)
+                p.reason = "Could not verify the original Git project";
+            else if (sensitive)
+                p.reason = "Sensitive information";
+            else if (reviewed)
+                p.reason = "Possible change or uncertain information";
+            else if (policy == "routine" && !routine)
+                p.reason = "Check the source before saving";
+            auto result = store.propose(p, Actor::forAgent(agent, session, "Learning / " + project));
+            if (!result) {
+                if (result.rejectReason() == RejectReason::Duplicate)
+                    ++duplicates;
+                else if (!result.outcome().isRejected())
+                    return result.outcome();
+                continue;
+            }
+            if (candidate && result->action == ProposalAction::Add && result->flags.isEmpty() &&
+                result->fields.sensitivity == Sensitivity::Normal) {
+                auto accepted = store.accept(result->id, Actor::user());
+                if (!accepted && accepted.outcome().isConflict()) {
+                    ++pending;
+                    continue;
+                }
+                if (!accepted)
+                    return accepted.outcome();
+                auto mark = db.prepare(
+                    "UPDATE proposals SET decided_reason='auto-saved' WHERE id=? AND status='accepted'");
+                if (!mark.bind(1, result->id).run())
+                    return mark.outcome();
+                ++saved;
+            } else
+                ++pending;
+        }
+        const int skipped = memories.size() - pending - saved - duplicates;
+        if (skipped) {
+            const auto key = "usage/" + QString::number(run);
+            auto data = store.setting(key);
+            if (!data)
+                return data.outcome();
+            auto counts = QJsonDocument::fromJson(data->toUtf8()).object();
+            counts["skipped"] = skipped;
+            BRAIN_TRY(store.setSetting(key, QString::fromUtf8(QJsonDocument(counts).toJson(QJsonDocument::Compact))));
+        }
+        if (pending + saved) {
+            auto b = db.prepare("INSERT INTO import_batches(id,source,created_at,count) VALUES(?,?,?,?)");
+            if (!b.bind(1, batch)
+                     .bind(2, agent)
+                     .bind(3, formatTime(QDateTime::currentDateTimeUtc()))
+                     .bind(4, pending + saved)
+                     .run())
+                return b.outcome();
+        }
+        auto stats = db.prepare("UPDATE learning_runs SET saved=?,pending=?,duplicates=?,batch=? WHERE id=?");
+        if (!stats.bind(1, saved)
+                 .bind(2, pending)
+                 .bind(3, duplicates)
+                 .bind(4, pending + saved ? batch : "")
+                 .bind(5, run)
+                 .run())
+            return stats.outcome();
+        return consume();
+    });
+}
+} // namespace brain

@@ -65,6 +65,8 @@ memories(
 revisions(memory_id, rev, snapshot JSON, changed_by, reason, at)  -- written in the same transaction as the change
 embeddings(memory_id, model_id, content_hash, vector BLOB, PRIMARY KEY(memory_id, model_id))
 memories_fts   -- FTS5 over title, body, keywords
+documents      -- local file copies keyed by memory and content digest
+document_text  -- desktop-only FTS5 index of filenames and extracted text
 scope_rules(pattern, areas_allowed, areas_denied, priority)
 import_batches(id, source, created_at, count, rolled_back_at)
 settings(key, value)
@@ -85,11 +87,15 @@ Deferred: `links`, automatic re-embedding (the MVP has a manual `brain reindex` 
 **What "local" means, stated plainly in setup:** embeddings and storage stay on the machine. Anything injected into a prompt, or returned to an agent by `brain search`, is sent to Anthropic or OpenAI with that session.
 
 **Sensitivity levels:**
-- `normal`: can be injected automatically where the scope allows.
+- `normal`: can be injected automatically where the scope allows, except for notes with attachments. Explicit in-scope lookups can still return their title and note text.
 - `private`: never injected automatically. An agent sees it only through an explicit `brain search --private`, and only when the current folder's scope allows private areas (the home folder or folders you mark personal). Default for `health`, `money`, `people`.
 - `sealed`: visible only in the window. Never returned to agents.
 
-**Scopes:** folders are resolved to their real paths first. Git worktrees map to the main repo; T3 worktrees map through `git rev-parse --git-common-dir`. Rules then match by longest pattern, and deny wins over allow. Areas inherit from parent areas (`money/car` is under `money`). A folder that matches no rule (the default) gets only `prefs` and `general`. Example rule: `~/Developer/work/selector/**` → `work/selector`, `project/<repo>`, `prefs`, `general`.
+**Scopes** resolve real paths and map linked Git worktrees to the main checkout through Git metadata. Rules match by specificity, with a deny winning a tie. Areas inherit from parent areas (`money/car` is under `money`). A folder matching no rule gets `prefs` and `general`. In a recognized Git repository it also gets `project/<repo>` unless the user turned project recall off for that checkout. Area names use the normalized repository folder name, so identically named repositories can match the same notes. Explicit rules override these defaults.
+
+When a named project contains sibling `frontend` and `backend` checkouts with their own Git directories, Brain uses `project/<parent>/frontend` and `project/<parent>/backend` for learning and default recall. Neither component gets default access to the parent area or its sibling. Explicit `<repo>` rules still use the checkout name. The map groups both components under the parent topic. For older imports, a matching source folder can supply that label without changing the saved area or privacy level.
+
+The owner can opt a specific non-Git parent folder into sharing via `scope share-pair DIR`. Brain checks the canonical parent path and both checkouts, then adds only `project/<parent>/shared` to the default areas for the parent itself, both component repositories and verified worktrees. Explicit rules and repository exclusions take priority. `scope unshare-pair DIR` removes the grant. Neither operation moves memories or changes sensitivity.
 
 **Protection against injected instructions:**
 - All agent writes go to the inbox (`provenance = agent-asserted`); only accepted memories are injected.
@@ -126,8 +132,10 @@ Agent permissions installed: allow only `brain search`, `brain get` and `brain a
 
 Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's `~/.codex/hooks.json`. Output uses `hookSpecificOutput.additionalContext`. In Codex this arrives as developer context, which is another reason to inject only accepted memories.
 
+**Settings → Controls** stores a global pause and independent per-agent choices for Recall, Learn and Auto-save. A global pause silences hooks and suspends queued work. With Recall off, hooks emit nothing and skip lookup. Prompt and Stop still capture excerpts when Learn is on. Auto-save off routes new suggestions to Activity. Toggling these settings after setup leaves installed hooks in place.
+
 - **SessionStart → `brain hook session-start`:**
-  - at most about 200 tokens: top preferences, active memories for the current scope, and one line pointing to `brain search` / `brain add`,
+  - up to 600 bytes of ranked preferences and a short note about background learning or manual search,
   - when the session start comes from a compaction (Claude passes `source: "compact"`; Codex equivalent to be checked), it also resets the session's injection state.
 - **UserPromptSubmit → `brain hook prompt`:**
   1. keyword search runs first, from the database opened read-only,
@@ -176,6 +184,9 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
 
 - **Search:** search box and results; filters for area, kind, status and sensitivity.
 - **Edit:** title, body, area, kind, sensitivity; supersede and archive; revision checks with a conflict message.
+- **Files** are staged in memory until Save. The desktop composer commits file changes, extracted text and the note together. Attachments default the memory to sealed. Folder drops store paths relative to the dropped folder's parent in the desktop file index. Generated note text and single-file exports use basenames. Only the desktop library queries the separate file index. Database backups include files, while Markdown exports contain just the memory. The macOS build uses Objective-C++ with the system PDFKit, AppKit and Vision frameworks for local PDF text and image recognition. Other builds keep the original bytes and index the filename for PDFs and images. Text formats use Qt on all platforms.
+- **Collections** derive their hierarchy from saved document paths and share the parent memory's identity, privacy and lifecycle. The desktop expands a folder or multi-file memory into file nodes on demand. Search hits keep both IDs so files with identical names open independently. The local relationship score uses shared terms from filenames and the first 4,096 characters of each file plus common folders. These links are temporary and stay separate from memory embeddings and agent retrieval.
+- **Map topics** rank ordinary groups by memory count and individual collections by 1 + log₂(file count). The overview fits 6 to 12 labels, reserving the last one for overflow when necessary. A collection has one pin and uses its shared top-level folder as its label. Sealed collections use a generic label when there is no shared folder or the user hides sealed folder names. These display choices leave recall, stored areas and search ranking unchanged.
 - **Inbox:** list with accept / edit / reject; bulk accept by source, batch, area or kind. Shows a "similar to" hint and an "instruction-like" flag. Import batches can be rolled back from here.
 - **Settings:** copy the install, import and "save what matters" prompts; **Search model** (choose, download with progress and hash check, enable, switch, delete, embedding progress); scope rules as plain text; a short explanation of what "local" covers (§6).
 

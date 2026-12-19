@@ -64,6 +64,48 @@ class MigrationsTest : public QObject
     Q_OBJECT
 
 private slots:
+    void upgradeCodexLearning()
+    {
+        TestEnv env;
+        VERIFY_OK(env.paths().ensureDataDir());
+        sqlite3 *raw = nullptr;
+        QCOMPARE(sqlite3_open(env.databasePath().toUtf8().constData(), &raw), SQLITE_OK);
+        const auto &m = detail::migrations();
+        const std::vector<detail::Migration> old = {m.at(0),m.at(1)};
+        VERIFY_OK(detail::applyMigrations(raw, old));
+        QCOMPARE(sqlite3_exec(raw, R"sql(
+            INSERT INTO learning_turns VALUES(42,'session','turn','project','question','answer',123);
+            INSERT INTO learning_runs(id,started,resets,before_pct,charge,state) VALUES(9,100,600,5,1,'Completed');
+            INSERT INTO settings VALUES('usage/9','{"input_tokens":100,"output_tokens":7}');
+        )sql", nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(sqlite3_close(raw), SQLITE_OK);
+        Database db;
+        VERIFY_OK(db.open(env.databasePath()));
+        QCOMPARE(count(db,"SELECT count(*) FROM learning_turns WHERE provider='codex' AND id=42 AND answer='answer'"),1);
+        QCOMPARE(count(db,"SELECT tokens FROM learning_runs WHERE provider='codex' AND id=9"),107);
+    }
+    void upgradeProviderLearning()
+    {
+        TestEnv env;
+        VERIFY_OK(env.paths().ensureDataDir());
+        sqlite3 *raw = nullptr;
+        QCOMPARE(sqlite3_open(env.databasePath().toUtf8().constData(), &raw), SQLITE_OK);
+        const auto &m = detail::migrations();
+        VERIFY_OK(detail::applyMigrations(raw, {m[0], m[1], m[2]}));
+        QCOMPARE(sqlite3_exec(raw, R"sql(
+            INSERT INTO learning_turns VALUES(1,'s','t','p','one','answer',10,'codex');
+            INSERT INTO learning_turns VALUES(2,'s','t','p','two','reply',11,'claude');
+            INSERT INTO learning_runs(id,started,resets,before_pct,charge,state,provider,tokens)
+                VALUES(17,100,600,-1,0,'Completed','claude',231);
+        )sql", nullptr, nullptr, nullptr), SQLITE_OK);
+        sqlite3_close(raw);
+        Database db;
+        VERIFY_OK(db.open(env.databasePath()));
+        QCOMPARE(count(db, "SELECT tokens FROM learning_runs WHERE id=17 AND provider='claude'"), 231);
+        VERIFY_OK(db.exec("INSERT INTO learning_turns VALUES(3,'s','t','p','three','answer',12,'future')"));
+        QCOMPARE(count(db, "SELECT count(*) FROM learning_turns WHERE session='s' AND turn='t'"), 3);
+        QVERIFY(!db.exec("INSERT INTO learning_turns VALUES(4,'s','t','p','x','answer',12,'claude')"));
+    }
     void freshDatabaseHasTheWholeSchema();
     void freshDatabaseUsesWalAndForeignKeys();
     void freshDatabaseIsPrivate();
@@ -95,12 +137,12 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
 
     const auto version = db.schemaVersion();
     VERIFY_OK(version);
-    QCOMPARE(*version, 1);
-    QCOMPARE(Database::latestSchemaVersion(), 1);
+    QCOMPARE(*version, 5);
+    QCOMPARE(Database::latestSchemaVersion(), 5);
 
     const QStringList tables = names(db, "table");
     for (const char *table : {"memories", "revisions", "proposals", "embeddings", "scope_rules", "import_batches",
-                              "settings", "memories_fts"}) {
+                              "settings", "memories_fts", "documents", "document_text"}) {
         QVERIFY2(tables.contains(QLatin1String(table)), table);
     }
 
@@ -110,7 +152,7 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
         QVERIFY2(indexes.contains(QLatin1String(index)), index);
     }
     QCOMPARE(names(db, "trigger"),
-             QStringList({QStringLiteral("memories_fts_delete"), QStringLiteral("memories_fts_insert"),
+             QStringList({QStringLiteral("document_remove"), QStringLiteral("memories_fts_delete"), QStringLiteral("memories_fts_insert"),
                           QStringLiteral("memories_fts_update")}));
 
     // Every column the spec lists, in order.
@@ -300,7 +342,7 @@ void MigrationsTest::reopenKeepsDataAndVersion()
         VERIFY_OK(db.open(env.databasePath()));
         const auto version = db.schemaVersion();
         VERIFY_OK(version);
-        QCOMPARE(*version, 1);
+        QCOMPARE(*version, Database::latestSchemaVersion());
         Store store(db);
         const auto loaded = store.get(id);
         VERIFY_OK(loaded);
@@ -658,7 +700,7 @@ void MigrationsTest::concurrentFirstOpenMigratesOnce()
 
         Database db;
         VERIFY_OK(db.open(path));
-        QCOMPARE(count(db, "PRAGMA user_version"), 1);
+        QCOMPARE(count(db, "PRAGMA user_version"), Database::latestSchemaVersion());
         QCOMPARE(count(db, "SELECT count(*) FROM scope_rules"), 1);
         QCOMPARE(count(db, "SELECT count(*) FROM memories"), threads);
         QCOMPARE(pragmaText(db, "PRAGMA integrity_check"), QStringLiteral("ok"));

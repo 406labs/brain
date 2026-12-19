@@ -4,16 +4,84 @@ A local memory library for everyday life and project work. The Qt Quick app, com
 
 ## Using the app
 
-- **Library** searches and edits notes. Supersede keeps the old note in Archive. Edits check revisions to avoid overwriting another change.
-- **Inbox** holds all proposed agent changes. Inspect the source, area, sensitivity, text and flags before accepting. Accept visible applies to the full filtered list, including items below the fold.
-- **Settings → Search model** downloads a specific GGUF only on request. Granite 97M is the smaller option and did well in the local bilingual check. Each download is checked against a pinned hash. A switch keeps the old model active until indexing completes. Pause keeps partial progress. Reindex resumes missing vectors.
-- **Settings → Agent setup** copies short install, import and end-of-session prompts. Start with a dry run. An install changes the selected agent's hook JSON, preserves unrelated entries and saves a backup. It never grants trust or shell permissions. Review the two hooks in Codex with `/hooks` and start a new session. The doctor reports registration only. Sandboxed CLI calls may still require individual approval.
+- **Browse** opens the full list beside the map. Typing a search or choosing a topic also opens the list. With the search field empty, press ↓ or Return to browse from the keyboard. Escape closes an open memory first, then returns to the full map. Selections stay available across searches.
+- **Search** is ready when the window opens. Use ⌘F on macOS or Ctrl+F elsewhere. Press Return to open the first match. Search results show matching words or “Related by meaning”. Common English and Spanish words like “to” are ignored when the query also contains useful terms. Supersede keeps the old note in Archive. Edits check revisions to avoid overwriting another change.
+- **Short searches** like `brain cli` show notes containing both words when a full match is available. Brain can still find partial and related matches when there’s no full match. A GitHub CLI search recognizes both `gh` and `GitHub CLI`. The app groups lower-ranked results behind **Show more** when the top results score much higher. Expanding them also updates the map.
+- **Narrow a search** with a project name. Try `gh cli usage in player`, `player gh cli usage` or `subtítulos en el proyecto player`. Brain recognizes a trailing phrase like “in Player” when it knows the project from visible memories or the current repository. Use `repo:player` or “on Player repo” to specify the project explicitly. Matching global preferences remain eligible.
+- **Choose 3D or 2D** beside the zoom controls. Drag to rotate the 3D brain or pan the flat 2D graph. Scroll to zoom and use Reset view to fit the map. Brain remembers your choice. Switching views keeps your search, filters and selection.
+- **Explore in 2D.** Connected memories cluster together. Hover over a dot to highlight its direct connections. Zoom in to see clickable titles where there is room. Sealed memories show their titles only on hover or when opened on the map.
+- **Memory map** uses local embeddings when available to bring related memories closer, including across projects. Curved lines highlight nearby semantic neighbors. Colors and labels identify topics. Distances are approximate in both views. Unindexed notes use topic placement. With keyword search alone, the lines connect notes in the same topic.
+- **Map labels** adapt to the height of the window. Choose **Other topics** to see smaller groups and select one to bring it onto the map. Larger collections get more weight and show their file count beside the shared folder name. Turn on **Settings → Privacy → Hide sealed folder names** to use generic labels for sealed collections on the main map.
+- **Explore the map** by hovering over a label for its full name, clicking it to filter, or clicking a dot to read a note. In 3D, faint dots are on the far side. Brain can move toward an offscreen result or recalled memory. The map shows up to 700 dots, prioritizing live recalls, selections and matches. The list remains available for larger libraries. See [mesh credits](app/atlas/README.md).
+- **Project grouping** recognizes imported task labels that start with a known project name followed by at least two more words. The longest matching project name wins. Project searches also use the name you specify to recognize older task labels. The original topic appears in the list and note details. Stored areas and privacy stay unchanged.
+- **Live activity** highlights returned memories in orange, newly learned memories in green and updates in purple on both maps. The badge names the agent and the action. Click a learned or updated badge to open the first changed note. The window watches for saved Normal notes while open and skips earlier changes when it starts. A recall shows what Brain returned. It cannot tell whether the agent used it. The window remembers only the latest automatic delivery until you close it.
+- **Copy for chat** combines the checked memories for you to paste. Selections persist across searches. Private notes need confirmation and sealed notes are excluded. The app never submits your selection to a provider.
+- **Activity** (clock icon) opens on Saved. Suggestions are optional and stay out of agent recall until saved. They’re grouped by project and session with short previews. Use Show more for the full note. Save or dismiss one suggestion, or save a filtered group. Save all results applies across groups, including entries below the fold. Saved shows accepted suggestions that remain active. Sources separates imported headings, keywords and references. Claude imports use the original project folder stored with each note, including earlier batches. This grouping leaves the saved area and privacy level unchanged. Older Codex imports use task headings as a best-effort grouping when no session ID exists. Undo batch covers the entire original batch.
+- **Settings → Controls** opens first. **Pause Brain** stops automatic recall and learning for all agents. Search and editing still work. Resume to restore your previous choices and process queued work. Pausing cannot retract context already shared or cancel a request already sent.
+- Each agent has three switches. **Recall** adds memories to sessions and prompts. **Learn** captures new conversation excerpts and processes them in the background. **Auto-save** saves eligible notes from learning. With Auto-save off, suggestions stay in Activity. Switching it back on restores your previous policy or starts with explicit preferences.
+- **Settings → Learning** lets you choose what qualifies for auto-save. **Usage & limits** shows usage for the selected agent. Expand **Recent runs** to see individual requests.
+- **Settings → Search** downloads a specific GGUF only on request. Granite 97M is the smaller option and did well in the local bilingual check. Each download is checked against a pinned hash. A switch keeps the old model active until indexing completes. Pause keeps partial progress. Brain catches up on missing entries at startup. If an update fails, choose Retry search update.
+- **Project recall works automatically** in Git repositories, their subfolders and linked worktrees. Brain uses the main checkout’s normalized folder name to match normal notes in `project/<repo>`. Repositories with the same normalized name share an area. Explicit folder rules take priority.
+- **Paired frontend and backend repositories** share a topic on the map when they sit under a named project folder. For example, `orchard/frontend` and `orchard/backend` both appear under Orchard. Each repository automatically recalls only its own project notes by default.
+- **Share a convention between both repositories** by running `brain scope share-pair /path/to/orchard` and filing it in `project/orchard/shared`. The parent folder and both components can recall Normal notes in that area. Folder rules and exclusions still take priority. Check access with `brain scope test /path/to/orchard/frontend`. Run `brain scope unshare-pair /path/to/orchard` to remove the extra access without moving any notes.
+- **Settings → Privacy** shows the last automatic delivery. Choose a folder to check what’s available or turn off project memories for that checkout and its worktrees. General notes and preferences remain available. Previous **Stop sharing** choices stay off. Choose the same folder to turn them back on.
+- **Settings → Agent setup** copies short install, import and end-of-session prompts. Start with a dry run. An install changes the selected agent's hook JSON, preserves unrelated entries and saves a backup. It never grants trust or shell permissions. Review hooks in Codex with `/hooks` and start a new session. The doctor reports registration only. Sandboxed CLI calls may still require individual approval.
 
 The app keeps notes and embeddings on this device. Any text recalled into an agent session can reach its provider. A folder rule is a relevance and privacy filter within Brain, and a process running as your user can still read local files or run owner commands. Keep credentials out of notes. Secret detection is best effort.
 
-- **Normal** notes can appear automatically in allowed folders. Unknown folders get `general` and `prefs`. The home folder itself allows every area.
+- **Normal** notes can appear automatically in allowed folders. Outside repositories, the default is `general` and `prefs`. The home folder itself allows every area.
 - **Private** notes require an explicit lookup from a personal scope. Agent search needs `--private`. Direct lookup by ID also checks the scope. New notes under money, health, and people default to private.
 - **Sealed** notes never appear in agent results or hooks. Owner commands such as history, backups and Markdown exports include sensitive content. Protect those files.
+
+## Writing and attaching files
+
+Choose **New memory** or drop files or folders onto the library. Add a title and note if you like. Use the toolbar to turn selected lines into bullets, checklists or quotes. Return continues a list and a second Return ends it. Save with ⌘S on macOS or Ctrl+S elsewhere.
+
+**Collections** appear automatically for folder drops and memories with multiple files. Existing notes keep their original privacy and attachments. On the memory map, a dot containing three smaller dots opens a collection. Choose a folder to explore it, or click a file on its 2D or 3D map. **View note** opens the original memory. **Edit** lets you change the note, privacy or attachments together.
+
+Search returns a separate result for each matching document. Open a result to read the extracted text, jump to a matching passage when available or save a copy of the original. Brain suggests up to three related files within the collection using the folder, filenames and a sample of the extracted text. Connections are computed locally. They can be approximate. File results and links stay in the app.
+
+Use the folder icon beside **Attach files** or drag a folder into the editor. Brain retains searchable paths such as `Records/2026/Receipt.pdf`. To extend an existing memory, open it and choose **Edit** first. Brain skips hidden items, links, app bundles and unsupported files. Identical contents share one copy per memory. Older attachments without paths appear together at the top level. Dropping their parent folder in Edit adds paths when names and contents match. Check the count and any skipped files before saving. Stop reading keeps completed files in the draft. Cancel discards the draft.
+
+**Attach files** accepts PDF, PNG, JPEG, plain text, Markdown, CSV, JSON and HTML. Choose up to 64 files, 20 MiB each and 64 MiB total per memory. Saving keeps a local copy. Changes to the originals do not sync. Use **View text** to check what Brain can search and the download button to save a copy. To remove a file, edit the memory, remove the attachment and save. Archiving keeps the attachments.
+
+Adding a file sets the memory to **Sealed**. The app can search filenames and extracted text. Agents never receive the file index. While a file is attached, automatic recall skips the entire memory, including its title and note. If you change privacy, explicit agent searches and lookups can return the title and note under the new setting. A blank note uses filenames as its text. Sealing controls access through Brain. Files and their text are stored unencrypted in the local database and its backups. Attachments can contain secrets, so only attach files you want to keep there.
+
+On macOS, Brain reads PDF text and uses on-device text recognition for images and PDF pages without text. Recognition can miss or misread words. **Name only** means no text was readable. **Partial text** indicates skipped pages or truncated text. Brain reads up to 100 PDF pages and indexes up to 250,000 characters per file. On other platforms, images and PDFs are searchable by name.
+
+## Automatic recall
+
+Project qualifiers in a prompt narrow recall just as they narrow app and CLI searches. Folder permissions, sensitivity checks and the stricter recall thresholds still apply.
+
+When local embeddings are available, Brain checks for agreement with the prompt before injecting weak keyword matches. A close paraphrase can qualify if it ranks first in both keyword and semantic search. Exact identifiers and distinctive project titles can also support a match.
+
+At session start, Brain ranks eligible notes under `prefs` by mentions of the current project and agent, then by preference type, user confirmation and recency. It fits the top entries into the 600-byte opening message. Each prompt can recall up to five saved memories within 1,200 bytes, with a 9,000-byte total until compaction. Brain skips revisions already shown.
+
+For short follow-ups like “go” or “yes, do that”, Brain can use the previous completed exchange as local search terms. This requires learning to be on, a matching provider, session and folder, and a queued reply from the last ten minutes. Brain uses up to 300 characters each from the question and reply. Only matching saved memories go into the hook response. This adds no provider calls and stores no conversation text in the session cache. Without a usable exchange, Brain searches the prompt alone.
+
+Automatic recall favors specific phrases and omits weak secondary matches. For long notes, Brain looks for a complete sentence that fits the excerpt. Use search to see more results or read the full note.
+
+## Background learning on macOS
+
+Recall defaults to on for connected agents. Use `brain learning recall-off --agent codex` or `recall-on` to change it. Substitute `claude` for Claude. With Recall off, hooks exit silently. Learn can still capture excerpts if enabled. Switching either feature off leaves hooks and permissions in place.
+
+Learning starts off for each provider. In **Settings → Learning**, choose **Set up learning** beside Codex or Claude. Preview the changes from the installed bundle with `brain learning enable --agent claude --dry-run` or `brain learning enable --agent codex --dry-run`. Omit `--dry-run` to install the hooks and the selected login helper. For Codex, approve the new Stop hook in `/hooks`. Start a fresh session. The existing prompt hook pairs the first 1,500 characters of each new prompt with the first 2,000 characters of its final reply. This covers all folders using the hooks. Brain drops detected credentials, never reads tool logs or transcripts, and keeps the queue in the local database, including in backups. Detection can miss secrets. Pause before sensitive conversations.
+
+Each provider’s login helper checks every minute, including when the app and harness are closed. After 10 idle minutes it sends up to 12 pairs from one session and project, capped at 14,000 characters, to the originating provider. Codex runs an ephemeral extraction. Claude Code uses Haiku with a signed-in Claude subscription, no session persistence, no user settings, and no shell or MCP tools. The extraction calls cannot trigger another capture. Processed pairs leave the queue. Local digests prevent repeat extraction within the same project for 30 days. The worker removes incomplete pairs after a day. The queues, pause controls, save policies, and usage counters are independent. Both providers contribute to the same library. Recalled memories can be shared with either provider according to your folder and privacy rules.
+
+Brain's usage limits are off by default, including after upgrading. In **Settings → Usage & limits**, select Claude for optional daily and weekly run limits. `brain learning limits --agent claude --daily 4 --weekly-runs 20` limits calls to four per rolling 24 hours and twenty per rolling seven days. Claude reports token counts including cache reads and writes. Brain has no reliable Claude subscription percentage. Failed attempts count toward the run limits.
+
+For Codex, switch on any combination of daily runs (1–1,440 in a rolling 24 hours), weekly budget (0.25–100% in quarter-point steps), and the percentage of your account to keep in reserve (1–99%). Changing a limit takes effect on the next check. Switching it off preserves the value. Background learning and provider-assisted import previews share these limits. Codex's own restrictions and the 30-minute retry delay after failed extractions still apply.
+
+Run `brain learning limits` to inspect the current settings. For example, `brain learning limits --daily 8 --weekly 2.5 --reserve 10` enables all three. Use `brain learning limits --daily off` to remove just the daily limit.
+
+For Codex, Brain estimates usage from account-wide changes with a 0.25 percentage point minimum per run. Reporting lag and concurrent usage prevent an exact cap. Percentage limits require a weekly reading before sending. With a weekly budget, Brain holds the remaining budget during a run and until reset if the final reading fails. Without percentage limits, missing measurements do not block learning. Brain marks incomplete estimates and keeps provisional usage for up to seven days.
+
+Choose a policy for each provider’s background learning in **Settings → Learning**. New installations start with review for everything (`brain learning review`). The preferences option (`brain learning auto`) saves only verbatim preferences beginning with “I prefer”, “I like”, “Prefiero” or “Me gusta”. Routine saving (`brain learning routine`) also accepts a complete sentence copied into both the note and the supporting quote. Auto-saved titles come from the note text. Preferences must come from the user's prompt. Brain files learned preferences under the project unless they explicitly apply globally. Neither mode edits or deletes existing memories. Sensitive notes, potential changes, instruction or similarity warnings and uncertain suggestions stay in **Activity → Suggestions**. An exact quote can still be mistaken or missing context. Manual imports and other agent proposals wait there until you choose to save or dismiss them.
+
+**Activity → Saved → Undo save** moves a single unchanged auto-saved note to Archive, where it can be restored. Use **Undo batch** only to roll back a whole extraction. Use `brain learning status`, `pause`, `resume` or `disable` to inspect or manage the worker. Disabling unloads the login helper and retains queued work. Learning commands default to Codex. Add `--agent claude` to manage Claude. Use `brain uninstall --agent claude` or `brain uninstall --agent codex` separately to remove the respective recall and capture hooks.
+
+Recent activity shows skipped entries and input and output token counts when available. A malformed response leaves the batch queued for retry. Brief or expired exchanges removed before extraction have a separate cumulative count. `brain learning status --json` also shows cached input tokens, the observed change in weekly account usage in percentage points when available, and the amount counted toward the budget. The percentage covers the whole account. Token counts describe the individual call.
 
 ## CLI
 
@@ -21,7 +89,7 @@ The app keeps notes and embeddings on this device. Any text recalled into an age
 brain doctor
 brain add "Use tabs in Makefiles" --area prefs --kind preference
 brain inbox list
-# Review in the app, then search for the accepted note
+# Save the suggestion in Activity → Suggestions, then search for it
 brain search Makefiles
 brain scope test "$PWD"
 brain install --agent codex --dry-run
@@ -30,11 +98,55 @@ brain import --source codex --limit 30 --dry-run
 
 Use `--help` for the complete command list. Commands support JSON. The default add, update, supersede and forget commands only propose changes. Owner operations under `user` and `inbox` apply directly. Use `--rev` for edits based on a previous read. A hook can time out or return no results. Search explicitly for more detail.
 
-Import reads local files only. Claude memory files are split by file, excluding indexes and CLAUDE.md. Codex MEMORY.md and memory_summary.md are split at Markdown headings through level three. Review these sections for mixed topics. Markdown imports default to private in general. File imports also accept a JSON array of memory fields. Real imports take a backup, then add proposals in a single transaction. A dry run rolls back the transaction. Inspect counts and rejected items before proceeding. Use `brain import rollback BATCH` to reject pending items and archive accepted items that have not changed. An edited memory stops the rollback. Backups retain ten snapshots. No original source files are modified.
+Import reads local files only. Claude memory files are split by file, excluding indexes and CLAUDE.md. Codex MEMORY.md and memory_summary.md are split at Markdown headings through level three. Review these sections for mixed topics. Brain uses a project area for recognized Claude project folders and falls back to general. Standalone file imports accept Markdown or a JSON array of memory fields and default to Private. Real imports take a backup, then add proposals in a single transaction. A dry run rolls back the transaction. Inspect counts and rejected items before proceeding. Use `brain import rollback BATCH` to reject pending items and archive accepted items that have not changed. An edited memory stops the rollback. Backups retain ten snapshots. No original source files are modified.
+
+### Automatic privacy
+
+Brain checks new Claude and Codex imports and background suggestions on this device. This check makes no additional provider calls. Import previews show counts by privacy level.
+
+- **Normal** covers ordinary project knowledge and preferences. An imported technical note needs a project. Ambiguous fragments stay Private. A Normal suggestion still has to be saved before agents can recall it.
+- **Private** covers personal or confidential details, contact information and possible credentials. A provider's sensitive flag and private area settings also keep a note at least Private.
+- **Sealed** covers recognizable identity documents, legal paperwork, medical records and similar high-risk material. Brain blocks provider-assisted refinement of batches containing sealed notes.
+
+The local rules check English and Spanish words and common identifiers. They can miss sensitive details or protect a harmless note. Private and Sealed suggestions never auto-save. Existing recall switches and folder rules still apply.
+
+For older imports, `brain privacy classify --dry-run` previews changes to unmodified Private notes without attachments. `brain privacy classify` backs up the library and applies them. It uses the original project folder or a corroborated task heading to scope notes before making them Normal. `brain privacy undo --dry-run` shows how many changes can be reversed. `brain privacy undo` restores the previous areas and privacy of unchanged notes, skipping later edits.
+
+### Comparing new and saved notes
+
+**Activity → Compare** is optional. Brain sets matching suggestions aside here, outside Suggestions, Sources and group saves. You can leave them indefinitely. Saved notes stay active and pending suggestions stay out of agent recall. The tab shows short excerpts and highlights brief wording differences. Select **Read full note** for more context or **Across providers** for cross-provider pairs.
+
+Comparisons run on this device and never send one provider’s data to another. They include active notes and pending additions, including private imports. Archived, superseded and sealed notes are excluded.
+
+Brain skips unchanged sources and existing normalized title-and-body matches. It also skips an identical, substantial body with a different title when the project, area, privacy, kind, keywords and validity agree. It checks similar wording, related titles, differing values, and opposing language. When saved notes have current embeddings from the selected model, those can also surface related notes. These are suggestions. The checks can miss paraphrases, confuse unrelated values, or miss an exception buried in a longer note. Neither provider gets priority.
+
+**Both valid** records that the pair can coexist. Once all comparisons for a suggestion are cleared, it returns to Suggestions or Sources without being saved. Editing a note reopens the comparison if the match remains. **Dismiss suggestion** rejects a pending note. **Archive note** moves the entire saved note to Archive, where it can be restored. Routine auto-save and CLI acceptance also skip or block held suggestions. Import previews report how many incoming notes would be held for comparison.
+
+Use `brain reconcile --dry-run --json` to count pairs without writing anything. `brain reconcile --json` takes a backup if there are safe duplicates, archives untouched duplicate saved copies or dismisses redundant pending copies, and returns counts only. Automatic retrospective cleanup requires identical titles, text and matching metadata. User-confirmed and revised saved notes are never removed automatically. Comparisons are computed from the current library, so no reimport or scheduled provider call is needed.
+
+Brain checks saved notes locally after changes, hourly while open and during enabled learning runs. Unless Brain is paused, it archives untouched Normal agent or import notes with an explicit expiry in the past or an identical saved copy with matching metadata and scope. It skips user-confirmed notes, replacements, attachments and notes with pending edits. Choose **Undo automatic archive** in Archive to restore one. A restored note stays protected from this cleanup.
+
+Open a note to see possible conflicts or overlaps, expired dates and unusual project IDs. A fact or procedure describing a current release, deployment or temporary workaround may get a reminder after 30 days without an edit or confirmation. Age and suspected contradictions alone never trigger an archive. These hints stay local and require no review. Sealed notes are excluded. The read-only CLI report includes counts for `expired`, `possibly_outdated` and `unusual_project`.
+
+### Learning and project attribution
+
+Brain skips known next-message prediction requests, context handoffs and T3 agent relays. Scheduled T3 tasks can use recall, but Brain excludes their prompts from learning. The next enabled worker run also clears recognized automated entries from the temporary queue. Saved notes and suggestions are unaffected. Recognition uses specific message prefixes and can miss future formats.
+
+A final reply needs the same provider, session and turn ID as its prompt. A missing working folder on Stop keeps the project captured at submission. Relative paths and conflicting projects cannot complete a turn. Linked Git worktrees use the main checkout. If Git metadata is unavailable in a T3 checkout, Brain can suggest a project from the folder layout but keeps the resulting suggestion private and skips automatic saving. This fallback never grants folder access.
+
+**Settings → Usage & limits → Recent runs** shows current waiting counts separately from historical counters. A prompt awaiting a reply can be an ongoing or interrupted turn. Brain never reconstructs it by reading transcripts.
+
+**Settings → Privacy** shows which agents have recall enabled and how many private imports match a selected project. The folder counts describe eligibility. A private import remains excluded from automatic recall until its privacy is changed.
+
+### Optional import cleanup
+
+Use `brain import refine BATCH --dry-run` only with permission to send excerpts to the original provider. Brain routes Codex imports to Codex and Claude imports to Claude. Learning must be enabled for that provider. The entire original batch must still be pending, with at most 250 items and 48 KB of excerpts. The preview counts as one run against that provider’s limits. Brain uses Codex headings as context and skips reference lists and keywords. Claude files retain their project grouping and internal headings. Brain masks common local paths and checks for secrets. The preview records usage and caches a private draft locally without changing the inbox. Each suggestion needs an exact supporting quote from a source section. This check cannot guarantee that the interpretation is correct.
+
+After approval, `brain import refine BATCH --preview ID` applies the cached draft without another call. Brain takes a backup and replaces the original pending sections in one transaction. Any changed source or new duplicate stops the replacement. Brain checks the source and the refined note for sensitive details. All refined suggestions wait for review. Undo the new batch to restore the originals. Original source hashes prevent repeated local imports from recreating the fragments.
 
 ## Building
 
-Use CMake 3.21+, C++17, and Qt 6 with Core, Network, Quick, Quick Controls and Test. SQLite is vendored. The pinned llama.cpp submodule builds the local CPU helper. Qt Network is used for local IPC and the app's optional download. The CLI and hooks make no internet requests. The helper starts on demand, uses a local socket, and exits after ten idle minutes. The first 512 tokens of a long note are used for embeddings. Keyword search covers the full text.
+Use CMake 3.21+, C++17, and Qt 6 with Core, Network, Quick, Quick Controls and Test. SQLite is vendored. The pinned llama.cpp submodule builds the local CPU helper. Qt Network is used for local IPC and the app's optional download. The hooks run locally. Each learning worker uses its own signed-in CLI for extraction. The embedding helper starts on demand, uses a local socket, and exits after ten idle minutes. The first 512 tokens of a long note are used for embeddings. Keyword search covers the full text.
 
 ```sh
 git submodule update --init --depth 1
@@ -42,6 +154,8 @@ cmake -S . -B build
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+The provider registry in `core/src/provider.cpp` defines identifiers, hook and session metadata, import formats, usage meters, settings keys and scheduler labels. Adding a provider that uses a new CLI protocol also requires a runtime adapter. The learning tables accept new provider IDs without a schema change.
 
 The macOS development bundle at `build/app/Brain.app` uses the installed Qt libraries. The standalone CLI is `build/cli/brain`. Keep the helper beside it. Use the same executable location for install and uninstall. Set both `BRAIN_DATA_DIR` and `BRAIN_CACHE_DIR` to isolate a profile. Override `CODEX_HOME` and `CLAUDE_CONFIG_DIR` before testing integrations.
 

@@ -32,6 +32,10 @@ struct ResolvedFolder
     QString repoRoot;  // the main checkout's folder, or empty outside a repository
     QString repoName;  // repoRoot's folder name as an area segment; may be empty
     bool isWorktree = false;
+    bool supportsProjectRecall = false;
+    // Paired component repositories share a map topic, never a default recall area.
+    QString projectParent;
+    QString projectPath() const { return projectParent.isEmpty() ? repoName : projectParent + "/" + repoName; }
 };
 
 // What a folder may see.
@@ -57,7 +61,7 @@ struct ScopeDecision
 
     // Every area, private included. For the window and for user commands, never for an agent.
     static ScopeDecision everything();
-    // What a folder without any matching rule gets: prefs and general, nothing private.
+    // Base access before decide() checks for automatic repository access.
     static ScopeDecision fallback();
 };
 
@@ -84,13 +88,18 @@ public:
     Result<ScopeRule> addRule(const ScopeRule &rule, const Actor &by);
     Outcome removeRule(qint64 id, const Actor &by);
 
+    // Normal project notes are automatic unless excluded. Folder rules always win.
+    Outcome setProjectRecall(const QString &root, bool enabled, const Actor &by);
+    Outcome setPairSharing(const QString &parent, bool enabled, const Actor &by);
+    Result<QStringList> excludedProjects();
+
     // ---- Matching.
 
     // Canonical folder (symlinks resolved; a folder that does not exist is resolved as far as it
     // does). Inside a linked git worktree the result is the same place in the main checkout.
     static ResolvedFolder resolve(const QString &folder);
 
-    // resolve() + rules() + evaluate().
+    // Applies the repository default and user exclusions when no folder rule matched.
     Result<ScopeDecision> decide(const QString &folder);
 
     // The decision for an already resolved folder. Pure apart from canonicalising the literal

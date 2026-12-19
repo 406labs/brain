@@ -1,0 +1,75 @@
+#pragma once
+#include "atlaslayout.h"
+#include <QThreadPool>
+#include <QImage>
+#include <QQuickPaintedItem>
+#include <QSet>
+#include <QVector3D>
+
+// Native 3D surface with a cached software depth pass. Works with Qt Quick's
+// software backend as well as Metal, without a Qt Quick 3D dependency.
+class Cortex : public QQuickPaintedItem
+{
+    Q_OBJECT
+    Q_PROPERTY(int semanticCount READ semanticCount NOTIFY layoutChanged)
+    Q_PROPERTY(int pinCount READ pinCount NOTIFY layoutChanged)
+    int generation = 0, placed = 0;
+    QThreadPool layoutWorker;
+    struct Group {
+        QString title;
+        QColor color;
+        QString detail;
+        bool overflow;
+    };
+    QVariantList previous;
+    QList<MapPin> pins;
+    QList<Group> groups;
+    QVariantMap titles;
+    QSet<QString> matches, live, chosen;
+    QSet<QString> collections;
+    QColor eventColor;
+    QString hovered;
+    bool searching = false, flat = false;
+    QPointF pan;
+    float yaw = 0, pitch = 0, zoom = 1;
+    QImage surface;
+    float cachedYaw = -1, cachedPitch = -1;
+    QVector3D project(QVector3D p) const;
+    QPointF screen(QVector3D p) const;
+    float scale() const;
+    QRectF labelRect(int group, QString *text = nullptr) const;
+public:
+    using QQuickPaintedItem::QQuickPaintedItem;
+    ~Cortex() override;
+    int semanticCount() const { return placed; }
+    int pinCount() const { return pins.size(); }
+    QVector3D location(const QString &id) const;
+    struct TitleLabel {
+        QString id, text;
+        QRectF box;
+    };
+    const QList<TitleLabel> &titleLabels() const { return labels; }
+    QSet<QString> neighborhood(const QString &id) const;
+    Q_INVOKABLE QPointF tooltipPosition(const QString &id, qreal w, qreal h) const;
+    Q_INVOKABLE QPointF facing(const QString &id) const;
+    Q_INVOKABLE bool behind(const QString &id) const;
+    void paint(QPainter *p) override;
+    Q_INVOKABLE void orient(double horizontal, double vertical, double magnification);
+    Q_INVOKABLE void translateMap(QPointF offset, double magnification);
+    Q_INVOKABLE void populate(const QVariantList &clusters, const QString &model, bool planar = false,
+                              const QVariantMap &names = {}, const QVariantMap &links = {});
+    Q_INVOKABLE void illuminate(const QStringList &results, bool filtering, const QStringList &recalls,
+                                const QStringList &selected, const QString &hover, QColor tint = QColor("#e55512"));
+    Q_INVOKABLE QString hit(double x, double y) const;
+    Q_INVOKABLE QPointF position(const QString &id) const;
+    Q_INVOKABLE void markCollections(const QStringList &ids) {
+        collections = QSet<QString>(ids.cbegin(), ids.cend());
+        update();
+    }
+signals:
+    void layoutChanged();
+private:
+    QList<TitleLabel> labels;
+    void placeTitles();
+    void geometryChange(const QRectF &now, const QRectF &before) override;
+};

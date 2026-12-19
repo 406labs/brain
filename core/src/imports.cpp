@@ -1,3 +1,4 @@
+#include <brain/provider.h>
 #include "internal_p.h"
 #include <QCryptographicHash>
 #include <QDir>
@@ -6,8 +7,11 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QUuid>
+#include <brain/area.h>
 #include <brain/backup.h>
 #include <brain/imports.h>
+#include <brain/privacy.h>
+#include <brain/reconcile.h>
 #include <brain/secretfilter.h>
 #include <brain/store.h>
 
@@ -19,6 +23,25 @@ struct Item {
     MemoryFields fields;
     QString ref;
 };
+
+// Codex writes machine-local paths into Markdown. Keep the project, timestamp
+// and thread reference, without treating generated path segments as note text.
+QString codexBody(QString body)
+{
+    static const QRegularExpression worktree(
+        R"((\bcwd=/[^\s,;()]+/\.t3/worktrees/[\w.-]+/)[a-f0-9]{8}-[a-f0-9]{16}(?=[,;)]|$))");
+    body.replace(worktree, QStringLiteral("\\1<worktree>"));
+
+    // Some rollouts append a second UUID. Only the first may match thread_id.
+    static const QRegularExpression session(
+        QStringLiteral(R"(, rollout_path=/(?:Users|home)/[^/,\s]+/\.codex/sessions/\d{4}/\d{2}/\d{2}/)"
+                       R"(rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(%1)(?:_%1)?\.jsonl, )"
+                       R"((updated_at=[0-9T:.Z+ -]+), thread_id=\1(?=\)))")
+            .arg(QStringLiteral("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")));
+    body.replace(session, QStringLiteral(", \\2, thread_id: \\1"));
+    return body;
+}
+
 void markdown(QList<Item> &out, QString path, QString body, bool split)
 {
     QString name, type;
@@ -58,8 +81,9 @@ Result<QList<Item>> readItems(QString source, QString file)
 {
     QList<Item> out;
     QStringList paths;
-    if (source == "claude") {
-        QDir projects(qEnvironmentVariable("CLAUDE_CONFIG_DIR", QDir::homePath() + "/.claude") + "/projects");
+    const auto spec = providerFor(source);
+    if (spec && spec->format == ImportFormat::ProjectFiles) {
+        QDir projects(spec->home() + "/projects");
         for (auto project : projects.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
             QDir memory(projects.filePath(project + "/memory"));
             if (QFileInfo(memory.path()).isSymLink())
@@ -69,15 +93,15 @@ Result<QList<Item>> readItems(QString source, QString file)
                     name.compare("CLAUDE.md", Qt::CaseInsensitive) != 0)
                     paths << memory.filePath(name);
         }
-    } else if (source == "codex") {
-        QDir dir(qEnvironmentVariable("CODEX_HOME", QDir::homePath() + "/.codex") + "/memories");
+    } else if (spec && spec->format == ImportFormat::TaskSections) {
+        QDir dir(spec->home() + "/memories");
         for (auto f : {"MEMORY.md", "memory_summary.md"})
             if (dir.exists(f))
                 paths << dir.filePath(f);
     } else if (source == "file" && !file.isEmpty())
         paths << file;
     else
-        return Outcome::error("Select claude, codex or file --file PATH");
+        return Outcome::error("Select " + providerIds().join(", ") + " or file --file PATH");
     if (paths.isEmpty())
         return Outcome::error("No memory files found");
     for (const auto &path : paths) {
@@ -101,7 +125,7 @@ Result<QList<Item>> readItems(QString source, QString file)
                 out.append({*fields, path});
             }
         } else
-            markdown(out, path, QString::fromUtf8(bytes).replace("\r\n", "\n"), source != "claude");
+            markdown(out, path, QString::fromUtf8(bytes).replace("\r\n", "\n"), !spec || spec->format == ImportFormat::TaskSections);
     }
     return out;
 }
@@ -120,12 +144,15 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
     BRAIN_TRY(tx.status());
     auto id = "b_" + QUuid::createUuid().toString(QUuid::Id128).left(12);
     int added = 0, duplicates = 0, rejected = 0, checked = 0;
+    QSet<QString> incoming;
+    QJsonObject privacy;
+    QHash<QString, QString> folders;
     Store store(db);
     for (auto &item : *items) {
         if (limit && checked >= limit)
             break;
         ++checked;
-        if (!SecretFilter::check(QDir::fromNativeSeparators(item.ref).replace('/',' ')).ok) {
+        if (!SecretFilter::check(QDir::fromNativeSeparators(item.ref).replace('/', ' ')).ok) {
             ++rejected;
             continue;
         }
@@ -144,15 +171,35 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
         }
         if (q.failed())
             return q.outcome();
+        // Deduplication above uses the original source, even if display formatting changes.
+        if (providerFor(source))
+            p.fields.sensitivity.reset();
+        if (const auto spec = providerFor(source); spec && spec->format == ImportFormat::TaskSections && p.fields.body)
+            p.fields.body = codexBody(*p.fields.body);
+        // Preserve the source hash across upgrades. A project folder supplies
+        // scope for new imports, never permission to inject them.
+        const auto project = memoryProject("general", source, QDir::fromNativeSeparators(item.ref), folders);
+        if (!project.isEmpty() && area::isValid("project/" + project) && SecretFilter::check(project))
+            p.fields.area = "project/" + project;
         auto result = store.propose(p, Actor::forImport(item.ref, source));
-        if (result)
+        if (result) {
+            const auto level = toText(result->fields.sensitivity.value_or(Sensitivity::Private));
+            privacy[level] = privacy[level].toInt() + 1;
+            incoming.insert(result->id);
             ++added;
-        else if (result.rejectReason() == RejectReason::Duplicate)
+        } else if (result.rejectReason() == RejectReason::Duplicate)
             ++duplicates;
         else if (result.code() == ResultCode::Rejected)
             ++rejected;
         else
             return result.outcome();
+    }
+    int held = 0;
+    if (added) {
+        auto scan = reconcile(db);
+        if (!scan)
+            return scan.outcome();
+        held = incoming.intersect(scan->held).size();
     }
     if (!dry && added) {
         auto row = db.prepare("INSERT INTO import_batches(id,source,created_at,count) VALUES(?,?,?,?)");
@@ -162,12 +209,15 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
                  .bind(4, added)
                  .run())
             return row.outcome();
+        BRAIN_TRY(store.setSetting("privacy-policy/" + id, "1"));
         BRAIN_TRY(tx.commit());
     } else
         tx.rollback();
     return QJsonObject{{"batch", dry || !added ? QString() : id},
                        {"dry_run", dry},
+                       {"privacy", privacy},
                        {"proposed", added},
+                       {"held_for_comparison", held},
                        {"duplicates", duplicates},
                        {"rejected", rejected},
                        {"checked", checked}};
@@ -176,12 +226,17 @@ Result<QJsonObject> undoImport(Database &db, QString id)
 {
     Transaction tx(db);
     BRAIN_TRY(tx.status());
+    Store store(db);
+    auto replacement = store.setting("replacement/" + id);
+    if (!replacement)
+        return replacement.outcome();
+    if (!replacement->isEmpty())
+        return Outcome::conflict("Undo the replacement batch first.");
     auto q = db.prepare("UPDATE import_batches SET rolled_back_at=? WHERE id=? AND rolled_back_at IS NULL");
     if (!q.bind(1, formatTime(QDateTime::currentDateTimeUtc())).bind(2, id).run())
         return q.outcome();
     if (!db.changes())
         return Outcome::notFound("No active batch with that ID");
-    Store store(db);
     ProposalFilter filter;
     filter.status.reset();
     auto list = store.proposals(filter);
@@ -202,15 +257,34 @@ Result<QJsonObject> undoImport(Database &db, QString id)
                 return m.outcome();
             if (m->status == MemoryStatus::Archived)
                 continue;
-            if (m->rev != 1 || m->importBatchId != id)
+            const auto untouched = onlyPrivacyChanges(store, *m);
+            if (!untouched)
+                return untouched.outcome();
+            if (!*untouched || m->importBatchId != id)
                 return Outcome::conflict("An imported memory changed. Nothing was rolled back.");
-            auto archived = store.archive(m->id, 1, Actor::user(), "Import rollback");
+            auto archived = store.archive(m->id, m->rev, Actor::user(), "Import rollback");
             if (!archived)
                 return archived.outcome();
             ++removed;
         }
     }
+    auto parent = store.setting("parent/" + id);
+    if (!parent)
+        return parent.outcome();
+    int restored = 0;
+    if (!parent->isEmpty()) {
+        auto restore = db.prepare("UPDATE proposals SET status='pending',decided_at=NULL,decided_reason=NULL "
+                                  "WHERE import_batch_id=? AND status='rejected' AND decided_reason=?");
+        if (!restore.bind(1, *parent).bind(2, "Replaced by " + id).run())
+            return restore.outcome();
+        restored = db.changes();
+        auto expected = db.prepare("SELECT count FROM import_batches WHERE id=? AND rolled_back_at IS NULL");
+        if (!expected.bind(1, *parent).next() || restored != expected.intValue(0))
+            return Outcome::conflict("Original batch changed. Nothing was rolled back.");
+        BRAIN_TRY(store.setSetting("replacement/" + *parent, ""));
+    }
+    BRAIN_TRY(store.setSetting("draft/" + id, ""));
     BRAIN_TRY(tx.commit());
-    return QJsonObject{{"rolled_back", id}, {"removed", removed}};
+    return QJsonObject{{"rolled_back", id}, {"removed", removed}, {"restored", restored}};
 }
 } // namespace brain

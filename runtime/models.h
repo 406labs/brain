@@ -9,6 +9,7 @@ namespace brain
 struct Model {
     QString id, url, sha;
     qint64 size;
+    QString embeddingKey() const { return id + "-q8-v1"; }
     QString path() const { return Paths::fromEnvironment().dataDir() + "/models/" + id + ".gguf"; }
     QString socket() const
     {

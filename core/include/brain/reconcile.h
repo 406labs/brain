@@ -1,0 +1,30 @@
+#pragma once
+#include <QJsonArray>
+#include <QSet>
+#include <brain/store.h>
+
+namespace brain
+{
+QString importProjectName(QString folder, const QString &homePath = {});
+QString memoryProject(const QString &area, const QString &source, const QString &ref,
+                      QHash<QString, QString> &folders);
+QString projectForTask(const QString &name, const QSet<QString> &projects);
+
+// Pairs contain private text for the owner's window. Only counts go to the CLI.
+struct Reconciliation {
+    QJsonArray pairs;
+    QSet<QString> held;
+    QJsonObject counts;
+    // Owner-only diagnostics. No note text or titles in the CLI summary.
+    QJsonObject hints;
+};
+Result<QByteArray> maintenanceKey(Database &db, const Clock &clock = SystemClock::instance());
+Result<Reconciliation> reconcile(Database &db, const QString &focus = {},
+                                 const MemoryFields *edited = nullptr,
+                                 const Clock &clock = SystemClock::instance());
+Result<QJsonObject> reconcileLibrary(Database &db, bool dry);
+// Only saved, unedited Normal notes with an explicit expiry or an identical survivor.
+Result<int> maintainLibrary(Database &db, const Clock &clock = SystemClock::instance());
+Outcome resolvePair(Database &db, const QString &key, const QString &choice);
+Result<bool> duplicateBody(Database &db, const Proposal &incoming);
+} // namespace brain

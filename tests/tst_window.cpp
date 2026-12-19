@@ -1,10 +1,1783 @@
 #include "testsupport.h"
 #include "window.h"
+#include <QCryptographicHash>
 #include <QSignalSpy>
+#include <QQuickItem>
+#include <QMimeData>
+#include <QPainter>
+#include <QPdfWriter>
+#include <QQuickTextDocument>
+#include <QTextBlock>
+
+// Simulate the helper without changing login items or invoking an agent.
+class SettingsWindow : public Window
+{
+    Q_OBJECT
+  public:
+    QVariantMap settings{{"mode", "on"}, {"enabled", true}, {"automatic", true}, {"queued", 2},
+                         {"estimate", 1.25}, {"runs", 5}, {"pending", 8}, {"saved", 2}, {"duplicates", 3}};
+    QStringList commands;
+    Q_INVOKABLE QVariantMap learning() {
+        auto status = Window::learning();
+        settings["limits"] = status["codex"].toMap()["limits"];
+        status["codex"] = settings;
+        return status;
+    }
+    Q_INVOKABLE void changeLearning(QString action, QString agent)
+    {
+        QCOMPARE(agent, QString("codex"));
+        commands.append(action);
+        if (action == "auto" || action == "review" || action == "routine") {
+            settings["automatic"] = action != "review";
+            settings["save_policy"] = action;
+        } else {
+            settings["enabled"] = action == "resume";
+            settings["mode"] = action == "resume" ? "on" : "paused";
+        }
+        emit learningChanged();
+    }
+};
+
+class AtlasWindow : public Window
+{
+    Q_OBJECT
+  public:
+    QString modelName = "keyword";
+    Q_INVOKABLE QString active() { return modelName; }
+};
+
 class WindowTest : public QObject
 {
     Q_OBJECT
+    static void openSuggestions(QObject *root)
+    {
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QVERIFY(root->property("savedView").toBool());
+        root->setProperty("reviewMode", 1);
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant("")),
+                                          Q_ARG(QVariant, QVariant(false))));
+    }
+
   private slots:
+#ifdef Q_OS_MACOS
+    void commandDelete()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        QVERIFY(QMetaObject::invokeMethod(root, "note"));
+        auto body = visualItem(root, "body");
+        auto title = visualItem(root, "headline");
+        QVERIFY(body && title);
+        auto cmdDelete = [root]() {
+            QTest::keyClick(root, Qt::Key_Backspace, Qt::ControlModifier);
+        };
+        const QString original = "First line\nRemove these words, keep this.\nLast line";
+        body->setProperty("text", original);
+        body->setProperty("cursorPosition", original.indexOf(','));
+        body->forceActiveFocus();
+        cmdDelete();
+        QCOMPARE(body->property("text").toString(), "First line\n, keep this.\nLast line");
+        QVERIFY(QMetaObject::invokeMethod(body, "undo"));
+        QCOMPARE(body->property("text").toString(), original);
+        QVERIFY(QMetaObject::invokeMethod(body, "select", Q_ARG(int, 6), Q_ARG(int, 10)));
+        cmdDelete();
+        QCOMPARE(body->property("text").toString(), QString(original).remove(6, 4));
+
+        const QString wrapped = QString("A line of text with several words. ").repeated(12);
+        body->setProperty("text", wrapped);
+        auto doc = body->property("textDocument").value<QQuickTextDocument *>();
+        QVERIFY(doc);
+        auto layout = doc->textDocument()->firstBlock().layout();
+        QTRY_VERIFY(layout->lineCount() >= 2);
+        const int start = layout->lineAt(1).textStart();
+        body->setProperty("cursorPosition", start + 5);
+        cmdDelete();
+        QCOMPARE(body->property("text").toString(), QString(wrapped).remove(start, 5));
+        title->forceActiveFocus();
+        title->setProperty("text", "My new title");
+        title->setProperty("cursorPosition", 7);
+        cmdDelete();
+        QCOMPARE(title->property("text").toString(), "title");
+        title->setProperty("cursorPosition", 5);
+        QTest::keyClick(root, Qt::Key_Backspace);
+        QCOMPARE(title->property("text").toString(), "titl");
+    }
+#endif
+    void fileComposer()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(990, 650);
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        auto draft = w.documents();
+        const auto tree = f.env.root() + "/Records";
+        QVERIFY(QDir().mkpath(tree + "/Winter/Signed"));
+        const auto path = tree + "/Winter/Signed/Lease summary.txt";
+        const auto pdf = f.env.root() + "/Agreement.pdf";
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray raw = "Orquídea amendment signed in January.";
+        QCOMPARE(file.write(raw), raw.size());
+        file.close();
+        {
+            QPdfWriter writer(pdf);
+            writer.setResolution(96);
+            QPainter painter(&writer);
+            painter.setFont(QFont("Helvetica", 18));
+            painter.drawText(50, 100, "Orchard addendum");
+        }
+        QMimeData mime;
+        mime.setUrls({QUrl::fromLocalFile(tree + "/"), QUrl::fromLocalFile(pdf)});
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+        const QPointF point(735, 300);
+#else
+        const QPoint point(735, 300);
+#endif
+        QDragEnterEvent enter(point, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(root, &enter);
+        QVERIFY(enter.isAccepted());
+        QDropEvent drop(point, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(root, &drop);
+        QVERIFY(drop.isAccepted());
+        QVERIFY(root->property("fresh").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!draft->busy(), 15000);
+        QCOMPARE(draft->rows().size(), 2);
+        const int lease = 1;
+        QCOMPARE(draft->rows()[lease].toMap()["name"].toString(), "Records/Winter/Signed/Lease summary.txt");
+        QCOMPARE(draft->rows()[lease].toMap()["basename"].toString(), "Lease summary.txt");
+        QCOMPARE(draft->preview(lease), QString::fromUtf8(raw));
+        auto chooseFolder = visualItem(root, "attachFolder");
+        QVERIFY(chooseFolder && chooseFolder->isVisible());
+#ifdef Q_OS_MACOS
+        QVERIFY(draft->preview(1 - lease).contains("Orchard"));
+#endif
+        QVERIFY(f.store->list()->isEmpty());
+        QVERIFY(file.remove());
+        auto body = visualItem(root, "body");
+        auto button = visualItem(root, "bullets");
+        QVERIFY(body && button);
+        body->setProperty("text", "Lease renewal\nInspection date");
+        QVERIFY(QMetaObject::invokeMethod(body, "selectAll"));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          button->mapToScene(button->boundingRect().center()).toPoint());
+        QCOMPARE(body->property("text").toString(), "• Lease renewal\n• Inspection date");
+        QVERIFY(QMetaObject::invokeMethod(body, "undo"));
+        QCOMPARE(body->property("text").toString(), "Lease renewal\nInspection date");
+        body->setProperty("text", "• Lease renewal");
+        body->setProperty("cursorPosition", body->property("length"));
+        body->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Return);
+        QCOMPARE(body->property("text").toString(), "• Lease renewal\n• ");
+        QTest::keyClick(root, Qt::Key_Return);
+        QCOMPARE(body->property("text").toString(), "• Lease renewal\n");
+        QTest::keyClick(root, Qt::Key_Return);
+        QCOMPARE(body->property("text").toString(), "• Lease renewal\n\n");
+        body->setProperty("text", "");
+        root->setProperty("optionsOpen", true);
+        QTest::qWait(100);
+        const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!dir.isEmpty())
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath("composer.png")));
+        auto view = visualItem(root, "previewAttachment" + QString::number(lease));
+        QVERIFY(view && view->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          view->mapToScene(view->boundingRect().center()).toPoint());
+        auto preview = root->findChild<QObject *>("filePreview");
+        QVERIFY(preview);
+        QTRY_VERIFY(preview->property("visible").toBool());
+        QCOMPARE(preview->property("extracted").toString(), QString::fromUtf8(raw));
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!preview->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(root, "perform", Q_ARG(QVariant, QVariant("save"))));
+        QVERIFY(!root->property("editing").toBool());
+        auto saved = f.store->list();
+        VERIFY_OK(saved);
+        QCOMPARE(saved->size(), 1);
+        auto memory = saved->first();
+        QCOMPARE(memory.sensitivity, Sensitivity::Sealed);
+        QVERIFY(!memory.body.contains("amendment"));
+        QCOMPARE(w.browse(false, "active", "orquidea").size(), 1);
+        QCOMPARE(w.browse(false, "active", "winter signed orquidea").size(), 1);
+        QVERIFY(!memory.body.contains("Winter"));
+        QCOMPARE(w.browse(false, "active", "orquidea unrelated").size(), 0);
+        QCOMPARE(w.browse(false, "active", "Agreement").size(), 1);
+        SearchRequest request;
+        request.scope = ScopeDecision::everything();
+        request.includePrivate = request.includeSealed = true;
+        request.query = "orquidea";
+        auto normal = Search(f.db).run(request);
+        VERIFY_OK(normal);
+        QVERIFY(normal->isEmpty());
+        draft->reset(memory.id);
+        QCOMPARE(draft->preview(lease), QString::fromUtf8(raw));
+        draft->saveCopy(lease, QUrl::fromLocalFile(path));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), raw);
+        file.close();
+        draft->add({QUrl::fromLocalFile(path)});
+        QTRY_VERIFY(!draft->busy());
+        QCOMPARE(draft->rows().size(), 2);
+        QVERIFY(draft->message().contains("already attached"));
+        DocumentDraft other(f.db);
+        other.reset(memory.id);
+        draft->remove(lease);
+        MemoryFields fields;
+        fields.body = memory.body;
+        QVERIFY(!draft->save(memory.id, 99, fields));
+        QCOMPARE(w.browse(false, "active", "orquidea").size(), 1);
+        VERIFY_OK(draft->save(memory.id, memory.rev, fields));
+        QCOMPARE(w.browse(false, "active", "orquidea").size(), 0);
+        QVERIFY(!other.save(memory.id, memory.rev, fields));
+        VERIFY_OK(f.store->archive(memory.id, memory.rev, theUser()));
+        QVERIFY(Documents(f.db).search("Agreement")->isEmpty());
+        VERIFY_OK(f.store->restore(memory.id, theUser()));
+        QCOMPARE(Documents(f.db).search("Agreement")->size(), 1);
+        draft->reset("");
+        draft->add({QUrl("https://example.invalid/file.pdf"), QUrl::fromLocalFile(tree + "/missing")});
+        QTRY_VERIFY(!draft->busy());
+        QVERIFY(!draft->message().isEmpty());
+        QVERIFY(draft->rows().isEmpty());
+        draft->add({QUrl::fromLocalFile(path)});
+        draft->stopReading();
+        QTest::qWait(100);
+        QVERIFY(draft->rows().isEmpty());
+        const auto html = f.env.root() + "/Notes.html";
+        QFile page(html);
+        QVERIFY(page.open(QIODevice::WriteOnly));
+        page.write("<p>Garden <strong>schedule</strong></p>");
+        page.close();
+        draft->add({QUrl::fromLocalFile(html)});
+        QTRY_VERIFY(!draft->busy());
+        QCOMPARE(draft->preview(0), "Garden schedule");
+    }
+    void folderComposer()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        const auto tree = f.env.root() + "/Papers";
+        const auto folder = QUrl::fromLocalFile(tree);
+        QVERIFY(QDir().mkpath(tree + "/One/Notes"));
+        QVERIFY(QDir().mkpath(tree + "/Two"));
+        QVERIFY(QDir().mkpath(tree + "/.hidden"));
+        auto write = [](const QString &path, const QByteArray &data) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(data), data.size());
+        };
+        auto flat = tree + "/One/Notes/record.TXT";
+        write(flat, "Evergreen");
+        write(tree + "/Two/record.TXT", "Daffodil");
+        write(tree + "/Two/copy.txt", "Evergreen");
+        write(tree + "/.hidden/secret.txt", "Hidden");
+        write(tree + "/.secret.txt", "Hidden too");
+        write(tree + "/skip.bin", "Unknown");
+        write(tree + "/empty.csv", "");
+#ifdef Q_OS_UNIX
+        write(f.env.root() + "/outside.txt", "External");
+        QVERIFY(QFile::link(f.env.root() + "/outside.txt", tree + "/link.txt"));
+        QVERIFY(QFile::link(f.env.root(), tree + "/cycle"));
+#endif
+        DocumentDraft draft(f.db);
+        draft.add({QUrl::fromLocalFile(flat)});
+        QTRY_VERIFY(!draft.busy());
+        MemoryFields fields;
+        fields.body = "My records";
+        fields.area = "general";
+        auto saved = draft.save("", 0, fields);
+        VERIFY_OK(saved);
+        draft.reset(saved->id);
+        draft.add({folder});
+        QVERIFY(draft.busy());
+        QVERIFY(!draft.save(saved->id, saved->rev, fields));
+        draft.stopReading();
+        draft.reset(saved->id);
+        QTest::qWait(80);
+        QCOMPARE(draft.rows().size(), 1);
+        QCOMPARE(draft.rows().first().toMap()["name"].toString(), "record.TXT");
+        draft.add({folder});
+        QTRY_VERIFY(!draft.busy());
+        QCOMPARE(draft.rows().size(), 2);
+        QVERIFY(draft.message().contains("already attached"));
+        QVERIFY(draft.message().contains("unreadable"));
+        QVERIFY(draft.message().contains("unsupported"));
+        QCOMPARE(draft.rows().first().toMap()["name"].toString(), "Papers/One/Notes/record.TXT");
+        QCOMPARE(draft.rows().last().toMap()["name"].toString(), "Papers/Two/record.TXT");
+        QVERIFY(Documents(f.db).search("Papers")->isEmpty());
+        VERIFY_OK(draft.save(saved->id, saved->rev, fields));
+        draft.reset(saved->id);
+        QCOMPARE(draft.preview(0), "Evergreen");
+        QCOMPARE(draft.preview(1), "Daffodil");
+        QCOMPARE(Documents(f.db).search("Papers notes evergreen")->size(), 1);
+        QCOMPARE(Documents(f.db).search("Two daffodil")->size(), 1);
+        draft.add({folder});
+        QTRY_VERIFY(!draft.busy());
+        QCOMPARE(draft.rows().size(), 2);
+        draft.reset("");
+        draft.add({QUrl::fromLocalFile(tree + "/.hidden")});
+        QTRY_VERIFY(!draft.busy());
+        QVERIFY(draft.rows().isEmpty());
+    }
+    void documentCollections()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Documents files(f.db);
+        auto file = [](QString path, QString text) {
+            Document d;
+            d.name = path;
+            d.bytes = text.toUtf8();
+            d.digest = QCryptographicHash::hash(d.bytes, QCryptographicHash::Sha256).toHex();
+            d.text = text;
+            return d;
+        };
+        auto fields = draft("Reference material for our garden.", "general");
+        fields.title = "Garden records";
+        fields.sensitivity = Sensitivity::Sealed;
+        auto note = files.save("", 0, fields, {}, {
+            file("Garden/Planting/Spring/Plan.txt", "Daffodil planting. Grow bulbs near the gate."),
+            file("Garden/Receipts/Plan.txt", "Daffodil bulbs from the orchard. Supply invoice."),
+            file("Garden/Receipts/Water.txt", "Water meter reading and utility payment."),
+            file("Garden/Equipment/Tools.txt", "Scissors and tree clippers."),
+            file("Garden/Equipment/Repairs.txt", "The mower has a new belt.")});
+        VERIFY_OK(note);
+        auto info = files.collections();
+        VERIFY_OK(info);
+        QCOMPARE(info->value(note->id).count, 5);
+        QCOMPARE(info->value(note->id).root, "Garden");
+        auto matches = files.search("daffodil");
+        VERIFY_OK(matches);
+        QCOMPARE(matches->size(), 2);
+        QVERIFY(matches->first().fileId != matches->last().fileId);
+        auto rows = files.list(note->id);
+        VERIFY_OK(rows);
+        auto links = files.related(note->id);
+        VERIFY_OK(links);
+        QVERIFY(links->value(rows->at(0).id).contains(rows->at(1).id));
+        QVERIFY(!links->value(rows->at(0).id).contains(rows->at(3).id));
+        QVERIFY(links->value(rows->at(3).id).contains(rows->at(4).id));
+        Window w;
+        QVERIFY(w.open());
+        auto hits = w.browse(false, "active", "daffodil");
+        QCOMPARE(hits.size(), 2);
+        for (const auto &hit : hits) {
+            const auto m = hit.toMap();
+            QCOMPARE(m["id"].toString(), note->id);
+            QCOMPARE(m["sensitivity"].toString(), "sealed");
+            QVERIFY(m["filePath"].toString().endsWith("Plan.txt"));
+        }
+        QCOMPARE(w.browse(false,"active","").size(), 1);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        root->resize(990,650);
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        auto capture = [&](QString name) {
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (!dir.isEmpty()) {
+                QTest::qWait(100);
+                QVERIFY(root->grabWindow().save(QDir(dir).filePath(name+".png")));
+            }
+        };
+        QVERIFY(QMetaObject::invokeMethod(root,"openMemory",Q_ARG(QVariant,QVariant(note->id))));
+        QTRY_VERIFY(root->property("collectionOpen").toBool());
+        auto view = visualItem(root, "collectionView");
+        auto map = visualItem(root, "collectionMap");
+        auto surface = qobject_cast<Cortex *>(visualItem(root, "documentCortex"));
+        QVERIFY(view && map && surface);
+        QTRY_COMPARE(surface->pinCount(), 5);
+        QTRY_VERIFY(surface->width() > 400 && surface->height() > 200);
+        QCOMPARE(view->property("folder").toString(), "Garden/");
+        capture("collection");
+        QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
+        auto first = QString::number(rows->first().id);
+        QVERIFY(surface->neighborhood(first).contains(QString::number(rows->at(1).id)));
+        capture("collectionFlat");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(surface->position(first)).toPoint());
+        QTRY_COMPARE(view->property("openedId").toString(), first);
+        QCOMPARE(view->property("folder").toString(), "Garden/Planting/Spring/");
+        capture("collectionFile");
+        auto content = visualItem(root, "documentContent");
+        QVERIFY(content && content->property("text").toString().contains("gate"));
+        QVERIFY(QMetaObject::invokeMethod(view, "back"));
+        QTRY_COMPARE(surface->pinCount(), 5);
+        auto folder = visualItem(root, "folder-Planting");
+        QVERIFY(folder);
+        QTRY_VERIFY(folder->width() > 100 && folder->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, folder->mapToScene(folder->boundingRect().center()).toPoint());
+        QTRY_COMPARE(surface->pinCount(), 1);
+        QCOMPARE(view->property("folder").toString(), "Garden/Planting/");
+        QVERIFY(QMetaObject::invokeMethod(view, "back"));
+        QCOMPARE(view->property("folder").toString(), "Garden/");
+        root->setProperty("detailOpen",false);
+        auto query = visualItem(root, "query");
+        QVERIFY(query);
+        query->setProperty("text","daffodil");
+        QVERIFY(QMetaObject::invokeMethod(root,"refresh",Q_ARG(QVariant,QVariant("")),Q_ARG(QVariant,QVariant(false))));
+        auto list = visualItem(root,"results");
+        QVERIFY(list);
+        QTRY_COMPARE(list->property("count").toInt(), 2);
+        capture("collectionSearch");
+        list->setProperty("currentIndex",1);
+        list->forceActiveFocus();
+        QTest::keyClick(root,Qt::Key_Return);
+        QTRY_VERIFY(root->property("collectionOpen").toBool());
+        auto result = visualItem(root,"collectionView");
+        QVERIFY(result);
+        QCOMPARE(result->property("openedId").toString(), hits.last().toMap()["fileId"].toString());
+        QCOMPARE(visualItem(root,"documentContent")->property("text").toString(),
+                 *files.text(note->id,matches->last().fileId));
+        QVERIFY(f.store->get(note->id)->sensitivity == Sensitivity::Sealed);
+        QCOMPARE(f.store->get(note->id)->rev, note->rev);
+        QCOMPARE(files.list(note->id)->size(), 5);
+        VERIFY_OK(f.store->archive(note->id, note->rev, theUser()));
+        QVERIFY(files.search("daffodil")->isEmpty());
+    }
+    void collectionTopics()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Documents files(f.db);
+        auto fields = draft("Records for the archive.", "general");
+        fields.title = "Confidential receipts";
+        fields.sensitivity = Sensitivity::Sealed;
+        QList<Document> docs;
+        for (int i = 0; i < 56; ++i) {
+            Document file;
+            file.name = QString("Archive/Year %1/Entry %2.txt").arg(i%8).arg(i);
+            file.bytes = QByteArray("Receipt ") + QByteArray::number(i);
+            file.digest = QCryptographicHash::hash(file.bytes, QCryptographicHash::Sha256).toHex();
+            docs << file;
+        }
+        auto note = files.save("", 0, fields, {}, docs);
+        VERIFY_OK(note);
+        const QStringList projects{"studio","books","player","garden","travel","home","music",
+                                   "reader","tools","tasker","widget","design","notes"};
+        for (int i = 0; i < projects.size(); ++i) {
+            for (int j = 0; j < std::max(1,10-i); ++j) {
+                auto entry = draft(QString("Project %1 sample %2.").arg(i).arg(j), "project/"+projects[i]);
+                VERIFY_OK(f.store->create(entry,theUser()));
+            }
+        }
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        root->resize(990,650);
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        auto surface = root->findChild<Cortex *>("cortex");
+        auto map = visualItem(root,"memoryMap");
+        auto legend = visualItem(root,"mapLegend");
+        QVERIFY(surface && map && legend);
+        QTRY_VERIFY(surface->height() > 350);
+        const auto groups = [&] { return root->property("clusters").toList(); };
+        const auto capture = [&](QString name) {
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (dir.isEmpty()) return;
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath(name+".png")));
+        };
+        QTRY_COMPARE(groups().size(),6);
+        QCOMPARE(groups()[4].toMap()["name"].toString(),"Archive");
+        QCOMPARE(groups()[4].toMap()["ids"].toStringList(),QStringList{note->id});
+        QCOMPARE(groups()[4].toMap()["files"].toInt(),56);
+        QCOMPARE(surface->pinCount(),root->property("library").toList().size());
+        QCOMPARE(surface->hit(24,surface->height()*.858),"group:Archive");
+        capture("topicSmall");
+        map->setProperty("zoom",2.7);
+        QVERIFY(legend->mapToItem(map,{0,legend->height()}).y() < surface->y());
+        capture("topicZoom");
+        QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
+        QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
+        const QPointF other(surface->width()-28,surface->height()*.858);
+        QCOMPARE(surface->hit(other.x(),other.y()),"group:Other topics");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(other).toPoint());
+        QTRY_VERIFY(visualItem(root,"pickTopic-Home"));
+        auto home = visualItem(root,"pickTopic-Home");
+        QTRY_VERIFY(home->width()>100);
+        capture("topicPicker");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,home->mapToScene(home->boundingRect().center()).toPoint());
+        QTRY_COMPARE(root->property("topic").toString(),"Home");
+        QCOMPARE(root->property("filtered").toList().size(),5);
+        root->resize(1500,980);
+        QTRY_COMPARE(groups().size(),12);
+        QCOMPARE(root->property("filtered").toList().size(),5);
+        QVERIFY(QMetaObject::invokeMethod(root,"clearSearch"));
+        QTRY_COMPARE(surface->width(),root->width());
+        QSet<QString> colors;
+        for (const auto &group : groups()) colors.insert(group.toMap()["color"].toString());
+        QCOMPARE(colors.size(),12);
+        QCOMPARE(surface->pinCount(),root->property("library").toList().size());
+        capture("topicLarge");
+        QSignalSpy frames(root, &QQuickWindow::frameSwapped);
+        QVERIFY(QMetaObject::invokeMethod(root,"navigate",Q_ARG(QVariant,QVariant(3))));
+        root->setProperty("settingsTab",4);
+        QTRY_VERIFY(!frames.isEmpty());
+        auto toggle = visualItem(root,"hideSealedFolders");
+        QVERIFY(toggle);
+        QTRY_VERIFY(toggle->isVisible() && toggle->mapToScene({0,0}).x()>root->width()/2);
+        capture("topicPrivacy");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,toggle->mapToScene(toggle->boundingRect().center()).toPoint());
+        QTRY_VERIFY(w.hideSealedFolders());
+        QVERIFY(QMetaObject::invokeMethod(root,"navigate",Q_ARG(QVariant,QVariant(0))));
+        QTRY_COMPARE(groups()[4].toMap()["name"].toString(),"Sealed collection");
+        map->setProperty("hoverId",note->id);
+        QCOMPARE(visualItem(root,"mapTooltipText")->property("text").toString(),"Sealed collection · 56 files");
+        QCOMPARE(f.store->get(note->id)->rev,note->rev);
+    }
+    void largeCollection()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Documents files(f.db);
+        auto fields = draft("Travel records and schedules.", "general");
+        fields.title = "Travel records";
+        fields.sensitivity = Sensitivity::Private;
+        QList<Document> docs;
+        for (int i = 0; i < 56; ++i) {
+            Document file;
+            file.name = QString("Travel/Trip %1/Receipt %2.txt").arg(i%8 + 1).arg(i+1);
+            file.text = QString("Expense report for ticket %1.\n").arg(i).repeated(160);
+            if (i == 43) file.text += "Visit to the botanical garden.\n";
+            file.bytes = file.text.toUtf8();
+            file.digest = QCryptographicHash::hash(file.bytes, QCryptographicHash::Sha256).toHex();
+            docs << file;
+        }
+        auto note = files.save("", 0, fields, {}, docs);
+        VERIFY_OK(note);
+        Window w;
+        QVERIFY(w.open());
+        auto all = w.browse(false, "active", "receipt");
+        QCOMPARE(all.size(), 56);
+        QSet<QString> ids;
+        for (const auto &hit : all) ids.insert(hit.toMap()["fileId"].toString());
+        QCOMPARE(ids.size(), 56);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        QVERIFY(QMetaObject::invokeMethod(root, "openMemory", Q_ARG(QVariant, QVariant(note->id))));
+        auto surface = qobject_cast<Cortex *>(visualItem(root, "documentCortex"));
+        QVERIFY(surface);
+        QTRY_COMPARE(surface->pinCount(), 56);
+        const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!dir.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath("collectionLarge.png")));
+        }
+        root->setProperty("detailOpen", false);
+        auto query = visualItem(root, "query");
+        query->setProperty("text","botanical");
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant,QVariant("")), Q_ARG(QVariant,QVariant(false))));
+        QVERIFY(QMetaObject::invokeMethod(root, "openMemory", Q_ARG(QVariant, QVariant(note->id))));
+        QTRY_VERIFY(root->property("collectionOpen").toBool());
+        QTest::qWait(120);
+        auto reader = visualItem(root, "documentContent");
+        QVERIFY(reader && reader->isVisible());
+        QTRY_VERIFY(reader->property("selectedText").toString().contains("botanical"));
+        auto scrolling = visualItem(root, "documentReader")->property("contentItem").value<QQuickItem *>();
+        QVERIFY(scrolling);
+        QTRY_VERIFY(scrolling->property("contentY").toDouble() > 500);
+        if (!dir.isEmpty()) QVERIFY(root->grabWindow().save(QDir(dir).filePath("collectionPassage.png")));
+        auto edit = visualItem(root, "editCollection");
+        QVERIFY(edit && edit->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, edit->mapToScene(edit->boundingRect().center()).toPoint());
+        QTRY_VERIFY(root->property("editing").toBool());
+        QCOMPARE(w.documents()->rows().size(), 56);
+        QCOMPARE(f.store->get(note->id)->sensitivity, Sensitivity::Private);
+    }
+    void folderLimits()
+    {
+        TestStore f;
+        const auto path = f.env.root() + "/Archive";
+        QVERIFY(QDir().mkpath(path));
+        DocumentDraft draft(f.db);
+        auto folder = QUrl::fromLocalFile(path);
+        draft.add({folder});
+        QTRY_VERIFY(!draft.busy());
+        QVERIFY(draft.message().contains("No supported files"));
+        QFile huge(path + "/000.txt");
+        QVERIFY(huge.open(QIODevice::WriteOnly));
+        QVERIFY(huge.resize(21 * 1024 * 1024));
+        huge.close();
+        for (int i = 0; i < 66; ++i) {
+            QFile file(path + "/" + QString::number(i + 100) + ".txt");
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(file.write(QByteArray::number(i)) > 0);
+        }
+        draft.add({folder});
+        QTRY_VERIFY(!draft.busy());
+        QCOMPARE(draft.rows().size(), 64);
+        QVERIFY(draft.message().contains("too large"));
+        QVERIFY(draft.message().contains("2 over the 64-file limit"));
+        QVERIFY(f.store->list()->isEmpty());
+    }
+#ifdef Q_OS_MACOS
+    void scanComposer()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        DocumentDraft draft(f.db);
+        QImage image(1250, 360, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        QFont font("Helvetica");
+        font.setPixelSize(78);
+        painter.setFont(font);
+        painter.drawText(60, 180, "Orchard renewal");
+        painter.end();
+        auto path = f.env.root() + "/Scan.png";
+        QVERIFY(image.save(path));
+        auto pdf = f.env.root() + "/Scan.pdf";
+        {
+            QPdfWriter writer(pdf);
+            writer.setResolution(150);
+            QPainter page(&writer);
+            page.drawImage(0, 120, image);
+        }
+        draft.add({QUrl::fromLocalFile(path), QUrl::fromLocalFile(pdf)});
+        // Vision compiles its recognition model on first use.
+        QTRY_VERIFY_WITH_TIMEOUT(!draft.busy(), 120000);
+        QCOMPARE(draft.rows().size(), 2);
+        for (int i = 0; i < 2; ++i)
+            QVERIFY2(draft.preview(i).contains("Orchard", Qt::CaseInsensitive), qPrintable(draft.preview(i)));
+    }
+#endif
+    void rememberMapView()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        {
+            Window initial;
+            QVERIFY(initial.open());
+            QVERIFY(!initial.flatMap());
+            QVERIFY(initial.saveFlatMap(true));
+        }
+        Window next;
+        QVERIFY(next.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &next);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto map = visualItem(root, "memoryMap");
+        QVERIFY(map && map->property("flat").toBool());
+        QVERIFY(!visualItem(root, "memoryPanel")->isVisible());
+        auto surface = root->findChild<Cortex *>("cortex");
+        QVERIFY(surface);
+        QVariantMap row{{"id","first"},{"topic","Home"},{"title","Garden plan"},{"sensitivity","normal"}};
+        root->setProperty("library",QVariantList{row});
+        map->setProperty("flatZoom",2.);
+        QTRY_COMPARE(surface->titleLabels().size(),1);
+        row["sensitivity"] = "sealed";
+        root->setProperty("library",QVariantList{row});
+        QTRY_VERIFY(surface->titleLabels().isEmpty());
+    }
+    void liveAgentChanges()
+    {
+        TestStore f;
+        auto create = [&](const QString &text, Sensitivity level) -> Result<AcceptResult> {
+            auto request = addRequest(text, "project/orchard");
+            request.fields.sensitivity = level;
+            auto proposal = f.store->propose(request, Actor::forAgent("claude"));
+            if (!proposal)
+                return proposal.outcome();
+            return f.store->accept(proposal->id, theUser());
+        };
+        VERIFY_OK(create("Citrus matures in winter.", Sensitivity::Normal));
+        Window w;
+        QVERIFY(w.open());
+        QSignalSpy events(&w, &Window::agentWrite);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto map = root->findChild<QQuickItem *>("memoryMap");
+        auto status = root->findChild<QQuickItem *>("mapLearningStatus");
+        QVERIFY(map && status);
+        auto refresh = [&] {
+            QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant("")),
+                                              Q_ARG(QVariant, QVariant(false))));
+        };
+        VERIFY_OK(create("Contact details are personal.", Sensitivity::Private));
+        VERIFY_OK(f.store->create(draft("Handwritten instructions.", "general"), theUser()));
+        refresh();
+        QCOMPARE(events.size(), 0);
+        auto saved = create("The shed door faces east.", Sensitivity::Normal);
+        VERIFY_OK(saved);
+        refresh();
+        QTRY_COMPARE(status->property("text").toString(), "Claude learned 1 memory");
+        QCOMPARE(map->property("liveIds").toStringList(), QStringList{saved->memory.id});
+        QVERIFY(!map->property("automatic").toBool());
+        map->setProperty("liveIds", QStringList{});
+        ProposalRequest change;
+        change.action = ProposalAction::Update;
+        change.fields.body = "The shed door faces west.";
+        change.targetId = saved->memory.id;
+        change.targetRev = 1;
+        auto p = f.store->propose(change, Actor::forAgent("codex"));
+        VERIFY_OK(p);
+        refresh();
+        QCOMPARE(events.size(), 1);
+        VERIFY_OK(f.store->accept(p->id, theUser()));
+        refresh();
+        QTRY_COMPARE(status->property("text").toString(), "Codex updated 1 memory");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          status->mapToScene(status->boundingRect().center()).toPoint());
+        QTRY_VERIFY(root->property("detailOpen").toBool());
+        QCOMPARE(root->property("current").toMap()["id"].toString(), saved->memory.id);
+        VERIFY_OK(f.store->update(saved->memory.id, 2, draft("The shed is painted green.", ""), theUser()));
+        refresh();
+        QCOMPARE(events.size(), 2);
+    }
+    void maintenanceFromDetail()
+    {
+        TestStore f;
+        auto fields = draft("The public garden visitor entrance opens at eight every morning.", "general");
+        fields.title = "Garden hours";
+        auto note = f.store->create(fields, theUser());
+        VERIFY_OK(note);
+        fields.body = "The public garden visitor entrance opens at nine every morning.";
+        VERIFY_OK(f.store->create(fields, theUser()));
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto hint = root->findChild<QQuickItem *>("maintenanceHint");
+        auto compare = root->findChild<QQuickItem *>("compareMemory");
+        QVERIFY(hint && compare && !hint->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(root, "openMemory", Q_ARG(QVariant, QVariant(note->id))));
+        QTRY_VERIFY(hint->isVisible() && compare->isVisible());
+        QVERIFY(hint->property("text").toString().contains("contradict"));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          compare->mapToScene(compare->boundingRect().center()).toPoint());
+        QTRY_VERIFY(root->property("comparing").toBool());
+        QCOMPARE(root->property("comparisonKey").toString(), w.comparisons().first().toMap()["key"].toString());
+    }
+    void mapFirstNavigation()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        VERIFY_OK(f.store->create(draft("Orchard pruning schedule", "general"), theUser()));
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto panel = visualItem(root, "memoryPanel");
+        auto map = visualItem(root, "memoryMap");
+        auto query = visualItem(root, "query");
+        auto browse = visualItem(root, "browseMemories");
+        auto list = visualItem(root, "results");
+        QVERIFY(panel && map && query && browse && list);
+        QVERIFY(query->hasActiveFocus());
+        QVERIFY(!panel->isVisible());
+        QTRY_COMPARE(map->width(), root->width());
+        auto toggle = [&] {
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              browse->mapToScene(browse->boundingRect().center()).toPoint());
+        };
+        toggle();
+        QTRY_VERIFY(list->isVisible());
+        QTRY_VERIFY(map->width() < root->width());
+        toggle();
+        QTRY_VERIFY(!panel->isVisible());
+        QTest::keyClick(root, Qt::Key_Down);
+        QTRY_VERIFY(list->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!panel->isVisible());
+        QVERIFY(query->hasActiveFocus());
+        QTest::keyClick(root, Qt::Key_Z);
+        QTRY_VERIFY(panel->isVisible());
+        QTRY_COMPARE(list->property("count").toInt(), 0);
+        QTest::keyClick(root, Qt::Key_Backspace);
+        QTRY_VERIFY(!panel->isVisible());
+        for (auto key : {Qt::Key_O, Qt::Key_R, Qt::Key_C, Qt::Key_H, Qt::Key_A, Qt::Key_R, Qt::Key_D})
+            QTest::keyClick(root, key);
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(root->property("detailOpen").toBool());
+        QVERIFY(panel->isVisible());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(map->isVisible());
+        QVERIFY(panel->isVisible());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!panel->isVisible());
+        QTRY_COMPARE(map->width(), root->width());
+        for (int page : {1, 2, 0}) {
+            QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(page))));
+            QCOMPARE(panel->isVisible(), page != 0);
+        }
+    }
+
+    void atlasAndCopy()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto map = root->findChild<QQuickItem *>("memoryMap");
+        auto surface = root->findChild<Cortex *>("cortex");
+        QVERIFY(map && map->isVisible() && surface);
+        auto capture = [&](QString name) {
+            QTest::qWait(120);
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (!dir.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        capture("empty");
+        const QStringList topics{"project/player", "prefs", "project/garden", "travel", "project/brain", "home"};
+        const QStringList titles{"Subtitle timing", "GitHub CLI preference", "Orchid watering schedule",
+                                 "Lisbon train connections", "Local search model", "Guest room lighting"};
+        const QStringList bodies{"Adjust subtitle timing in the playback panel. Positive offsets delay subtitles.",
+            "Use the GitHub CLI for issues and pull requests.", "Water orchids when the bark feels dry, usually every nine days.",
+            "Take the train from Oriente station for connections to Porto.", "Local search works offline in English and Spanish.",
+            "The dimmer next to the bookshelf controls the guest room lamps."};
+        QStringList ids;
+        QVariantList items;
+        for (int i=0; i<119; ++i) {
+            const int j=i%topics.size();
+            f.clock.advanceSecs(-1);
+            auto fields=draft(bodies[j]+(i<6 ? QString() : QString(" Reference %1.").arg(i)), topics[j]);
+            fields.title=titles[j]+(i<6 ? QString() : QString(" %1").arg(i));
+            auto m=f.store->create(fields,theUser());
+            VERIFY_OK(m);
+            ids << m->id;
+            if (i<2) items << m->toJson().toVariantMap();
+        }
+        VERIFY_OK(f.store->setSetting("learning","on"));
+        emit w.learningChanged();
+        QVERIFY(QMetaObject::invokeMethod(root,"navigate",Q_ARG(QVariant,QVariant(0))));
+        capture("desktop");
+        auto changeMap = [&](bool flat) {
+            auto button = visualItem(root, flat ? "map2D" : "map3D");
+            QVERIFY(button && button->isVisible());
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,
+                              button->mapToScene(button->boundingRect().center()).toPoint());
+            QTRY_COMPARE(map->property("flat").toBool(),flat);
+            QCOMPARE(w.flatMap(),flat);
+            QVERIFY(button->property("checked").toBool());
+        };
+        const auto original = surface->position(ids.first());
+        changeMap(true);
+        capture("flat");
+        const auto flatPoint = surface->position(ids.first());
+        QVERIFY(flatPoint != original);
+        double within = 0, across = 0;
+        for (const auto &id : ids) {
+            const auto point = surface->position(id);
+            QVERIFY(surface->boundingRect().contains(point));
+            QVERIFY(!surface->behind(id));
+            QCOMPARE(surface->hit(point.x(),point.y()),id);
+            double same = 1e6, other = 1e6;
+            const int group = ids.indexOf(id)%6;
+            for (int i=0; i<ids.size(); ++i) {
+                if (ids[i]==id) continue;
+                auto &closest = i%6==group ? same : other;
+                closest = std::min(closest,QLineF(point,surface->position(ids[i])).length());
+            }
+            within += same;
+            across += other;
+        }
+        QVERIFY(across > within*1.6);
+        const QPoint from = surface->mapToScene(flatPoint).toPoint();
+        QVERIFY(surface->titleLabels().isEmpty());
+        QTest::mouseMove(root,from);
+        QTRY_COMPARE(map->property("hoverId").toString(),ids.first());
+        const auto nearby = surface->neighborhood(ids.first());
+        QVERIFY(nearby.size()>1 && nearby.size()<20);
+        for (const auto &id : nearby) QCOMPARE(ids.indexOf(id)%6,0);
+        capture("flatHover");
+        QTest::mouseMove(root,QPoint(35,35));
+        QTRY_VERIFY(map->property("hoverId").toString().isEmpty());
+        QTest::mousePress(root,Qt::LeftButton,Qt::NoModifier,from);
+        QTest::mouseMove(root,from+QPoint(41,27));
+        QTest::mouseRelease(root,Qt::LeftButton,Qt::NoModifier,from+QPoint(41,27));
+        QCOMPARE(surface->position(ids.first()),flatPoint+QPointF(41,27));
+        auto movedPoint = surface->position(ids.first());
+        QVERIFY(QMetaObject::invokeMethod(map,"adjust",Q_ARG(QVariant,QVariant(.25)),
+                                         Q_ARG(QVariant,QVariant(movedPoint.x())),Q_ARG(QVariant,QVariant(movedPoint.y()))));
+        QCOMPARE(map->property("flatZoom").toDouble(),1.25);
+        QVERIFY(QLineF(movedPoint,surface->position(ids.first())).length() < .01);
+        QVERIFY(!surface->titleLabels().isEmpty());
+        map->setProperty("flatZoom",2.);
+        capture("flatTitles");
+        const auto labels = surface->titleLabels();
+        QVERIFY(!labels.isEmpty());
+        for (const auto &label : labels) {
+            const auto mid = label.box.center();
+            QVERIFY(surface->boundingRect().contains(label.box));
+            QCOMPARE(surface->hit(mid.x(),mid.y()),label.id);
+            for (const auto &other : labels)
+                if (other.id!=label.id) QVERIFY(!label.box.intersects(other.box));
+            for (const auto &id : ids) QVERIFY(!label.box.contains(surface->position(id)));
+        }
+        QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,surface->mapToScene(labels.first().box.center()).toPoint());
+        QTRY_VERIFY(root->property("detailOpen").toBool());
+        QCOMPARE(root->property("current").toMap()["id"].toString(),labels.first().id);
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(map->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
+        QCOMPARE(surface->position(ids.first()),flatPoint);
+        changeMap(false);
+        QCOMPARE(surface->position(ids.first()),original);
+        QVERIFY(QMetaObject::invokeMethod(root, "filterTopic", Q_ARG(QVariant,QVariant("Player"))));
+        QCOMPARE(root->property("filtered").toList().size(),20);
+        QVERIFY(visualItem(root, "results")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(root, "filterTopic", Q_ARG(QVariant,QVariant("Player"))));
+        QVERIFY(!visualItem(root, "results")->isVisible());
+        QCOMPARE(root->property("library").toList().size(),119);
+        const auto pos=surface->position(ids.first());
+        QVERIFY(pos.x()>0 && pos.y()>0);
+        QCOMPARE(surface->hit(pos.x(),pos.y()),ids.first());
+        map->setProperty("yaw",1.2);
+        QVERIFY(surface->position(ids.first())!=pos);
+        capture("rotated");
+        QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
+        root->resize(990,650);
+        capture("compact");
+        for (const auto &id : ids) {
+            const auto point = surface->position(id);
+            QCOMPARE(surface->hit(point.x(),point.y()),id);
+        }
+        QCOMPARE(surface->hit(31,surface->height()*.494),QString("group:Player"));
+        root->resize(1150,742);
+        emit w.recalled("claude",{ids.first()});
+        capture("recall");
+        QVERIFY(map->property("automatic").toBool());
+        auto preview = root->findChild<QObject *>("deliveryPreview");
+        QVERIFY(preview);
+        const auto sent = preview->property("text").toString();
+        QVERIFY(sent.contains(titles.first()));
+        emit w.lookedUp("codex", {ids.last()});
+        QVERIFY(!map->property("automatic").toBool());
+        QCOMPARE(preview->property("text").toString(), sent);
+        emit w.recalled("claude", {ids.first()});
+        QCOMPARE(map->property("liveIds").toStringList(),QStringList{ids.first()});
+        // Recall may rotate the map after the resize. Click the current position.
+        QVERIFY(QMetaObject::invokeMethod(map, "takeControl"));
+        const auto target = surface->position(ids.first());
+        QCOMPARE(surface->hit(target.x(), target.y()), ids.first());
+        QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,surface->mapToScene(target).toPoint());
+        QTRY_VERIFY(root->property("detailOpen").toBool());
+        QVERIFY(!visualItem(root, "results")->isVisible());
+        capture("detail");
+        QVERIFY(QMetaObject::invokeMethod(root,"navigate",Q_ARG(QVariant,QVariant(0))));
+        QTest::mouseMove(root,QPoint(41,32));
+        QVERIFY(QMetaObject::invokeMethod(root, "note"));
+        QVERIFY(!visualItem(root, "results")->isVisible());
+        capture("new");
+        auto cancel = root->findChild<QQuickItem *>("cancelEdit");
+        QVERIFY(cancel && cancel->isVisible());
+        QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,cancel->mapToScene(cancel->boundingRect().center()).toPoint());
+        QVERIFY(!root->property("editing").toBool());
+        auto query=root->findChild<QObject *>("query");
+        query->setProperty("text","subtitle timing");
+        QVERIFY(QMetaObject::invokeMethod(query,"textEdited"));
+        QTRY_COMPARE(root->property("filtered").toList().size(),20);
+        for (const auto &id : ids.mid(0,2))
+            QVERIFY(QMetaObject::invokeMethod(root,"togglePick",Q_ARG(QVariant,QVariant(id))));
+        capture("results");
+        changeMap(true);
+        capture("flatResults");
+        QCOMPARE(root->property("filtered").toList().size(),20);
+        QCOMPARE(root->property("picked").toList().size(),2);
+        const auto match = surface->position(ids.first());
+        QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,surface->mapToScene(match).toPoint());
+        QTRY_VERIFY(root->property("detailOpen").toBool());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(map->isVisible());
+        changeMap(false);
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!visualItem(root, "results")->isVisible());
+        QCOMPARE(root->property("picked").toList().size(), 2);
+        QVERIFY(visualItem(root, "browseMemories")->property("text").toString().contains("2 selected"));
+        QVERIFY(w.copyContext(items,false));
+        const auto contents=QGuiApplication::clipboard()->text();
+        QVERIFY(contents.contains(bodies[0]) && contents.contains(bodies[1]));
+        auto fields = draft("Protected clipboard test","general");
+        fields.sensitivity=Sensitivity::Private;
+        auto priv=f.store->create(fields,theUser());
+        VERIFY_OK(priv);
+        QVariantList restricted{priv->toJson().toVariantMap()};
+        QVERIFY(!w.copyContext(restricted,false));
+        QCOMPARE(QGuiApplication::clipboard()->text(),contents);
+        QVERIFY(w.copyContext(restricted,true));
+        VERIFY_OK(f.store->archive(priv->id,priv->rev,theUser()));
+        QVERIFY(!w.copyContext(restricted,true));
+        fields.body="Sealed clipboard test";
+        fields.sensitivity=Sensitivity::Sealed;
+        auto sealed=f.store->create(fields,theUser());
+        VERIFY_OK(sealed);
+        QVERIFY(!w.copyContext({sealed->toJson().toVariantMap()},true));
+    }
+
+    void projectSearch()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        VERIFY_OK(f.store->create(draft("Use gh pr checks", "project/player"), theUser()));
+        VERIFY_OK(f.store->create(draft("Use GitHub CLI by default", "prefs"), theUser()));
+        VERIFY_OK(f.store->create(draft("Use gh pr merge", "project/reader"), theUser()));
+        VERIFY_OK(f.store->create(draft("Player repo setup", "project/player"), theUser()));
+        VERIFY_OK(f.store->create(draft("Brain supports the CLI and desktop app", "general"), theUser()));
+        VERIFY_OK(f.store->create(draft("Brain main view", "project/brain"), theUser()));
+        VERIFY_OK(f.store->create(draft("Brain feature ideas", "project/brain"), theUser()));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = engine.rootObjects().first();
+        auto query = root->findChild<QObject *>("query");
+        QVERIFY(query);
+        auto checkCount = [&](QString text, int count) {
+            query->setProperty("text", text);
+            QVERIFY(QMetaObject::invokeMethod(query, "textEdited"));
+            QTRY_COMPARE(root->property("filtered").toList().size(), count);
+        };
+        checkCount("brain", 3);
+        checkCount("brain cli", 1);
+        QCOMPARE(root->property("filtered").toList().first().toMap()["matchLabel"].toString(), "Matched brain, cli");
+        checkCount("gh cli usage on player repo", 2);
+        checkCount("gh cli usage", 3);
+        checkCount("gh cli usage in player", 2);
+        for (const auto &row : root->property("filtered").toList())
+            QVERIFY(row.toMap()["area"] != "project/reader");
+    }
+
+    void semanticAtlas()
+    {
+        TestStore f;
+        AtlasWindow w;
+        QVERIFY(w.open());
+        const auto key = lookup("gemma").embeddingKey();
+        QStringList ids;
+        const QStringList projects{"player", "brain", "books", "garden", "travel", "home"};
+        const QStringList subjects{"Release checklist", "Offline search", "Design review",
+                                   "Reading list", "Calendar reminders", "Keyboard shortcuts",
+                                   "Screen layout", "Weekly summary", "Account settings", "Storage limits"};
+        // Each subject appears in all six projects. Topic layout alone
+        // would put each of the six near-identical vectors far apart.
+        for (int i=0; i<120; ++i) {
+            f.clock.advanceSecs(-1);
+            auto note = draft(QString("Sample entry %1 for the atlas.").arg(i), "project/"+projects[i/20]);
+            note.title = subjects[i%10];
+            auto m = f.store->create(note,theUser());
+            VERIFY_OK(m);
+            ids << m->id;
+            std::vector<float> vector(768);
+            vector[i%10] = 1;
+            vector[10+i/20] = .1f;
+            vector[20+i] = .05f;
+            VERIFY_OK(f.store->putEmbedding(m->id,key,m->contentHash,vector));
+        }
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto surface = root->findChild<Cortex *>("cortex");
+        auto map = root->findChild<QQuickItem *>("memoryMap");
+        QVERIFY(surface && map);
+        const auto groups = root->property("clusters").toList();
+        QCOMPARE(groups.size(),6);
+        auto distance = [&](int offset) {
+            double sum = 0;
+            for (int i=0; i<ids.size(); ++i)
+                sum += (surface->location(ids[i]) - surface->location(ids[(i+offset)%ids.size()])).length();
+            return sum / ids.size();
+        };
+        const double baseline = distance(20);
+        w.modelName = "gemma";
+        emit w.modelChanged();
+        QTRY_COMPARE(surface->semanticCount(),120);
+        qInfo() << "Across projects, mean same-subject distance before/after and unrelated"
+                << baseline << distance(20) << distance(1);
+        QVERIFY(distance(20)<baseline*.65);
+        QVERIFY(distance(20)<distance(1)*.65);
+        int left=0, rear=0;
+        QString far;
+        for (const auto &id : ids) {
+            const auto point = surface->location(id);
+            QVERIFY(!point.isNull());
+            if (point.x()<0) ++left;
+            if (surface->behind(id)) { ++rear; far=id; }
+        }
+        QCOMPARE(left,60);
+        QVERIFY(rear>40 && rear<80);
+        auto capture = [&](QString name) {
+            QTest::qWait(60);
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (!dir.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(dir).filePath(name+".png")));
+        };
+        capture("meaning");
+        QVERIFY(QMetaObject::invokeMethod(map, "switchView", Q_ARG(QVariant, QVariant(true))));
+        QTRY_COMPARE(surface->semanticCount(),120);
+        auto planarDistance = [&](int offset) {
+            double sum = 0;
+            for (int i=0; i<ids.size(); ++i)
+                sum += QLineF(surface->position(ids[i]), surface->position(ids[(i+offset)%ids.size()])).length();
+            return sum / ids.size();
+        };
+        QVERIFY(planarDistance(20) < planarDistance(1)*.65);
+        capture("flatMeaning");
+        const auto first = surface->position(ids.first());
+        QTest::mouseMove(root,surface->mapToScene(first).toPoint());
+        QTRY_COMPARE(map->property("hoverId").toString(),ids.first());
+        const auto nearby = surface->neighborhood(ids.first());
+        QVERIFY(nearby.size()>1);
+        for (const auto &id : nearby) QCOMPARE(ids.indexOf(id)%10,0);
+        capture("flatMeaningHover");
+        auto tip = visualItem(root,"mapTooltip");
+        QVERIFY(tip && tip->isVisible());
+        for (const auto &id : nearby)
+            QVERIFY(!tip->boundingRect().contains(tip->mapFromItem(surface,surface->position(id))));
+        QTest::mouseMove(root,QPoint(35,35));
+        QVERIFY(QMetaObject::invokeMethod(map, "switchView", Q_ARG(QVariant, QVariant(false))));
+        QTRY_COMPARE(surface->semanticCount(),120);
+        emit w.recalled("codex",{far});
+        QTRY_VERIFY(map->property("yaw").toDouble()!=0);
+        const QPoint start=surface->mapToScene(QPointF(60,95)).toPoint();
+        QTest::mousePress(root,Qt::LeftButton,Qt::NoModifier,start);
+        QTest::mouseMove(root,start+QPoint(40,0));
+        QTest::mouseRelease(root,Qt::LeftButton,Qt::NoModifier,start+QPoint(40,0));
+        const auto dragged = map->property("yaw").toDouble();
+        QVERIFY(map->property("manualView").toBool());
+        QTest::qWait(120);
+        QCOMPARE(map->property("yaw").toDouble(),dragged);
+        QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
+        emit w.recalled("codex",{far});
+        const QPointF center(surface->width()/2,surface->height()/2);
+        QTRY_VERIFY(QLineF(surface->position(far),center).length()<1.);
+        QVERIFY(!surface->behind(far));
+        capture("meaningRecall");
+        QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
+        QVERIFY(surface->behind(far));
+        map->setProperty("liveIds",QStringList{});
+        const auto farRow = root->property("library").toList().at(ids.indexOf(far));
+        root->setProperty("dataRows",QVariantList{farRow});
+        root->findChild<QObject *>("query")->setProperty("text","keyboard");
+        root->setProperty("searchApplied", true);
+        QTRY_VERIFY(surface->width() < center.x() * 2);
+        QTRY_VERIFY(QLineF(surface->position(far), QPointF(surface->width()/2, surface->height()/2)).length()<1.);
+        QVERIFY(!surface->behind(far));
+        surface->populate(groups,"gemma");
+        surface->populate(groups,"keyword");
+        QTest::qWait(100);
+        QCOMPARE(surface->semanticCount(),0);
+        QCOMPARE(distance(20),baseline);
+    }
+
+    void mapVectorValidity()
+    {
+        TestStore f;
+        QStringList ids;
+        for (int i=0;i<5;++i) {
+            auto m=f.store->create(draft(QString("Vector validity %1").arg(i),"general"),theUser());
+            VERIFY_OK(m);
+            ids << m->id;
+            VERIFY_OK(f.store->putEmbedding(m->id,i==1 ? "other" : "model",m->contentHash,{1,2,3}));
+        }
+        MemoryPatch patch;
+        patch.body = "Edited after indexing";
+        VERIFY_OK(f.store->update(ids[2],1,patch,theUser()));
+        VERIFY_OK(f.store->archive(ids[3],1,theUser()));
+        auto current = f.store->mapEmbeddings(ids.mid(0,4),"model");
+        VERIFY_OK(current);
+        QCOMPARE(current->keys(),QStringList{ids.first()});
+    }
+
+    void projectTaskLabels()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const QString task = "project/player-fullscreen-resume-history-startup-and-beta-release";
+        const QString full = "Player fullscreen resume history startup and beta release";
+        const QString area = "project/garden-sensor-calibration-and-greenhouse-ventilation-settings";
+        const QString garden = "Garden sensor calibration and greenhouse ventilation settings";
+        auto add = [&](QString area, QString title, QString agent) {
+            auto request = addRequest(title + " in the example library.", area);
+            request.fields.title = title;
+            request.fields.sensitivity = Sensitivity::Private;
+            auto ref = agent == "claude" ? f.env.root()+"/projects/player/memory/volume.md" : "example";
+            auto proposal = f.store->propose(request,Actor::forImport(ref, agent));
+            VERIFY_OK(proposal);
+            VERIFY_OK(f.store->accept(proposal->id,theUser()));
+        };
+        add("general","Volume controls","claude");
+        add(task,"Fullscreen keyboard shortcut","codex");
+        add("project/player-tools","Standalone utility","codex");
+        add(area,"Greenhouse automation","codex");
+        const auto rootPath = f.env.root() + "/player";
+        QVERIFY(QDir().mkpath(rootPath + "/.git"));
+        const auto access = w.folderAccess(QUrl::fromLocalFile(rootPath));
+        QCOMPARE(access["eligible"].toInt(), 0);
+        QCOMPARE(access["privateImports"].toInt(), 1);
+        const auto rows = w.browse(false,"active","");
+        QCOMPARE(rows.size(),4);
+        QString id;
+        for (const auto &item : rows) {
+            const auto row = item.toMap();
+            if (row["area"] == task) {
+                QCOMPARE(row["mapTopic"].toString(),"Player");
+                QCOMPARE(row["topic"].toString(),full);
+                id = row["id"].toString();
+            } else {
+                QVERIFY(!row.contains("mapTopic"));
+            }
+        }
+        QVERIFY(!id.isEmpty());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto surface = root->findChild<Cortex *>("cortex");
+        auto tip = root->findChild<QQuickItem *>("mapTooltipText");
+        QVERIFY(surface && tip);
+        for (QSize size : {QSize(990,650),QSize(1500,880)}) {
+            root->resize(size);
+            QTest::qWait(50);
+            const QPointF right(surface->width()-30,surface->height()*.138);
+            QCOMPARE(surface->hit(right.x(),right.y()),"group:"+garden);
+            QTest::mouseMove(root,surface->mapToScene(right).toPoint());
+            QTRY_VERIFY(tip->isVisible());
+            QCOMPARE(tip->property("text").toString(),garden);
+            QVERIFY(!tip->property("truncated").toBool());
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (!dir.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(dir).filePath(QString("topics%1.png").arg(size.width()))));
+        }
+        QVERIFY(QMetaObject::invokeMethod(root,"filterTopic",Q_ARG(QVariant,QVariant("Player"))));
+        QCOMPARE(root->property("filtered").toList().size(),2);
+        auto query=root->findChild<QObject *>("query");
+        query->setProperty("text","fullscreen");
+        QVERIFY(QMetaObject::invokeMethod(query,"textEdited"));
+        QTRY_COMPARE(root->property("filtered").toList().size(),1);
+        QVERIFY(QMetaObject::invokeMethod(root,"openMemory",Q_ARG(QVariant,QVariant(id))));
+        QVERIFY(root->property("detailOpen").toBool());
+        QCOMPARE(root->findChild<QObject *>("detailTopic")->property("text").toString(),full);
+    }
+
+    void largeTopicPrioritizesRecall()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = engine.rootObjects().first();
+        auto surface = root->findChild<Cortex *>("cortex");
+        QVERIFY(surface);
+        QVariantList rows;
+        for (int i=0; i<702; ++i)
+            rows << QVariantMap{{"id",QString::number(i)},{"topic","Garden"},{"title","Orchids"},
+                                {"body","Water on Friday."},{"updated_at","2026-12-19T12:00:00Z"}};
+        root->setProperty("library",rows);
+        root->setProperty("dataRows",rows);
+        root->setProperty("topic","Garden");
+        QCOMPARE(surface->position("701"),QPointF(-1,-1));
+        emit w.recalled("codex",{"701"});
+        QVERIFY(surface->position("701")!=QPointF(-1,-1));
+        QCOMPARE(surface->position("699"),QPointF(-1,-1));
+    }
+
+    void librarySearchAndOptionalSuggestions()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto pending = f.store->propose(addRequest("Private wording about a sundial.", "general"),
+                                        Actor::forAgent("codex"));
+        VERIFY_OK(pending);
+        const QString prefix = QString("Indoor plants. ").repeated(40);
+        auto note = f.store->create(draft(prefix + "Connect the Samsung phone with adb.", "general"), theUser());
+        VERIFY_OK(note);
+        auto rows = w.browse(false, "active", "adb access to samsung phone fe23");
+        QCOMPARE(rows.size(), 1);
+        auto row = rows.first().toMap();
+        QCOMPARE(row["matchLabel"].toString(), "Matched adb, samsung, phone");
+        QVERIFY(row["snippet"].toString().contains("Samsung phone"));
+        QVERIFY(!row["snippet"].toString().startsWith("Indoor"));
+        QVERIFY(row["body"].toString().startsWith(prefix));
+        SearchResult semantic;
+        semantic.evidence.cosine = 0.9;
+        QCOMPARE(Window::searchRow(*note, semantic)["matchLabel"].toString(), "Related by meaning");
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = engine.rootObjects().first();
+        QCOMPARE(root->property("page").toInt(), 0);
+        QCOMPARE(root->property("dataRows").toList().size(), 1);
+        QCOMPARE(root->property("current").toMap()["id"].toString(), note->id);
+        auto query = root->findChild<QObject *>("query");
+        auto match = root->findChild<QObject *>("searchMatch");
+        QVERIFY(query && match);
+        QVERIFY(query->setProperty("text", "adb access to samsung phone fe23"));
+        QVERIFY(QMetaObject::invokeMethod(query, "textEdited"));
+        QTRY_COMPARE(match->property("text").toString(), "Matched adb, samsung, phone");
+        QVERIFY(match->property("visible").toBool());
+        QVariantList ranked;
+        for (int i = 0; i < 9; ++i) {
+            auto entry = row;
+            entry["rankScore"] = i < 6 ? 1.0 : 0.2;
+            ranked << entry;
+        }
+        emit w.ranked(ranked);
+        auto expand = root->findChild<QQuickItem *>("showRelated");
+        QTRY_VERIFY(expand && expand->isVisible());
+        QCOMPARE(root->property("filtered").toList().size(), 6);
+        QVERIFY(QMetaObject::invokeMethod(expand, "clicked"));
+        QCOMPARE(root->property("filtered").toList().size(), 9);
+        QVERIFY(QMetaObject::invokeMethod(expand, "clicked"));
+        QCOMPARE(root->property("filtered").toList().size(), 6);
+        emit w.ranked(rows);
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QVERIFY(root->property("savedView").toBool());
+        QVERIFY(root->property("dataRows").toList().isEmpty());
+        openSuggestions(root);
+        QCOMPARE(root->property("current").toMap()["id"].toString(), pending->id);
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(0))));
+        QCOMPARE(w.pending(), 1);
+        for (auto mode : {SearchMode::Explicit, SearchMode::Injection}) {
+            SearchRequest r;
+            r.query = "sundial";
+            r.mode = mode;
+            r.includePrivate = r.includeSealed = true;
+            r.scope = ScopeDecision::everything();
+            Search search(f.db);
+            SearchTuning tuning;
+            tuning.bm25Threshold = {0, 0};
+            search.setTuning(tuning);
+            auto found = search.run(r);
+            VERIFY_OK(found);
+            QVERIFY(found->isEmpty());
+        }
+    }
+
+  private:
+    static QQuickItem *visualItem(QQuickWindow *root, const QString &name)
+    {
+        // Repeater delegates belong to the visual tree.
+        QList<QQuickItem *> items{root->contentItem()};
+        while (!items.isEmpty()) {
+            auto child = items.takeLast();
+            if (child->objectName() == name)
+                return child;
+            items.append(child->childItems());
+        }
+        return nullptr;
+    }
+
+  private slots:
+    void automationControls()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Learning codex(f.db), claude(f.db, "claude");
+        VERIFY_OK(codex.configure("enable"));
+        VERIFY_OK(codex.configure("routine"));
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(990, 650);
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        auto item = [root](const QString &name) { return visualItem(root, name); };
+        auto click = [&](QString name) {
+            auto control = item(name);
+            QVERIFY(control && control->isVisible() && control->isEnabled());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              control->mapToScene(control->boundingRect().center()).toPoint());
+        };
+        const auto capture = [root](const QString &name) {
+            QTest::qWait(80);
+            auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (!dir.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        QCOMPARE(root->property("settingsTab").toInt(), 5);
+        capture("controls");
+        click("learn-claude");
+        QTRY_VERIFY(item("confirmationHeading") && item("confirmationHeading")->isVisible());
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!item("confirmationHeading") || !item("confirmationHeading")->isVisible());
+        QVERIFY(!claude.enabled());
+        QVERIFY(!item("learn-claude")->property("checked").toBool());
+        click("recall-codex");
+        QVERIFY(!codex.recallConfigured());
+        QVERIFY(claude.recallConfigured());
+        click("autoSave-codex");
+        QCOMPARE(codex.status(0)["save_policy"].toString(), "review");
+        click("autoSave-codex");
+        QCOMPARE(codex.status(0)["save_policy"].toString(), "routine");
+        click("learn-codex");
+        QCOMPARE(codex.status(0)["mode"].toString(), "paused");
+        QVERIFY(!item("autoSave-codex")->isEnabled());
+        click("learn-codex");
+        QVERIFY(codex.enabled());
+        click("pauseBrain");
+        QVERIFY(Learning::brainPaused(f.db));
+        QVERIFY(!codex.enabled());
+        QVERIFY(!item("learn-codex")->isEnabled());
+        QVERIFY(!item("recall-claude")->isEnabled());
+        capture("controlsPaused");
+        click("settingsButton");
+        QTest::qWait(100);
+        QCOMPARE(item("mapLearningStatus")->property("text").toString(), "Brain paused");
+        click("mapLearningStatus");
+        QCOMPARE(root->property("settingsTab").toInt(), 5);
+        QTest::qWait(60);
+        click("pauseBrain");
+        QVERIFY(codex.enabled());
+        QVERIFY(!codex.recallConfigured());
+        QVERIFY(claude.recallConfigured());
+        QVERIFY(!claude.enabled());
+        QCOMPARE(codex.status(0)["save_policy"].toString(), "routine");
+        click("settingsNav2");
+        QCOMPARE(root->property("settingsTab").toInt(), 2);
+        click("settingsButton");
+        click("settingsButton");
+        QCOMPARE(root->property("settingsTab").toInt(), 5);
+    }
+
+    void settingsNavigation()
+    {
+        TestStore fixture;
+        QVERIFY(fixture.opened);
+        SettingsWindow w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        auto item = [root](const QString &name) { return visualItem(root, name); };
+        auto click = [&](QString name) {
+            auto control = item(name);
+            QVERIFY(control && control->isVisible() && control->isEnabled());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              control->mapToScene(control->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        QCOMPARE(root->property("settingsTab").toInt(), 5);
+        click("settingsNav0");
+        QTest::qWait(60);
+        QCOMPARE(root->property("settingsTab").toInt(), 0);
+        QVERIFY(item("status-codex")->property("text").toString().startsWith("On"));
+        QCOMPARE(item("status-claude")->property("text").toString(), "Off");
+        QVERIFY(!item("savePreferences-codex")->isVisible());
+        QVERIFY(item("learningAction-codex")->isVisible());
+        QCOMPARE(item("learningAction-claude")->property("text").toString(), "Set up learning");
+        const auto capture = [root](const QString &name) {
+            QTest::qWait(80);
+            auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (!dir.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        capture("learning");
+        click("learningAction-claude");
+        QTRY_VERIFY(item("confirmationHeading") && item("confirmationHeading")->isVisible());
+        QVERIFY(item("confirmationHeading")->property("text").toString().contains("Claude"));
+        QTest::keyClick(root, Qt::Key_Escape);
+        QTRY_VERIFY(!item("confirmationHeading") || !item("confirmationHeading")->isVisible());
+        QVERIFY(w.commands.isEmpty());
+        click("saving-claude");
+        QTRY_VERIFY(item("reviewAll-claude")->isVisible());
+        capture("claudeLearning");
+        click("saving-codex");
+        QTRY_VERIFY(!item("reviewAll-claude")->isVisible());
+        QVERIFY(item("savePreferences-codex")->property("checked").toBool());
+        click("settingsNav3");
+        capture("connections");
+        QVERIFY(item("prompt-install")->isVisible());
+        QVERIFY(!item("hookInstructions")->isVisible());
+        item("hookHelp")->forceActiveFocus();
+        QTest::keyClick(root, Qt::Key_Space);
+        QTRY_VERIFY(item("hookInstructions")->isVisible());
+        capture("setupHelp");
+        click("settingsNav2");
+        QCOMPARE(root->property("settingsTab").toInt(), 2);
+        QVERIFY(w.commands.isEmpty());
+        click("settingsNav1");
+        QCOMPARE(root->property("settingsTab").toInt(), 1);
+        QTest::qWait(50);
+        capture("unlimited");
+        click("chooseClaude");
+        capture("claudeUsage");
+        QVERIFY(!item("percentageHelp")->isVisible());
+        QVERIFY(!item("percentageHelp")->property("text").toString().contains("Codex"));
+        QVERIFY(!item("weeklyLimit")->isVisible());
+        QVERIFY(item("weekly_runsLimit")->isVisible());
+        click("weekly_runsLimit");
+        auto claudeLimits = w.Window::learning()["claude"].toMap()["limits"].toMap();
+        QVERIFY(claudeLimits["weekly_runs_enabled"].toBool());
+        QVERIFY(!w.Window::learning()["codex"].toMap()["limits"].toMap().contains("weekly_runs"));
+        click("weekly_runsLimit");
+        click("chooseCodex");
+        QTest::qWait(60);
+        for (QString key : {"daily", "weekly", "reserve"}) {
+            auto name = key + "Limit";
+            auto amount = item(key + "Amount");
+            QVERIFY(amount && !amount->isEnabled());
+            QVERIFY(!amount->isVisible());
+            click(name);
+            QVERIFY(amount->isEnabled());
+            QVERIFY(amount->isVisible());
+            const auto before = amount->property("value").toInt();
+            amount->forceActiveFocus();
+            QTest::keyClick(root, Qt::Key_Up);
+            QCOMPARE(amount->property("value").toInt(), before + 1);
+            auto current = w.Window::learning()["codex"].toMap()["limits"].toMap();
+            QVERIFY(current[key + "_enabled"].toBool());
+            QCOMPARE(current[key].toDouble(), (before+1) / (key=="weekly" ? 4. : 1.));
+            click(name);
+            QVERIFY(!amount->isEnabled());
+            click(name);
+            QCOMPARE(amount->property("value").toInt(), before + 1);
+        }
+        capture("limited");
+        for (QString key : {"daily", "weekly", "reserve"})
+            click(key + "Limit");
+        QVariantList runs;
+        for (int i = 0; i < 8; ++i)
+            runs << QVariantMap{{"time", QDateTime::currentSecsSinceEpoch() - i * 3600},
+                                {"state", i == 0 ? "Usage uncertain. Waiting for reset." : "Completed"},
+                                {"saved", i}, {"pending", 2}, {"input_tokens", 1340}, {"output_tokens", 57}, {"import", i==1}};
+        w.settings["history"] = runs;
+        emit w.learningChanged();
+        QVERIFY(!item("runUsage0"));
+        QTest::qWait(80);
+        click("historyToggle");
+        capture("activity");
+        QVERIFY(item("runUsage0") && item("runUsage0")->property("text").toString().contains("1340 tokens in"));
+        QVERIFY(item("runUsage0")->mapToScene({0,item("runUsage0")->height()}).y() < root->height());
+        QVERIFY(item("runUsage1") && item("runUsage1")->property("text").toString().contains("Import preview"));
+        click("chooseClaude");
+        QTRY_VERIFY(item("dailyLimit")->mapToScene({0,0}).y() > 150);
+        click("chooseCodex");
+        const QStringList panels{"learningPanel", "usagePanel", "searchPanel", "agentsPanel", "privacyPanel"};
+        for (int i = 4; i >= 0; --i) {
+            click("settingsNav" + QString::number(i));
+            QCOMPARE(root->property("settingsTab").toInt(), i);
+            if (i==2) capture("searchSettings");
+            if (i == 4) {
+                capture("privacy");
+                QVERIFY(item("recallAvailability")->property("text").toString().contains("utomatic recall"));
+                const auto path = QDir(fixture.env.root()).canonicalPath() + "/orchard";
+                QVERIFY(QDir().mkpath(path + "/.git"));
+                auto fields = draft("Irrigation schedule", "project/orchard");
+                VERIFY_OK(fixture.store->create(fields, theUser()));
+                fields.body = "Private orchard phone";
+                fields.sensitivity = Sensitivity::Private;
+                VERIFY_OK(fixture.store->create(fields, theUser()));
+                auto settings = item("settingsView");
+                QVERIFY(settings && settings->setProperty("checkedFolder", QUrl::fromLocalFile(path)));
+                root->resize(990, 650);
+                capture("access");
+                auto access = w.folderAccess(QUrl::fromLocalFile(path));
+                QCOMPARE(access["eligible"].toInt(), 1);
+                QCOMPARE(access["protectedCount"].toInt(), 1);
+                QCOMPARE(item("toggleProject")->property("text").toString(), "Turn off");
+                click("toggleProject");
+                QTRY_COMPARE(w.excludedProjects(), QStringList{path});
+                QCOMPARE(w.folderAccess(QUrl::fromLocalFile(path))["eligible"].toInt(), 0);
+                QCOMPARE(item("toggleProject")->property("text").toString(), "Turn on");
+                QVERIFY(settings->setProperty("checkedFolder", QUrl()));
+                capture("excluded");
+                click("restoreProject");
+                QTRY_VERIFY(w.excludedProjects().isEmpty());
+                QCOMPARE(w.folderAccess(QUrl::fromLocalFile(path))["eligible"].toInt(), 1);
+                root->resize(1150, 742);
+            }
+            for (int j = 0; j < panels.size(); ++j) {
+                QVERIFY(item(panels[j]));
+                QCOMPARE(item(panels[j])->isVisible(), i == j);
+            }
+        }
+        QVERIFY(w.commands.isEmpty());
+        QTest::qWait(60);
+        click("saving-codex");
+        QTest::qWait(60);
+        click("reviewAll-codex");
+        QVERIFY(item("reviewAll-codex")->property("checked").toBool());
+        QVERIFY(!item("savePreferences-codex")->property("checked").toBool());
+        click("savePreferences-codex");
+        QVERIFY(item("savePreferences-codex")->property("checked").toBool());
+        click("saveRoutine-codex");
+        QVERIFY(item("saveRoutine-codex")->property("checked").toBool());
+        QVERIFY(!item("savePreferences-codex")->property("checked").toBool());
+        capture("routine");
+        click("learningAction-codex");
+        QCOMPARE(item("learningAction-codex")->property("text").toString(), "Resume");
+        capture("paused");
+        click("settingsNav2");
+        click("settingsButton");
+        QTest::qWait(100);
+        QCOMPARE(item("mapLearningStatus")->property("text").toString(), "Learning paused");
+        click("mapLearningStatus");
+        QCOMPARE(root->property("settingsTab").toInt(), 0);
+        QTest::qWait(60);
+        click("learningAction-codex");
+        QCOMPARE(w.commands, QStringList({"review", "auto", "routine", "pause", "resume"}));
+        QCOMPARE(w.folderRules().size(), 2);
+        click("settingsNav6");
+        QCOMPARE(root->property("page").toInt(), 2);
+    }
+
+    void confirmationAndUndo()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Window w;
+        QVERIFY(w.open());
+        VERIFY_OK(f.store->setSetting("learning","on"));
+        VERIFY_OK(f.store->setSetting("learning_auto","routine"));
+        Learning worker(f.db);
+        const QString fact="The reading room has a blue reference shelf.";
+        QJsonObject turn{{"session_id","library"},{"turn_id","t1"},{"cwd","/test/Reading"},
+            {"prompt","What color is the new reference shelf?"},{"last_assistant_message",fact}};
+        VERIFY_OK(worker.capture(turn,false,100));
+        VERIFY_OK(worker.capture(turn,true,101));
+        Extractor provider{[] {return Allowance{10,100000};},[&](QJsonArray){
+            QJsonObject note{{"title","Reference shelf"},{"kind","fact"},{"body",fact},{"quote",fact},
+                {"change",false},{"review",false},{"sensitive",false}};
+            return QJsonObject{{"memories",QJsonArray{note}}};
+        }};
+        VERIFY_OK(worker.process(provider,800));
+        auto saved=w.review(true);
+        QCOMPARE(saved.size(),1);
+        QVERIFY(saved.first().toMap()["autoSaved"].toBool());
+        const auto savedId=saved.first().toMap()["id"].toString();
+        for (QString text:{"Morning routines","The kitchen window faces east.","The garden is next to the kitchen.","Always water the herbs before breakfast."}) {
+            auto p=addRequest(text,"project/garden");
+            p.fields.sensitivity=Sensitivity::Private;
+            VERIFY_OK(f.store->propose(p,Actor::forAgent("codex","garden")));
+        }
+        // A comparison from the same session must stay out of the visible group and its save.
+        for (QString time : {"eight", "nine"}) {
+            auto p = addRequest("The visitor center opens at " + time + " every morning.", "project/garden");
+            p.fields.title = "Visitor center hours";
+            VERIFY_OK(f.store->propose(p, Actor::forAgent("codex", "garden")));
+        }
+        QCOMPARE(w.comparisons().size(), 1);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(root->minimumSize());
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        auto find=[&](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto child=tree.takeLast();
+                if(child->objectName()==name && child->isVisible())return child;
+                tree.append(child->childItems());
+            }
+            return nullptr;
+        };
+        auto click=[&](QString name){
+            QTRY_VERIFY(find(name));
+            auto item=find(name);
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        auto capture=[&](QString name){
+            QTest::qWait(80);
+            auto dir=qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if(!dir.isEmpty())QVERIFY(root->grabWindow().save(QDir(dir).filePath(name+".png")));
+        };
+        QCOMPARE(root->property("page").toInt(),0);
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(find("undoAutoSave"));
+        capture("saved");
+        click("activity-Suggestions");
+        capture("suggestions");
+        click("saveGroup");
+        QTRY_VERIFY(find("confirmationSurface"));
+        capture("confirmation");
+        QCOMPARE(find("confirmationSurface")->property("color").value<QColor>(),QColor("#ffffff"));
+        QVERIFY(find("confirmationMessage"));
+        QCOMPARE(find("confirmationMessage")->property("color").value<QColor>(),QColor("#152e4b"));
+        QVERIFY(find("confirmationWarning"));
+        QVERIFY(find("confirmationWarning")->property("text").toString().startsWith("1 suggestion"));
+        QVERIFY(find("acceptConfirmation"));
+        QCOMPARE(find("acceptConfirmation")->property("text").toString(),"Save 4");
+        QTest::keyClick(root,Qt::Key_Escape);
+        QTRY_VERIFY(!find("confirmationSurface"));
+        QCOMPARE(w.pending(),6);
+        click("saveGroup");
+        click("cancelConfirmation");
+        QCOMPARE(w.pending(),6);
+        click("saveGroup");
+        click("acceptConfirmation");
+        QTRY_COMPARE(w.pending(),2);
+        QVERIFY(!root->property("comparing").toBool());
+        QCOMPARE(w.comparisons().size(), 1);
+        QCOMPARE(w.review(true).size(),5);
+        click("activity-Saved");
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(savedId)),
+                                          Q_ARG(QVariant, QVariant(false))));
+        click("undoAutoSave");
+        QTRY_VERIFY(find("toastMessage"));
+        QVERIFY(find("toastMessage")->property("text").toString().contains("Archive"));
+        QTRY_COMPARE(w.review(true).size(),4);
+        QCOMPARE(f.store->get(savedId)->status,MemoryStatus::Archived);
+        QCOMPARE(w.pending(),2);
+    }
     void editAndReview()
     {
         TestStore fixture;
@@ -42,7 +1815,7 @@ class WindowTest : public QObject
         auto proposal =
             fixture.store->propose(addRequest("Bring a notebook.", "general"), Actor::forAgent("codex"));
         QVERIFY(proposal);
-        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        openSuggestions(root);
         QCOMPARE(body->property("text").toString(), "Bring a notebook.");
         QVERIFY(root->setProperty("editing", true));
         QVERIFY(body->setProperty("text", "Bring a pencil."));
@@ -54,6 +1827,285 @@ class WindowTest : public QObject
         QVERIFY(note);
         QCOMPARE(note->body, "Bring a pencil.");
         QCOMPARE(note->provenance, Provenance::UserConfirmed);
+    }
+    void reviewGroups()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Window w;
+        QVERIFY(w.open());
+        auto add=[&](QString body) {
+            auto request=addRequest(body,"general");
+            request.importBatchId="test_batch";
+            return f.store->propose(request,Actor::forImport("test","codex"));
+        };
+        auto project=add("# Task Group: Player sync\nscope: player");
+        auto task=add("## Task 1: Fix audio sync");
+        auto keywords=add("### keywords\n- sync");
+        auto a=add("### User preferences\n- Start in muted mode.");
+        auto b=add("### Reusable knowledge\n- Track offsets have independent values.");
+        QVERIFY(project && task && keywords && a && b);
+        auto rows=w.review(false);
+        QCOMPARE(rows.size(),5);
+        QCOMPARE(rows[3].toMap()["project"].toString(),"Player");
+        QCOMPARE(rows[3].toMap()["groupTitle"].toString(),"Fix audio sync");
+        QCOMPARE(rows[3].toMap()["groupKey"],rows[4].toMap()["groupKey"]);
+        QVERIFY(rows[2].toMap()["fragment"].toBool());
+        QVERIFY(!rows[3].toMap()["fragment"].toBool());
+        QVERIFY(w.acceptMany({project->id,task->id,keywords->id},true));
+        QCOMPARE(w.review(false).first().toMap()["groupTitle"].toString(),"Fix audio sync");
+        QVERIFY(w.acceptMany({a->id,b->id},false));
+        QCOMPARE(w.review(true).size(),2);
+        QCOMPARE(w.pending(),0);
+    }
+    void componentMapTopics()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        for (const auto &part : {QString("frontend"),QString("backend"),QString("shared")}) {
+            const auto path = "orchard-app/" + part;
+            auto request = addRequest("Release configuration for " + part, "project/" + path);
+            request.importBatchId = "learn_" + part;
+            auto proposal = f.store->propose(request,Actor::forAgent("codex",part,"Learning / " + path));
+            VERIFY_OK(proposal);
+            VERIFY_OK(f.store->accept(proposal->id, theUser()));
+        }
+        const auto saved = w.review(true);
+        QCOMPARE(saved.size(),3);
+        for (const auto &item : saved)
+            QCOMPARE(item.toMap()["project"].toString(),"Orchard-app");
+        const auto rows = w.browse(false,"active","");
+        QCOMPARE(rows.size(),3);
+        for (const auto &row : rows)
+            QCOMPARE(row.toMap()["topic"].toString(),"Orchard app");
+        QVERIFY(rows.first().toMap()["area"] != rows.last().toMap()["area"]);
+
+        auto request = addRequest("Stable release restores the window.", "project/01234567-89abcdef12345678");
+        request.importBatchId = "learn_release";
+        auto proposal = f.store->propose(request, Actor::forAgent("codex", "release", "Learning / 01234567-89abcdef12345678"));
+        VERIFY_OK(proposal);
+        auto accepted = f.store->accept(proposal->id, theUser());
+        VERIFY_OK(accepted);
+        MemoryPatch correction;
+        correction.area = "project/orchard-app";
+        VERIFY_OK(f.store->update(accepted->memory.id, 1, correction, theUser()));
+        const auto corrected = w.review(true);
+        QCOMPARE(corrected.size(), 4);
+        for (const auto &item : corrected)
+            QCOMPARE(item.toMap()["project"].toString(), "Orchard-app");
+    }
+    void claudeProjectGroups()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto add = [&](QString folder, QString title) {
+            auto p = addRequest(title + " sample content", "general");
+            p.fields.title = title;
+            p.fields.sensitivity = Sensitivity::Private;
+            p.importBatchId = "shared";
+            auto project = QString(QDir::homePath()).replace('/', '-') + "-Developer-" + folder;
+            auto path = f.env.root() + "/projects/" + project + "/memory/" + title + ".md";
+            return f.store->propose(p, Actor::forImport(path, "claude"));
+        };
+        auto vpn = add("data-usage", "keep-vpn-in-app-list");
+        auto usage = add("data-usage", "network-totals");
+        auto player = add("player", "minimum-version");
+        QVERIFY(vpn && usage && player);
+        auto rows = w.review(false);
+        QCOMPARE(rows.size(), 3);
+        auto first = rows[0].toMap();
+        QCOMPARE(first["project"].toString(), "Data-usage");
+        QCOMPARE(first["groupTitle"], first["project"]);
+        QCOMPARE(first["groupKey"], rows[1].toMap()["groupKey"]);
+        QVERIFY(first["groupKey"] != rows[2].toMap()["groupKey"]);
+        QCOMPARE(rows[2].toMap()["project"].toString(), "Player");
+        QVERIFY(w.acceptMany({vpn->id, player->id}, false));
+        auto saved = w.review(true);
+        QCOMPARE(saved.size(), 2);
+        QCOMPARE(saved[0].toMap()["project"], first["project"]);
+        QCOMPARE(saved[0].toMap()["sensitivity"].toString(), "private");
+        QCOMPARE(saved[0].toMap()["area"].toString(), "general");
+        QCOMPARE(w.review(false).first().toMap()["groupKey"], first["groupKey"]);
+    }
+
+    void dismissKeepsReadingPosition()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QStringList ids;
+        for (int i = 0; i < 30; ++i) {
+            auto p = addRequest(QString("Entry %1. ").arg(i) + QString("Topic%1 detail%1 example%1.\n").arg(i).repeated(1+i%6), "general");
+            p.fields.title = QString("Note %1").arg(i);
+            p.importBatchId = "shared";
+            auto ref = f.env.root() + "/projects/library/memory/" + QString::number(i) + ".md";
+            auto item = f.store->propose(p, Actor::forImport(ref, "claude"));
+            QVERIFY(item);
+            ids.append(item->id);
+        }
+        QVERIFY(w.comparisons().isEmpty());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find = [root](const QString &name) -> QQuickItem * {
+            QList<QQuickItem *> tree{root->contentItem()};
+            while (!tree.isEmpty()) {
+                auto child = tree.takeLast();
+                if (child->objectName() == name && child->isVisible())
+                    return child;
+                tree.append(child->childItems());
+            }
+            return nullptr;
+        };
+        openSuggestions(root);
+        QTRY_VERIFY(find("preview-" + ids.first()));
+        QVERIFY(!find("full-" + ids.first()));
+        auto more = find("details-" + ids.first());
+        QVERIFY(more);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, more->mapToScene(more->boundingRect().center()).toPoint());
+        QTRY_VERIFY(find("full-" + ids.first()));
+        QVERIFY(!find("preview-" + ids.first()));
+        auto list = find("reviewList");
+        QVERIFY(list);
+        QCOMPARE(list->property("count").toInt(), 30);
+        QVERIFY(QMetaObject::invokeMethod(list,"positionViewAtIndex",Q_ARG(int,14),Q_ARG(int,0)));
+        QTest::qWait(100);
+        QTRY_VERIFY(find("dismiss-" + ids[14]));
+        auto button = find("dismiss-" + ids[14]);
+        auto point = button->mapToScene(button->boundingRect().center());
+        QVERIFY(list->contains(list->mapFromScene(point)));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+        QTRY_COMPARE(w.pending(), 29);
+        QTest::qWait(150);
+        auto next = find("suggestion-" + ids[15]);
+        QVERIFY(next);
+        QVERIFY(qAbs(next->mapToItem(list, QPointF()).y()) < 3);
+        const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!dir.isEmpty())
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath("afterDismiss.png")));
+
+        // The top item survives when dismissing a later note. Preserve its partial offset.
+        list->setProperty("contentY", list->property("contentY").toDouble() + 61);
+        QTest::qWait(60);
+        auto later = find("dismiss-" + ids[16]);
+        QVERIFY(later);
+        point = later->mapToScene(later->boundingRect().center());
+        QVERIFY(list->contains(list->mapFromScene(point)));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+        QTRY_COMPARE(w.pending(), 28);
+        QTest::qWait(150);
+        auto previous = find("suggestion-" + ids[15]);
+        QVERIFY(previous);
+        QVERIFY(qAbs(previous->mapToItem(list, QPointF()).y() + 61) < 3);
+
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
+        QTest::qWait(100);
+        // The first pass creates the variable-height delegates at the end.
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
+        QTest::qWait(60);
+        auto last = find("dismiss-" + ids.last());
+        QVERIFY(last);
+        point = last->mapToScene(last->boundingRect().center());
+        QVERIFY(list->contains(list->mapFromScene(point)));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+        QTRY_COMPARE(w.pending(), 27);
+        QTest::qWait(350);
+        auto remaining = find("suggestion-" + ids[28]);
+        QVERIFY(remaining);
+        auto bottom = remaining->mapToItem(list, QPointF(0,remaining->height())).y();
+        QVERIFY2(qAbs(bottom - list->height()) < 3, qPrintable(QString("Bottom %1, viewport %2").arg(bottom).arg(list->height())));
+    }
+
+    void compareVersions()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const QString intro = QString("The main visitor entrance is on the south side of the public garden. ").repeated(4);
+        auto request=addRequest(intro+"The garden opens to the public at eight every morning.","project/garden");
+        request.fields.title="Visitor entrance hours";
+        request.fields.sensitivity=Sensitivity::Private;
+        auto p=f.store->propose(request,Actor::forImport("sample","codex"));
+        VERIFY_OK(p);
+        auto saved=f.store->accept(p->id,theUser());
+        VERIFY_OK(saved);
+        request.fields.title="Garden opening time";
+        request.fields.body=intro+"The garden opens to the public at nine every morning.";
+        auto q=f.store->propose(request,Actor::forImport("sample","claude"));
+        VERIFY_OK(q);
+        QCOMPARE(w.comparisons().size(),1);
+        QVERIFY(!w.acceptMany({q->id},false));
+        QCOMPARE(w.pending(),1);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto click=[&](QString name){
+            QTRY_VERIFY(find(name));
+            auto item=find(name);
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        click("activity-Suggestions");
+        QCOMPARE(root->property("filtered").toList().size(), 0);
+        QVERIFY(!find("saveGroup"));
+        QVERIFY(!find("versionText0"));
+        QCOMPARE(w.pending(), 1);
+        QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Active);
+        click("activity-Compare");
+        QTRY_VERIFY(find("versionText0") && find("versionText1"));
+        QVERIFY(find("comparisonReason"));
+        QCOMPARE(find("comparisonReason")->property("text").toString(), "“eight” vs “nine”");
+        QVERIFY(find("versionText0")->property("text").toString().contains("eight"));
+        QVERIFY(find("versionText1")->property("text").toString().contains("nine"));
+        QVERIFY(!find("versionText1")->property("text").toString().contains(intro));
+        click("expandVersion1");
+        QTRY_COMPARE(find("versionText1")->property("text").toString(), *request.fields.body);
+        click("expandVersion1");
+        click("activity-Saved");
+        QCOMPARE(w.pending(), 1);
+        QCOMPARE(w.comparisons().size(), 1);
+        click("activity-Compare");
+        const auto dir=qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        for(int i=0;i<2;++i){
+            if(i)root->resize(root->minimumSize());
+            QTest::qWait(100);
+            if(!dir.isEmpty())QVERIFY(root->grabWindow().save(QDir(dir).filePath(QString("compare%1.png").arg(i))));
+        }
+        click("crossOnly");
+        QVERIFY(root->property("crossOnly").toBool());
+        click("editVersion1");
+        QTRY_VERIFY(root->property("editing").toBool());
+        QCOMPARE(root->property("current").toMap()["id"].toString(), q->id);
+        QVERIFY(!find("versionText0"));
+        click("cancelEdit");
+        QTRY_VERIFY(find("versionText0"));
+        click("removeVersion1");
+        click("cancelConfirmation");
+        QCOMPARE(w.pending(),1);
+        click("compatible");
+        QTRY_VERIFY(w.comparisons().isEmpty());
+        QCOMPARE(w.pending(),1);
+        click("activity-Suggestions");
+        QCOMPARE(root->property("current").toMap()["id"].toString(), q->id);
+        QVERIFY(w.acceptMany({q->id},false));
+        QVERIFY(w.comparisons().isEmpty());
     }
     void modelVerification()
     {

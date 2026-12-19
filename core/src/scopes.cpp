@@ -3,6 +3,8 @@
 #include "brain/area.h"
 #include "internal_p.h"
 
+#include <brain/store.h>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -109,6 +111,22 @@ QString repoNameOf(const QString &root)
     if (name.endsWith(QLatin1String(".git"), Qt::CaseInsensitive)) // a bare repository
         name.chop(4);
     return areaSegment(name);
+}
+
+QString pairedProject(const QString &parent)
+{
+    const auto name = repoNameOf(parent);
+    if (name.isEmpty() || parent == QDir::homePath() || name == "developer" || name == "projects" ||
+        name == "repos" || name == "work" || name == "src")
+        return {};
+    // A generic directory name alone is insufficient evidence of a shared project.
+    for (const auto &component : {QStringLiteral("frontend"), QStringLiteral("backend")}) {
+        const QFileInfo directory(parent + "/" + component);
+        const QFileInfo git(directory.filePath() + "/.git");
+        if (directory.isSymLink() || git.isSymLink() || !git.isDir())
+            return {};
+    }
+    return name;
 }
 
 // If `dir` is the root of a linked git worktree, the main checkout's folder; else empty.
@@ -593,15 +611,24 @@ ResolvedFolder Scopes::resolve(const QString &folder)
         const QFileInfo info(dotGit);
         if (info.isDir()) {
             out.repoRoot = dir;
+            out.supportsProjectRecall = !info.isSymLink();
             break;
         }
         if (info.isFile()) {
             const QString mainCheckout = mainCheckoutOfWorktree(dir, dotGit);
             if (mainCheckout.isEmpty()) {
                 out.repoRoot = dir; // a submodule, or a .git file we don't trust: not mapped
+                // A broken worktree pointer must not grant access based on the folder name.
+                const auto line = firstLine(dotGit);
+                if (!info.isSymLink() && line.startsWith("gitdir:") && !line.mid(7).trimmed().isEmpty()) {
+                    const auto target = resolveAgainst(dir, line.mid(7).trimmed());
+                    out.supportsProjectRecall = QFileInfo(target + "/HEAD").isFile() &&
+                                                !QFileInfo::exists(target + "/commondir");
+                }
             } else {
                 out.repoRoot = nfc(mainCheckout);
                 out.isWorktree = true;
+                out.supportsProjectRecall = true;
                 out.path = out.repoRoot + out.original.mid(dir.size());
             }
             break;
@@ -612,8 +639,13 @@ ResolvedFolder Scopes::resolve(const QString &folder)
         dir = slash == 0 ? QStringLiteral("/") : dir.left(slash);
     }
 
-    if (!out.repoRoot.isEmpty())
+    if (!out.repoRoot.isEmpty()) {
         out.repoName = repoNameOf(out.repoRoot);
+        out.supportsProjectRecall &= !out.repoName.isEmpty();
+        if (out.supportsProjectRecall && (out.repoName == "frontend" || out.repoName == "backend") &&
+            QFileInfo(out.repoRoot).fileName().compare(out.repoName, pathCaseSensitivity()) == 0)
+            out.projectParent = pairedProject(QFileInfo(out.repoRoot).absolutePath());
+    }
     return out;
 }
 
@@ -689,12 +721,90 @@ ScopeDecision Scopes::evaluate(const QList<ScopeRule> &rules, const ResolvedFold
     return decision;
 }
 
+static QString projectKey(const QString &root)
+{
+    return "repo-recall/" + QCryptographicHash::hash(root.toUtf8(), QCryptographicHash::Sha256).toHex();
+}
+
+static QString pairKey(const QString &parent)
+{
+    return "pair-sharing/" + QCryptographicHash::hash(parent.toUtf8(), QCryptographicHash::Sha256).toHex();
+}
+
+Outcome Scopes::setPairSharing(const QString &parent, bool enabled, const Actor &by)
+{
+    if (by.kind != ActorKind::User || !QDir::isAbsolutePath(parent))
+        return invalid("Choose the folder containing the frontend and backend repositories.");
+    const auto folder = resolve(parent);
+    if (enabled && (!folder.repoRoot.isEmpty() || pairedProject(folder.original).isEmpty()))
+        return invalid("Choose a non-repository folder containing frontend and backend Git checkouts.");
+    return Store(m_db).setSetting(pairKey(folder.original), enabled ? folder.original : QStringLiteral("off"));
+}
+
+Outcome Scopes::setProjectRecall(const QString &root, bool enabled, const Actor &by)
+{
+    if (by.kind != ActorKind::User || !QDir::isAbsolutePath(root))
+        return invalid("Choose a repository in Brain.");
+    if (enabled) {
+        // An exception can outlive its checkout. Removing it only restores the default.
+        auto remove = m_db.prepare("DELETE FROM settings WHERE key=? AND (value='' OR value=?)");
+        if (!remove.bind(1, projectKey(root)).bind(2, "off:" + root).run())
+            return remove.outcome();
+        return {};
+    }
+    auto decision = decide(root);
+    if (!decision)
+        return decision.outcome();
+    if (decision->folder.repoRoot != root || !decision->folder.supportsProjectRecall ||
+        !decision->matchedRuleIds.isEmpty())
+        return invalid("Check the repository and its folder rules before changing recall.");
+    return Store(m_db).setSetting(projectKey(root), "off:" + root);
+}
+
+Result<QStringList> Scopes::excludedProjects()
+{
+    QStringList roots;
+    auto rows = m_db.prepare("SELECT substr(value,5) FROM settings WHERE key GLOB 'repo-recall/*' "
+                             "AND value GLOB 'off:*' ORDER BY value");
+    while (rows.next())
+        roots << rows.text(0);
+    if (rows.failed())
+        return rows.outcome();
+    return roots;
+}
+
 Result<ScopeDecision> Scopes::decide(const QString &folder)
 {
     const Result<QList<ScopeRule>> all = rules();
     if (!all)
         return all.outcome();
-    return evaluate(*all, resolve(folder), m_home);
+    auto decision = evaluate(*all, resolve(folder), m_home);
+    const auto &repo = decision.folder;
+    if (!decision.matchedRuleIds.isEmpty())
+        return decision;
+    if (repo.supportsProjectRecall) {
+        // Earlier versions stored the root for opt-in and an empty value for Stop sharing.
+        // Only an absent setting inherits the new default.
+        auto root = Store(m_db).setting(projectKey(repo.repoRoot), repo.repoRoot);
+        if (!root)
+            return root.outcome();
+        if (*root != repo.repoRoot)
+            return decision;
+        decision.allowedAreas << ("project/" + repo.projectPath());
+    }
+    // Bind sharing to this checkout pair, never every directory with the same name.
+    if (!repo.projectParent.isEmpty() || repo.repoRoot.isEmpty()) {
+        const auto parent = repo.projectParent.isEmpty() ? repo.original : QFileInfo(repo.repoRoot).absolutePath();
+        auto shared = Store(m_db).setting(pairKey(parent));
+        if (!shared)
+            return shared.outcome();
+        if (*shared == parent && !parent.isEmpty()) {
+            const auto project = repo.projectParent.isEmpty() ? pairedProject(parent) : repo.projectParent;
+            if (!project.isEmpty())
+                decision.allowedAreas << ("project/" + project + "/shared");
+        }
+    }
+    return decision;
 }
 
 } // namespace brain

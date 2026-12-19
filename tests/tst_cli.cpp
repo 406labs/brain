@@ -63,7 +63,79 @@ class CliTest : public QObject
         env.insert("BRAIN_CAPTURE", tmp.filePath("capture.png"));
         env.remove("BRAIN_AGENT");
         env.remove("BRAIN_SESSION");
+        env.remove("CLAUDECODE");
+        env.remove("CLAUDE_CODE_SESSION_ID");
         env.insert("CODEX_THREAD_ID", "test-thread");
+    }
+    void importPrivacy()
+    {
+        auto folder = env.value("CLAUDE_CONFIG_DIR") + "/projects/garden/memory/";
+        write(folder + "build.md", "Build the Qt widget using CMake on Linux.");
+        write(folder + "people.md", "The confidential salary review includes the UI team.");
+        write(folder + "docs.md", "My passport number belongs with the legal documents.");
+        auto preview = json({"import", "--source", "claude", "--dry-run"}).object();
+        const auto counts = preview["privacy"].toObject();
+        for (auto level : {"normal", "private", "sealed"})
+            QCOMPARE(counts[level].toInt(), 1);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 0);
+        auto result = json({"import", "--source", "claude"}).object();
+        QCOMPARE(result["privacy"].toObject(), counts);
+        QCOMPARE(json({"import", "--source", "claude", "--dry-run"}).object()["duplicates"].toInt(), 3);
+        for (auto action : {"classify", "undo"})
+            QCOMPARE(json({"privacy", action, "--dry-run"}).object()["changed"].toInt(), 0);
+        const auto file = tmp.filePath("privacy.json");
+        write(file, R"([{"body":"Use short paragraphs.","sensitivity":"normal"},
+                       {"body":"Test the build.","area":"project/garden","sensitivity":"private"},
+                       {"body":"My medical records.","sensitivity":"normal"}])");
+        QCOMPARE(json({"import", "--source", "file", "--file", file, "--dry-run"}).object()["privacy"].toObject(), counts);
+    }
+    void agentAttribution()
+    {
+        env.insert("CLAUDECODE", "1");
+        env.insert("CLAUDE_CODE_SESSION_ID", "test-claude");
+        auto proposal = [&](QStringList args) {
+            auto id = json(args).object()["id"].toString();
+            return json({"inbox", "show", id}).object();
+        };
+        auto nested = proposal({"add", "Nested note", "--area", "general"});
+        QCOMPARE(nested["source_agent"].toString(), "cli");
+        QVERIFY(nested["source_session"].toString().isEmpty());
+        auto explicitAgent = proposal({"add", "Explicit agent", "--area", "general", "--agent", "claude"});
+        QCOMPARE(explicitAgent["source_session"].toString(), "test-claude");
+        env.remove("CODEX_THREAD_ID");
+        auto detected = proposal({"add", "Inferred agent", "--area", "general"});
+        QCOMPARE(detected["source_agent"].toString(), "claude");
+        QCOMPARE(detected["source_session"].toString(), "test-claude");
+        call({"learning", "status", "--agent", "unsupported"}, 2);
+    }
+    void savePolicy()
+    {
+        for (auto policy : {"routine", "auto", "review"}) {
+            json({"learning", policy});
+            auto status = json({"learning", "status"}).object();
+            QCOMPARE(status["save_policy"].toString(), QString(policy));
+            QCOMPARE(status["automatic"].toBool(), QString(policy) != "review");
+            QVERIFY(!status["enabled"].toBool());
+        }
+    }
+    void learningLimits()
+    {
+        auto read=[&] {return json({"learning","limits"}).object();};
+        QVERIFY(!read()["daily_enabled"].toBool(true));
+        json({"learning","limits","--daily","7","--weekly","2.75","--reserve","8"});
+        auto limits=read();
+        QCOMPARE(limits["daily"].toInt(),7);
+        QCOMPARE(limits["weekly"].toDouble(),2.75);
+        QCOMPARE(limits["reserve"].toInt(),8);
+        call({"learning","limits","--daily","2","--weekly","0.1"},3);
+        call({"learning","limits","--reserve","100"},3);
+        call({"learning","limits","--daily","1.5"},3);
+        call({"learning","limits","--daily","bogus"},2);
+        QCOMPARE(read(),limits);
+        json({"learning","limits","--weekly","off"});
+        QVERIFY(!read()["weekly_enabled"].toBool(true));
+        QCOMPARE(read()["weekly"].toDouble(),2.75);
+        QVERIFY(read()["daily_enabled"].toBool());
     }
     void lifecycle()
     {
@@ -117,6 +189,30 @@ class CliTest : public QObject
         json({"scope", "remove", QString::number(rule["id"].toInt())});
         QVERIFY(json({"search", "Tax", "--private"}).array().isEmpty());
     }
+    void sharedPair()
+    {
+        const auto root = tmp.filePath("orchard");
+        const auto front = root + "/frontend", back = root + "/backend";
+        QVERIFY(QDir().mkpath(front + "/.git"));
+        QVERIFY(QDir().mkpath(back + "/.git"));
+        const auto id = json({"user", "add", "DOC-143 common documentation",
+                              "--area", "project/orchard/shared"}).object()["id"].toString();
+        json({"user", "add", "DOC-143 private", "--area", "project/orchard/shared", "--private"});
+        json({"user", "add", "DOC-143 sibling", "--area", "project/orchard/backend"});
+        call({"get", id, "--cwd", front}, 1);
+        json({"scope", "share-pair", root});
+        for (const auto &folder : {root, front, back})
+            QCOMPARE(json({"get", id, "--cwd", folder}).object()["id"].toString(), id);
+        auto payload = QJsonDocument(QJsonObject{{"cwd", front}, {"prompt", "DOC-143"},
+                                                 {"session_id", "orchard"}}).toJson();
+        for (const auto &agent : {"codex","claude"}) {
+            const auto text = call({"hook","prompt","--agent",agent}, 0, payload);
+            QVERIFY(text.contains(id.toUtf8()));
+            QVERIFY(!text.contains("private") && !text.contains("sibling"));
+        }
+        json({"scope", "unshare-pair", root});
+        call({"get", id, "--cwd", back}, 1);
+    }
     void hooks()
     {
         auto id =
@@ -158,6 +254,34 @@ class CliTest : public QObject
         QVERIFY(
             call(cmd, 0, payload.replace("async and await", "tabs in this repository")).contains("Use tabs"));
     }
+    void learningHooks()
+    {
+        auto plan=json({"learning","enable","--dry-run"}).object();
+        QVERIFY(plan["add"].toObject().contains("Stop"));
+        QVERIFY(!QFileInfo::exists(env.value("CODEX_HOME")+"/hooks.json"));
+        auto payload=R"({"cwd":"/dev/demo","turn_id":"a","session_id":"b","last_assistant_message":"All done."})";
+        QVERIFY(call({"hook","stop","--agent","codex"},0,payload).isEmpty());
+        QCOMPARE(json({"learning","status"}).object()["queued"].toInt(),0);
+        env.insert("BRAIN_EXTRACTING","1");
+        QVERIFY(call({"hook","session-start","--agent","codex"},0,payload).isEmpty());
+        env.remove("BRAIN_EXTRACTING");
+    }
+    void silentRecall()
+    {
+        const auto id = json({"user","add","ORCH-4132 Vineyard schedule","--area","general"}).object()["id"].toString();
+        auto payload = QJsonDocument(QJsonObject{{"session_id","orchard"},{"cwd",tmp.path()},
+                                                 {"prompt","ORCH-4132"}}).toJson();
+        QVERIFY(!json({"learning","recall-off","--agent","codex"}).object()["recall"].toBool(true));
+        for (QString op : {"session-start", "prompt", "compact", "stop"}) {
+            QVERIFY(call({"hook",op,"--agent","codex"},0,payload).isEmpty());
+            QVERIFY(error.isEmpty());
+        }
+        QCOMPARE(json({"get",id}).object()["id"].toString(),id);
+        QVERIFY(!json({"search","ORCH-4132"}).array().isEmpty());
+        QVERIFY(call({"hook","prompt","--agent","claude"},0,payload).contains(id.toUtf8()));
+        QVERIFY(json({"learning","recall-on","--agent","codex"}).object()["recall"].toBool());
+        QVERIFY(call({"hook","prompt","--agent","codex"},0,payload).contains(id.toUtf8()));
+    }
     void installer()
     {
         for (QString agent : {"codex", "claude"}) {
@@ -165,6 +289,7 @@ class CliTest : public QObject
                                          : env.value("CLAUDE_CONFIG_DIR") + "/settings.json";
             QByteArray original = R"({"other":42,"hooks":{"SessionStart":[{"existing":true}]}})";
             write(path, original);
+            const auto permissions = QFile::permissions(path);
             json({"install", "--agent", agent, "--dry-run"});
             QFile f(path);
             QVERIFY(f.open(QIODevice::ReadOnly));
@@ -172,14 +297,109 @@ class CliTest : public QObject
             f.close();
             auto backup = json({"install", "--agent", agent}).object()["backup"].toString();
             QVERIFY(QFileInfo::exists(backup));
+            QCOMPARE(QFile::permissions(path), permissions);
             QVERIFY(json({"install", "--agent", agent}).object()["add"].toObject().isEmpty());
+            if (agent == "claude") {
+                auto plan = json({"learning", "enable", "--agent", "claude", "--dry-run"}).object();
+                QCOMPARE(plan["add"].toObject().keys(), QStringList{"Stop"});
+                QVERIFY(plan["scheduler"].toString().contains("local.brain.learning.claude"));
+                QVERIFY(!json({"learning","status","--agent","claude"}).object()["enabled"].toBool());
+                QVERIFY(f.open(QIODevice::ReadOnly));
+                QVERIFY(!f.readAll().contains("Stop"));
+                f.close();
+            }
             json({"uninstall", "--agent", agent});
+            QCOMPARE(QFile::permissions(path), permissions);
             QVERIFY(f.open(QIODevice::ReadOnly));
             QCOMPARE(f.readAll(), original);
             f.close();
             write(path, "{broken");
             call({"install", "--agent", agent}, 1);
         }
+    }
+    void codexMetadata()
+    {
+        const auto path = env.value("CODEX_HOME") + "/memories/MEMORY.md";
+        const QByteArray uuid = "01a9a8a7-2e4b-7c3a-8a87-98a61b4a5e23";
+        const QByteArray cwd = "cwd=/Users/example/.t3/worktrees/sample/ab123456-1b2c34d56ef7abc8";
+        const QByteArray provenance =
+            ", rollout_path=/Users/example/.codex/sessions/2026/12/01/rollout-2026-12-01T09-03-42-" +
+            uuid + ".jsonl, updated_at=2026-12-01T09:04:00Z, thread_id=" + uuid + ")";
+        const auto reference = "- rollout_summaries/summary.md (" + cwd + provenance;
+        const auto notes = "# Worktree\nscope: " + cwd + "; reuse_rule=Check labels.\n"
+                           "## Session\n- rollout_summaries/other.md (cwd=/work" + provenance +
+                           "\n## Combined\n" + reference + "\nKeep this decision.\n";
+        write(path, notes);
+        const auto preview = json({"import", "--source", "codex", "--dry-run"}).object();
+        QCOMPARE(preview["proposed"].toInt(), 3);
+        QCOMPARE(preview["rejected"].toInt(), 0);
+        QVERIFY(json({"inbox", "list"}).array().isEmpty());
+
+        // The same input outside the Codex parser still goes through the unaltered filter.
+        const auto filePreview = json({"import", "--source", "file", "--file", path, "--dry-run"}).object();
+        QCOMPARE(filePreview["rejected"].toInt(), 3);
+
+        // Identical metadata cannot exempt the rest of a note or arbitrary field values.
+        write(path, notes + "## Credential\n" + reference + "\npassword=veryLongValue123\n"
+              "## Malformed\n" + reference + "\nthread_id=J2uD8z5pL7mK1fZd4aNk6tQx0w9H3jVr\n");
+        const auto result = json({"import", "--source", "codex"}).object();
+        QCOMPARE(result["proposed"].toInt(), 3);
+        QCOMPARE(result["rejected"].toInt(), 2);
+        const auto proposals = json({"inbox", "list"}).array();
+        QCOMPARE(proposals.size(), 3);
+        QString bodies;
+        for (auto value : proposals) {
+            auto p = value.toObject();
+            QCOMPARE(p["source_ref"].toString(), path);
+            QCOMPARE(p["fields"].toObject()["sensitivity"].toString(), "private");
+            bodies += p["fields"].toObject()["body"].toString();
+        }
+        QVERIFY(bodies.contains(QString::fromLatin1(uuid)));
+        QVERIFY(bodies.contains("Check labels."));
+        QVERIFY(bodies.contains("Keep this decision."));
+        QVERIFY(bodies.contains("updated_at=2026-12-01T09:04:00Z"));
+        QVERIFY(bodies.contains("rollout_summaries/summary.md"));
+        QVERIFY(!bodies.contains("rollout_path="));
+        QVERIFY(!bodies.contains("ab123456-1b2c34d56ef7abc8"));
+        QCOMPARE(json({"import", "--source", "codex", "--dry-run"}).object()["duplicates"].toInt(), 3);
+    }
+    void codexRolloutSuffix()
+    {
+        const auto path = env.value("CODEX_HOME") + "/memories/MEMORY.md";
+        const QByteArray thread = "01a9a8a7-2e4b-7c3a-8a87-98a61b4a5e23";
+        const QByteArray suffix = "2a78c87e-4d1a-4b5f-97f6-32fb45e22d81";
+        const QByteArray prefix = "- rollout_summaries/summary.md (cwd=/work, rollout_path=/Users/example/"
+                                  ".codex/sessions/2026/12/01/rollout-2026-12-01T09-03-42-";
+        const auto reference = prefix + thread + "_" + suffix +
+                               ".jsonl, updated_at=2026-12-01T09:04:00Z, thread_id=" + thread + ")\n";
+        const auto note = "## Session\n" + reference;
+        const auto mismatch = QByteArray(reference).replace("thread_id=" + thread, "thread_id=" + suffix);
+        const auto malformed = QByteArray(reference).replace(suffix, "invalid");
+        write(path, note + note + note + "## Wrong thread\n" + mismatch + "## Invalid suffix\n" +
+                        malformed + "## Credential\n" + reference + "password=veryLongValue123\n");
+        const auto preview = json({"import", "--source", "codex", "--dry-run"}).object();
+        QCOMPARE(preview["checked"].toInt(), 6);
+        QCOMPARE(preview["proposed"].toInt(), 1);
+        QCOMPARE(preview["duplicates"].toInt(), 2);
+        QCOMPARE(preview["rejected"].toInt(), 3);
+        QVERIFY(json({"inbox", "list"}).array().isEmpty());
+    }
+    void comparisonPreview()
+    {
+        const auto folder = env.value("CLAUDE_CONFIG_DIR") + "/projects/garden/memory/";
+        const auto file = env.value("CODEX_HOME") + "/memories/MEMORY.md";
+        write(file, "---\nname: Library hours\n---\nThe neighborhood library opens to the public at eight every morning.");
+        QCOMPARE(json({"import", "--source", "codex"}).object()["held_for_comparison"].toInt(), 0);
+        write(folder + "hours.md", "---\nname: Opening hours\n---\nThe neighborhood library opens to the public at nine every morning.");
+        QCOMPARE(json({"import","--source","claude","--dry-run"}).object()["held_for_comparison"].toInt(),1);
+        QCOMPARE(json({"reconcile","--dry-run"}).object()["pairs"].toInt(),0);
+        QCOMPARE(json({"import","--source","claude"}).object()["held_for_comparison"].toInt(),1);
+        auto report = json({"reconcile"}).object();
+        QCOMPARE(report["cross_provider"].toInt(),1);
+        QCOMPARE(report["held"].toInt(),2);
+        QVERIFY(!QJsonDocument(report).toJson().contains("library"));
+        call({"inbox","accept","--all"},4);
+        QCOMPARE(json({"inbox","list"}).array().size(),2);
     }
     void imports()
     {
@@ -220,6 +440,14 @@ class CliTest : public QObject
         for (int page = 0; page < 4; ++page) {
             env.insert("BRAIN_CAPTURE_PAGE", QString::number(page));
             env.insert("BRAIN_CAPTURE", tmp.filePath(QString::number(page) + ".png"));
+            call({"--smoke"}, 0, {}, true);
+            QVERIFY2(!error.contains("qrc:/"), error.constData());
+            QVERIFY(QFileInfo(env.value("BRAIN_CAPTURE")).size() > 2000);
+        }
+        env.insert("BRAIN_CAPTURE_MIN", "1");
+        for (int tab = 0; tab < 6; ++tab) {
+            env.insert("BRAIN_CAPTURE_TAB", QString::number(tab));
+            env.insert("BRAIN_CAPTURE", tmp.filePath("settings-" + QString::number(tab) + ".png"));
             call({"--smoke"}, 0, {}, true);
             QVERIFY2(!error.contains("qrc:/"), error.constData());
             QVERIFY(QFileInfo(env.value("BRAIN_CAPTURE")).size() > 2000);

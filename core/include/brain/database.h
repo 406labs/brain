@@ -122,6 +122,8 @@ public:
 
     // PRAGMA user_version of the open database.
     Result<int> schemaVersion();
+    // Changes made by other connections since the last observation.
+    Result<int> dataVersion();
 
     // PRAGMA integrity_check: Ok, or Error with what SQLite found. Reads the whole file.
     Outcome integrityCheck();

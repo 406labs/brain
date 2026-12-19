@@ -1,4 +1,6 @@
 add_library(brain-core STATIC
+    include/brain/documents.h
+    src/documents.cpp
     include/brain/area.h
     include/brain/backup.h
     include/brain/clock.h
@@ -8,6 +10,7 @@ add_library(brain-core STATIC
     include/brain/exporter.h
     include/brain/ids.h
     include/brain/paths.h
+    include/brain/privacy.h
     include/brain/proposalflags.h
     include/brain/result.h
     include/brain/scopes.h
@@ -27,7 +30,12 @@ add_library(brain-core STATIC
     src/migrations.cpp
     src/migrations_p.h
     src/paths.cpp
+    src/privacy.cpp
+    src/provider.cpp
+    include/brain/provider.h
     src/proposalflags.cpp
+    src/reconcile.cpp
+    include/brain/reconcile.h
     src/result.cpp
     src/scopes.cpp
     src/search.cpp
@@ -57,4 +65,4 @@ target_link_libraries(brain-core
 )
 
 brain_enable_warnings(brain-core)
-target_sources(brain-core PRIVATE src/imports.cpp)
+target_sources(brain-core PRIVATE src/imports.cpp src/learning.cpp src/refine.cpp)

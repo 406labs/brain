@@ -88,9 +88,20 @@ private slots:
     void diacritics_data();
     void diacritics();
     void stopwordOnlyQueries();
+    void naturalLanguageLookup();
+    void shortRefinements();
+    void focusedSearch();
+    void focusedRecall();
+    void recallSentences();
+    void implicitProjectNeedsVisibleEvidence();
+    void projectAndSubject();
+    void namedTool();
+    void importedProjects();
+    void scopedVectorSearch();
     void titleAndKeywordsOutweighTheBody();
     void theGate();
     void injectionIsStricterThanExplicit();
+    void closeParaphraseNeedsAgreement();
     void exactHitsPassTheGate();
     void rrfOrdering();
     void exactFirstOnTies();
@@ -265,13 +276,14 @@ void SearchTest::privateNeverAppearsWithoutPermission()
     r.includePrivate = true;
     QCOMPARE(idsOf(run(search, r)), QStringList({secret.id, open.id}));
 
-    // The same holds in Injection mode and for an identifier hit.
+    // Even a precise identifier and a scope with private access cannot authorize injection.
     const Memory tagged = add(QStringLiteral("Policy number HX-20931 for the health insurance."), QStringLiteral("health"));
     for (const SearchMode mode : {SearchMode::Explicit, SearchMode::Injection}) {
         SearchRequest byId = request(QStringLiteral("HX-20931"), mode);
         QVERIFY(run(search, byId).isEmpty());
         byId.includePrivate = true;
-        QCOMPARE(idsOf(run(search, byId)), QStringList{tagged.id});
+        const auto expected = mode == SearchMode::Explicit ? QStringList{tagged.id} : QStringList{};
+        QCOMPARE(idsOf(run(search, byId)), expected);
     }
 }
 
@@ -296,6 +308,11 @@ void SearchTest::sealedIsForTheWindowOnly()
     const QStringList ids = idsOf(run(search, r));
     QVERIFY(ids.contains(sealed.id));
     QVERIFY(!ids.contains(priv.id));
+    r.mode = SearchMode::Injection;
+    r.includePrivate = true;
+    const auto injected = idsOf(run(search, r));
+    QVERIFY(!injected.contains(sealed.id));
+    QVERIFY(!injected.contains(priv.id));
 }
 
 void SearchTest::outOfScopeNeverAppears()
@@ -774,6 +791,276 @@ void SearchTest::stopwordOnlyQueries()
     QCOMPARE(idsOf(run(search, request(QStringLiteral("¿qué hay en la mesa?"), SearchMode::Injection))), QStringList{spanish.id});
 }
 
+void SearchTest::naturalLanguageLookup()
+{
+    add("Use nettop to track VPN traffic.");
+    add("Grant access to the calendar.");
+    const auto device = add("Connect the phone over USB.", "general", "Samsung");
+    const auto debug = add("Enable adb first.");
+    const auto model = add("Spare device", "general", "Hardware", "FE23");
+    const auto hits = find("adb access to samsung phone fe23");
+    QCOMPARE(hits.size(), 3);
+    for (const auto &hit : hits) {
+        if (hit.id == device.id)
+            QCOMPARE(hit.evidence.matchedTerms, QStringList({"samsung", "phone"}));
+        else if (hit.id == debug.id)
+            QCOMPARE(hit.evidence.matchedTerms, QStringList{"adb"});
+        else {
+            QCOMPARE(hit.id, model.id);
+            QCOMPARE(hit.evidence.matchedTerms, QStringList{"fe23"});
+        }
+    }
+    QCOMPARE(findIds("how to connect"), QStringList{device.id});
+    add("Revisa la caja de herramientas.");
+    const auto phone = add("Configuración del teléfono.");
+    QCOMPARE(findIds("¿qué hay en el telefono?"), QStringList{phone.id});
+}
+
+void SearchTest::focusedSearch()
+{
+    const auto match = add("The CLI can edit notes.", "general", "Brain direction");
+    add("Brain layout");
+    add("PIVN-901 is an unrelated ticket");
+    add("PIVN-9001 is a different ticket");
+    const auto ticket = add("PIVN-900 is a release ticket");
+    add("Continue processing the weekly report on Friday.");
+    Search search(t->db, t->clock);
+    auto tuning = search.tuning();
+    tuning.focused = true;
+    search.setTuning(tuning);
+    auto lookup = [&](QString query) { return idsOf(run(search, request(query))); };
+    QCOMPARE(lookup("brain cli usage"), QStringList{match.id});
+    QCOMPARE(lookup("PIVN-900"), QStringList{ticket.id});
+    QVERIFY(lookup("continue").isEmpty());
+    QVERIFY(lookup("weekly sailing lessons").isEmpty());
+    QVERIFY(lookup("brain MRI appointment").isEmpty());
+    QVERIFY(lookup("Friday jazz rehearsal").isEmpty());
+    add("Orchard layout");
+    QVERIFY(lookup("orchard cli usage").isEmpty());
+    const auto neighbor = add("Galaxy photo album");
+    FakeEmbedder embedder;
+    embedder.fallback = std::vector<float>{1, 0};
+    VERIFY_OK(t->store->putEmbedding(neighbor.id, embedder.model, neighbor.contentHash, {1, 0}));
+    search.setEmbedder(&embedder);
+    QVERIFY(lookup("Galaxy USB adapter").isEmpty());
+    QCOMPARE(lookup("fotos espaciales"), QStringList{neighbor.id});
+}
+
+void SearchTest::focusedRecall()
+{
+    const auto target = add("Release 2 restored window size and position.", "project/orchard", "Stable version");
+    const auto neighbour = add("Keep the window open.", "project/orchard", "Window settings");
+    FakeEmbedder embedder;
+    embedder.fallback = std::vector<float>{1, 0};
+    VERIFY_OK(t->store->putEmbedding(target.id, embedder.model, target.contentHash, {.6f, .8f}));
+    VERIFY_OK(t->store->putEmbedding(neighbour.id, embedder.model, neighbour.contentHash, {1, 0}));
+    Search search(t->db, t->clock);
+    search.setEmbedder(&embedder);
+    auto tuning = search.tuning();
+    tuning.focused = true;
+    tuning.bm25Threshold.injection = 0;
+    tuning.cosineThreshold.injection = .85;
+    tuning.semanticWindow = .04;
+    tuning.rrfK = 5;
+    search.setTuning(tuning);
+    auto q = request("Which version restored window size and position?", SearchMode::Injection);
+    q.scope.folder.repoName = "orchard";
+    QCOMPARE(idsOf(run(search, q)), QStringList{target.id});
+    q.mode = SearchMode::Explicit;
+    QVERIFY(idsOf(run(search, q)).contains(neighbour.id));
+    search.setEmbedder(nullptr);
+    const auto stack = add("Retarget the stacked PR before merging.", "project/orchard");
+    q.mode = SearchMode::Injection;
+    q.query = "Why did my dependent pull request close?";
+    QCOMPARE(idsOf(run(search, q)), QStringList{stack.id});
+    addFiller(25);
+    const auto policy = add("Review all deployment requests.", "project/orchard", "Production deployment requests");
+    add("The process applies to production and deployment tooling.", "project/orchard", "Old notes");
+    q.query = "How do I handle production deployment requests?";
+    QCOMPARE(idsOf(run(search, q)), QStringList{policy.id});
+}
+
+void SearchTest::recallSentences()
+{
+    const auto names = QStringLiteral("Two VMs run our tests, Blue and Green.");
+    const auto trigger = QStringLiteral("A v1.2.3 tag starts the publishing job.");
+    const auto filler = QStringLiteral("Always check with the team before launching a new build. ").repeated(5);
+    add(names + " " + filler + "Test the other VMs in a separate folder.", "general", "Test environments");
+    add(filler + trigger + " The APK also works locally. " + filler, "general", "Build system");
+    addFiller(20);
+    Search search(t->db, t->clock);
+    auto tuning = search.tuning();
+    tuning.focused = true;
+    tuning.bm25Threshold.injection = 0;
+    search.setTuning(tuning);
+    auto excerpt = [&](const QString &prompt) {
+        return run(search, request(prompt, SearchMode::Injection)).value(0).snippet;
+    };
+    QCOMPARE(excerpt("Which VMs run our tests?"), names);
+    QCOMPARE(excerpt("How do I trigger the APK publishing job?"), trigger);
+}
+
+void SearchTest::shortRefinements()
+{
+    const auto both = add("The CLI can edit notes.", "general", "Brain app direction");
+    add("Brain main view");
+    add("Brain feature ideas");
+    const auto other = add("Use the GitHub CLI for issues", "prefs");
+    const auto unrelated = add("A high vector score alone");
+    QCOMPARE(find("brain").size(), 3);
+    QCOMPARE(findIds("brain cli"), QStringList{both.id});
+    QCOMPARE(findIds("CLI brain"), QStringList{both.id});
+
+    FakeEmbedder embedder;
+    embedder.fallback = std::vector<float>{1, 0};
+    for (const auto &m : {other, unrelated})
+        VERIFY_OK(t->store->putEmbedding(m.id, embedder.model, m.contentHash, {1, 0}));
+    Search search(t->db, t->clock);
+    search.setEmbedder(&embedder);
+    auto tuning = search.tuning();
+    tuning.candidateLimit = 1;
+    tuning.bm25Threshold.injection = 0;
+    search.setTuning(tuning);
+    for (auto mode : {SearchMode::Explicit, SearchMode::Injection}) {
+        const auto hits = run(search, request("brain cli", mode));
+        QCOMPARE(idsOf(hits), QStringList{both.id});
+        if (mode == SearchMode::Explicit)
+            QCOMPARE(hits.first().evidence.matchedTerms, QStringList({"brain", "cli"}));
+    }
+
+    const auto winter = add("Mountain train route", "travel", "Winter journey");
+    add("Winter timetable", "travel");
+    add("Train delay alerts", "travel");
+    QCOMPARE(findIds("winter train"), QStringList{winter.id});
+    QCOMPARE(findIds("winter train route"), QStringList{winter.id});
+    add("Winter train fares", "travel", {}, {}, Sensitivity::Private);
+    QVERIFY(findIds("winter fares").contains(winter.id));
+}
+
+void SearchTest::implicitProjectNeedsVisibleEvidence()
+{
+    const auto general = add("Spring planting calendar", "general");
+    add("Seasonal guide", "project/spring", {}, {}, Sensitivity::Private);
+    FakeEmbedder embedder;
+    Search search(t->db, t->clock);
+    search.setEmbedder(&embedder);
+    auto r = request("planting in spring");
+    QCOMPARE(idsOf(run(search, r)), QStringList{general.id});
+    QCOMPARE(embedder.lastText, r.query);
+    r.includePrivate = true;
+    QVERIFY(run(search, r).isEmpty());
+    QCOMPARE(embedder.lastText, "planting");
+    r.scope = scopeOf({"general"});
+    QCOMPARE(idsOf(run(search, r)), QStringList{general.id});
+    QCOMPARE(embedder.lastText, r.query);
+}
+
+void SearchTest::projectAndSubject()
+{
+    const auto player = add("Use gh pr merge here.", "project/player/releases");
+    auto fields = draft("Always use the GitHub CLI for repository operations.", "prefs");
+    fields.kind = Kind::Preference;
+    const auto pref = t->store->create(fields, theUser());
+    VERIFY_OK(pref);
+    const auto other = add("gh cli usage on Player repo", "project/player-tools");
+    add("CLI usage and flags for another tool.", "project/player");
+    add("Player repository layout", "project/player");
+    add("Usage data for the week.");
+    auto ids = findIds("gh cli usage");
+    ids.sort();
+    auto expected = QStringList{player.id, pref->id, other.id};
+    expected.sort();
+    QCOMPARE(ids, expected);
+    expected.removeAll(other.id);
+    for (const auto &query : {"gh cli usage on player repo", "GitHub CLI in the Player repository",
+                              "gh cli usage for 406labs/player project", "repo:player gh cli usage",
+                              "uso de gh cli en el proyecto Player", "gh cli usage in player", "gh cli usage on Player?",
+                              "gh cli usage for 406labs/player", "uso de gh cli en Player", "player gh cli usage"}) {
+        ids = findIds(query);
+        ids.sort();
+        QCOMPARE(ids, expected);
+    }
+    QCOMPARE(findIds("gh cli usage on unknown repo"), QStringList{pref->id});
+    Search search(t->db, t->clock);
+    auto r = request("gh cli usage on player repo");
+    r.areaFilter = "project";
+    QCOMPARE(idsOf(run(search, r)), QStringList{player.id});
+    r.scope = scopeOf({"project"}, {"project/player"});
+    QVERIFY(run(search, r).isEmpty());
+    QVERIFY(findIds("gh cli usage in this repo").contains(other.id));
+}
+
+void SearchTest::namedTool()
+{
+    const auto local = add("aws s3 sync copies the assets", "project/shop");
+    const auto other = add("AWS CLI usage for deployments", "project/docs");
+    add("Check CLI usage for the build script", "project/shop");
+    add("Old commands for flaws", "project/shop");
+    QCOMPARE(findIds("aws CLI usage").size(), 2);
+    QCOMPARE(findIds("AWS cli commands on shop repo"), QStringList{local.id});
+    QCOMPARE(findIds("aws cli examples repo:docs"), QStringList{other.id});
+    QCOMPARE(findIds("cli").size(), 2);
+    const auto named = add("Command for synchronizing assets", "project/local");
+    QCOMPARE(findIds("assets repo:local"), QStringList{named.id});
+}
+
+void SearchTest::importedProjects()
+{
+    auto imported = [&](QString area, QString agent, QString ref, QString body) {
+        auto p = t->store->propose(addRequest(body, area), Actor::forImport(ref, agent));
+        VERIFY_OK(p);
+        VERIFY_OK(t->store->accept(p->id, theUser()));
+    };
+    imported("general", "claude", "/projects/player/memory/test.md", "Shortcut for navigating chapters.");
+    imported("general", "claude", "/projects/reader/memory/test.md", "Shortcut for navigating books.");
+    imported("project/player-fullscreen-resume-history", "codex", "task", "Shortcut in fullscreen.");
+    imported("project/player-tools", "codex", "task", "Shortcut in a sibling project.");
+    imported("project/player-tools-build-settings", "codex", "task", "Shortcut in a related tool.");
+    add("Known tool", "project/player-tools");
+    auto r = request("shortcut in the player project");
+    r.includePrivate = true;
+    Search search(t->db, t->clock);
+    const auto hits = run(search, r);
+    QCOMPARE(hits.size(), 2);
+    r.query = "shortcut in player";
+    QCOMPARE(idsOf(run(search, r)), idsOf(hits));
+    for (const auto &hit : hits)
+        QVERIFY(hit.snippet.contains("chapters") || hit.snippet.contains("fullscreen"));
+}
+
+void SearchTest::scopedVectorSearch()
+{
+    FakeEmbedder embedder;
+    embedder.fallback = std::vector<float>{1, 0};
+    Search search(t->db, t->clock);
+    search.setEmbedder(&embedder);
+    auto tuning = search.tuning();
+    tuning.candidateLimit = 1;
+    search.setTuning(tuning);
+    const auto visible = add("Bring back subtitles", "project/media-player");
+    VERIFY_OK(t->store->putEmbedding(visible.id, embedder.model, visible.contentHash, {0.8f, 0.6f}));
+    for (const auto &m : {add("Restore captions", "project/reader"),
+                          add("Old settings", "project/media-player", {}, {}, Sensitivity::Private),
+                          add("Account details", "project/media-player", {}, {}, Sensitivity::Sealed),
+                          add("Caption prefs", "prefs", {}, {}, Sensitivity::Private)}) {
+        VERIFY_OK(t->store->putEmbedding(m.id, embedder.model, m.contentHash, {1, 0}));
+    }
+    for (auto mode : {SearchMode::Explicit, SearchMode::Injection}) {
+        auto r = request("restore captions on media-player repo", mode);
+        QCOMPARE(idsOf(run(search, r)), QStringList{visible.id});
+        QCOMPARE(embedder.lastText, "restore captions");
+        r.query = "restore captions in media-player";
+        QCOMPARE(idsOf(run(search, r)), QStringList{visible.id});
+        QCOMPARE(embedder.lastText, "restore captions");
+        r.query = "gh cli usage on media-player repo";
+        QVERIFY(run(search, r).isEmpty());
+        r.query = "restore captions project:media-player";
+        r.scope = scopeOf({"project/reader", "prefs"});
+        r.includePrivate = true;
+        QVERIFY(run(search, r).isEmpty());
+    }
+}
+
 void SearchTest::titleAndKeywordsOutweighTheBody()
 {
     // The same word once in each; the rest of the text has the same length.
@@ -801,7 +1088,8 @@ void SearchTest::theGate()
     SearchTuning tuning;
     tuning.candidateLimit = 100;
     search.setTuning(tuning);
-    SearchRequest r = request(QStringLiteral("quetzal common"));
+    // Keep both groups eligible so this test isolates the raw score gate.
+    SearchRequest r = request(QStringLiteral("quetzal or common"));
     r.limit = 100;
 
     // Explicit, default thresholds: every keyword match is eligible, best first.
@@ -834,6 +1122,31 @@ void SearchTest::theGate()
     search.setTuning(tuning);
     r.limit = 10;
     QCOMPARE(run(search, r).size(), 1);
+}
+
+void SearchTest::closeParaphraseNeedsAgreement()
+{
+    const auto best = add("The shed has violet lanterns.", "general", "Orchard");
+    const auto incidental = add("Notes about the lake and a long walk past violet lanterns.", "general", "Trail");
+    addFiller(10);
+    FakeEmbedder embedder;
+    embedder.fallback = std::vector<float>{1.f, 0.f};
+    VERIFY_OK(t->store->putEmbedding(best.id, embedder.model, best.contentHash, {.83f, .5578f}));
+    VERIFY_OK(t->store->putEmbedding(incidental.id, embedder.model, incidental.contentHash, {.82f, .5724f}));
+    Search search(t->db, t->clock);
+    search.setEmbedder(&embedder);
+    SearchTuning tuning;
+    tuning.focused = true;
+    tuning.requireTwoKeywords = true;
+    tuning.cosineThreshold.injection = .85;
+    tuning.semanticWindow = .04;
+    tuning.bm25Threshold.injection = 0;
+    search.setTuning(tuning);
+    auto query = request("Find the violet lanterns", SearchMode::Injection);
+    QCOMPARE(idsOf(run(search, query)), QStringList{best.id});
+    // Both candidates are close, but the two retrievers now disagree on the winner.
+    VERIFY_OK(t->store->putEmbedding(incidental.id, embedder.model, incidental.contentHash, {.84f, .5426f}));
+    QVERIFY(run(search, query).isEmpty());
 }
 
 void SearchTest::injectionIsStricterThanExplicit()

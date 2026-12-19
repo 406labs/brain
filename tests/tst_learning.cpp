@@ -1,0 +1,1476 @@
+#include "learner.h"
+#include "recall.h"
+#include "testsupport.h"
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QLockFile>
+#include <QProcess>
+#include <brain/imports.h>
+#include <brain/documents.h>
+#include <brain/privacy.h>
+#include <brain/search.h>
+#include <brain/scopes.h>
+using namespace brain;
+
+class LearningTest : public QObject
+{
+    Q_OBJECT
+    const QString preference = "I prefer to review saved changes together at the end of each week.";
+    QJsonObject payload(QString turn = "one")
+    {
+        return {{"session_id", "abc"},
+                {"turn_id", turn},
+                {"cwd", "/dev/player"},
+                {"prompt", preference},
+                {"last_assistant_message", "Understood. I will keep that in mind."}};
+    }
+    QJsonObject note(QString body, bool sensitive = false)
+    {
+        return {{"title", body.left(30)},
+                {"kind", "preference"},
+                {"body", body},
+                {"review", false},
+                {"sensitive", sensitive}};
+    }
+    void pair(Learning &l, QJsonObject p, qint64 now = 100)
+    {
+        VERIFY_OK(l.capture(p, false, now));
+        VERIFY_OK(l.capture(p, true, now + 10));
+    }
+    QByteArray hook(TestStore &f, const QString &agent, const QString &op, const QJsonObject &turn)
+    {
+        QProcess p;
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("CODEX_HOME", f.env.root() + "/codex");
+        env.insert("CLAUDE_CONFIG_DIR", f.env.root() + "/claude");
+        env.remove("BRAIN_EXTRACTING");
+        p.setProcessEnvironment(env);
+        p.start(CLI_PATH, {"hook", op, "--agent", agent});
+        if (p.waitForStarted()) {
+            p.write(QJsonDocument(turn).toJson());
+            p.closeWriteChannel();
+            if (p.waitForFinished(3000) && p.exitCode() == 0 && p.exitStatus() == QProcess::NormalExit)
+                return p.readAllStandardOutput();
+        }
+        QTest::qFail("Hook failed", __FILE__, __LINE__);
+        return {};
+    }
+  private slots:
+    void automationControls()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            QVERIFY(f.opened);
+            Learning learner(f.db, spec.id);
+            const auto now = QDateTime::currentSecsSinceEpoch();
+            QVERIFY(learner.recallConfigured());
+            QVERIFY(!learner.enabled());
+            VERIFY_OK(learner.configure("enable"));
+            VERIFY_OK(learner.configure("auto-on"));
+            QCOMPARE(learner.status(now)["save_policy"].toString(), "auto");
+            VERIFY_OK(learner.configure("routine"));
+            VERIFY_OK(learner.configure("review"));
+            VERIFY_OK(learner.configure("review"));
+            QCOMPARE(learner.status(now)["save_policy"].toString(), "review");
+            VERIFY_OK(Learning(f.db, spec.id).configure("auto-on"));
+            QCOMPARE(learner.status(now)["save_policy"].toString(), "routine");
+
+            auto saved = f.store->create(draft("ORCH-4132 vineyard schedule", "general"), theUser());
+            VERIFY_OK(saved);
+            auto turn = payload();
+            turn[spec.turnField] = "one";
+            turn["cwd"] = f.env.root();
+            turn["prompt"] = "ORCH-4132 vineyard schedule";
+            VERIFY_OK(learner.configure("recall-off"));
+            for (QString op : {"session-start", "prompt", "stop"})
+                QVERIFY(hook(f, spec.id, op, turn).isEmpty());
+            QCOMPARE(learner.status(now)["queued"].toInt(), 1);
+
+            VERIFY_OK(learner.configure("recall-on"));
+            VERIFY_OK(Learning::setBrainPaused(f.db, true));
+            QVERIFY(!learner.enabled());
+            turn["session_id"] = "during";
+            for (QString op : {"session-start", "prompt", "stop"})
+                QVERIFY(hook(f, spec.id, op, turn).isEmpty());
+            int calls = 0;
+            Extractor provider{[&] { ++calls; return Allowance{}; },
+                               [&](const QJsonArray &) { ++calls; return QJsonObject{}; }, spec.id};
+            VERIFY_OK(learner.process(provider, now + 700));
+            QCOMPARE(calls, 0);
+            QCOMPARE(learner.status(now)["queued"].toInt(), 1);
+            VERIFY_OK(Learning::setBrainPaused(f.db, false));
+            QVERIFY(learner.enabled());
+            provider.extract = [&](const QJsonArray &) {
+                ++calls;
+                (void)Learning::setBrainPaused(f.db, true);
+                return QJsonObject{{"memories", QJsonArray{note(preference)}}};
+            };
+            VERIFY_OK(learner.process(provider, now + 701));
+            QCOMPARE(calls, 2); // No further account check after the pause.
+            QVERIFY(Learning::brainPaused(f.db));
+            QCOMPARE(learner.status(now)["queued"].toInt(), 1);
+            QCOMPARE(learner.status(now)["pending"].toInt(), 0);
+            QCOMPARE(learner.status(now)["saved"].toInt(), 0);
+            VERIFY_OK(Learning::setBrainPaused(f.db, false));
+            provider.extract = [](const QJsonArray &) {
+                return QJsonObject{{"memories", QJsonArray{}}};
+            };
+            VERIFY_OK(learner.process(provider, now + 702));
+            QCOMPARE(learner.status(now)["queued"].toInt(), 0);
+            VERIFY_OK(learner.configure("pause"));
+            QVERIFY(hook(f, spec.id, "prompt", turn).contains(saved->id.toUtf8()));
+            QVERIFY(hook(f, spec.id, "stop", turn).isEmpty());
+            QCOMPARE(learner.status(now)["queued"].toInt(), 0);
+        }
+    }
+
+    void liveRecall()
+    {
+        TestStore f;
+        auto m = f.store->create(draft("PIVN-899 verification steps", "general"), theUser());
+        VERIFY_OK(m);
+        QStringList hits;
+        QString who;
+        QObject listener;
+        bool delivery = false;
+        listenForRecall(&listener, [&](QString agent, QStringList ids, bool automatic) {
+            delivery = automatic;
+            who = agent;
+            hits.append(ids);
+        });
+        auto turn = payload();
+        turn["cwd"] = f.env.root();
+        turn["prompt"] = "PIVN-899";
+        QVERIFY(hook(f, "codex", "prompt", turn).contains(m->id.toUtf8()));
+        QTRY_COMPARE(hits, QStringList{m->id});
+        QCOMPARE(who, "codex");
+        QVERIFY(delivery);
+        QVERIFY(hook(f, "codex", "prompt", turn).isEmpty());
+        QTest::qWait(50);
+        QCOMPARE(hits.size(), 1);
+        for (QString command : {"get", "search"}) {
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.insert("BRAIN_AGENT", "claude");
+            env.insert("CODEX_HOME", f.env.root() + "/codex");
+            env.insert("CLAUDE_CONFIG_DIR", f.env.root() + "/claude");
+            QProcess cli;
+            cli.setProcessEnvironment(env);
+            cli.start(CLI_PATH, {command, command == "get" ? m->id : QString("PIVN-899"), "--cwd", f.env.root()});
+            QVERIFY(cli.waitForFinished(3000));
+            QCOMPARE(cli.exitCode(), 0);
+            QTRY_COMPARE(hits.size(), command == "get" ? 2 : 3);
+            QCOMPARE(hits.last(), m->id);
+            QCOMPARE(who, "claude");
+            QVERIFY(!delivery);
+        }
+    }
+    void fileNotesNeverInjected()
+    {
+        TestStore f;
+        auto fields = draft("DOC-8322 contains my filing information.", "prefs");
+        fields.sensitivity = Sensitivity::Normal;
+        Document file;
+        file.name = "record.txt";
+        file.bytes = "file contents";
+        file.digest = "fixture";
+        auto saved = Documents(f.db).save("", 0, fields, {}, {file});
+        VERIFY_OK(saved);
+        QCOMPARE(saved->sensitivity, Sensitivity::Normal);
+        auto turn = payload();
+        turn["cwd"] = f.env.root();
+        turn["prompt"] = "DOC-8322";
+        for (const auto &spec : providers()) {
+            QVERIFY(!hook(f, spec.id, "session-start", turn).contains(saved->id.toUtf8()));
+            QVERIFY(hook(f, spec.id, "prompt", turn).isEmpty());
+        }
+        SearchRequest request;
+        request.scope = ScopeDecision::everything();
+        request.query = "DOC-8322";
+        QCOMPARE(Search(f.db).run(request)->size(), 1);
+        request.mode = SearchMode::Injection;
+        request.includePrivate = request.includeSealed = true;
+        QCOMPARE(Search(f.db).run(request)->size(), 0);
+    }
+    void weakPromptEvidence()
+    {
+        TestStore f;
+        const auto root = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(root + "/.git"));
+        auto noise = f.store->create(draft("The CLI uses a separate API for ORCH-1222.", "project/orchard"), theUser());
+        VERIFY_OK(noise);
+        auto match = f.store->create(draft("ORCH-122 release verification.", "project/orchard"), theUser());
+        VERIFY_OK(match);
+        auto turn = payload();
+        turn["cwd"] = root;
+        for (const auto &spec : providers()) {
+            turn["prompt"] = "Debug a CLI timeout";
+            QVERIFY(hook(f, spec.id, "prompt", turn).isEmpty());
+            turn["session_id"] = "ticket";
+            turn["prompt"] = "look up ORCH-122";
+            const auto context = hook(f, spec.id, "prompt", turn);
+            QVERIFY(context.contains(match->id.toUtf8()));
+            QVERIFY(!context.contains(noise->id.toUtf8()));
+        }
+    }
+    void projectPromptRecall()
+    {
+        TestStore f;
+        ScopeRule rule;
+        rule.pattern = QDir(f.env.root()).canonicalPath();
+        rule.areasAllowed = {"project", "prefs"};
+        VERIFY_OK(Scopes(f.db).addRule(rule, theUser()));
+        const auto local = f.store->create(draft("Use gh CLI for pull requests", "project/player"), theUser());
+        const auto other = f.store->create(draft("Player gh cli usage in examples", "project/reader"), theUser());
+        const auto unrelated = f.store->create(draft("Player CLI usage statistics", "project/player"), theUser());
+        VERIFY_OK(local);
+        VERIFY_OK(other);
+        VERIFY_OK(unrelated);
+        for (int i = 0; i < 20; ++i)
+            VERIFY_OK(f.store->create(draft("Garden notes " + QString::number(i), "prefs"), theUser()));
+        auto turn = payload();
+        turn["cwd"] = f.env.root();
+        for (const auto &agent : {"codex", "claude"}) {
+            for (const auto &query : {"gh cli usage on player repo", "gh cli usage in player"}) {
+                turn["prompt"] = query;
+                turn["session_id"] = QString("search-%1-%2").arg(agent).arg(turn["prompt"].toString().size());
+                const auto out = hook(f, agent, "prompt", turn);
+                QVERIFY(out.contains(local->id.toUtf8()));
+                QVERIFY(!out.contains(other->id.toUtf8()));
+                QVERIFY(!out.contains(unrelated->id.toUtf8()));
+            }
+        }
+    }
+    void sessionRelevance()
+    {
+        TestStore f;
+        const auto folder = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(folder + "/.git"));
+        QVERIFY(QDir().mkpath(folder + "/src"));
+        for (int i = 0; i < 35; ++i)
+            VERIFY_OK(f.store->create(draft("Generic guidance " + QString::number(i), "prefs"), theUser()));
+        auto fields = draft("Orchard editor defaults", "prefs");
+        fields.kind = Kind::Preference;
+        VERIFY_OK(f.store->create(fields, theUser()));
+        fields.body = "Claude formatting style";
+        VERIFY_OK(f.store->create(fields, theUser()));
+        fields.sensitivity = Sensitivity::Private;
+        fields.body = "Orchard Claude private details";
+        VERIFY_OK(f.store->create(fields, theUser()));
+        auto turn = payload();
+        turn["cwd"] = folder + "/src";
+        auto result = hook(f, "claude", "session-start", turn);
+        QVERIFY(result.contains("Orchard editor"));
+        QVERIFY(result.indexOf("Claude formatting") > result.indexOf("Orchard editor"));
+        QVERIFY(!result.contains("private details"));
+        QVERIFY(!hook(f, "claude", "session-start", turn).contains("Orchard editor"));
+    }
+    void followUpRecall()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            VERIFY_OK(f.store->create(draft("PIVN-899 verification steps", "general"), theUser()));
+            auto hidden = draft("PIVN-899 private steps", "general");
+            hidden.sensitivity = Sensitivity::Private;
+            VERIFY_OK(f.store->create(hidden, theUser()));
+            auto turn = payload();
+            turn["cwd"] = f.env.root();
+            turn["prompt"] = "Where should we start?";
+            turn["last_assistant_message"] = "I suggest starting with PIVN-899.";
+            turn[spec.turnField] = "a";
+            for (const QString scenario : {"fresh", "moved", "compact", "paused", "unpaired",
+                                           "secret", "ticket", "spanish", "question", "normal",
+                                           "go", "go ahead", "Can you fix it?", "What time is it?",
+                                           "What time is it in Madrid?", "Is it raining outside?"}) {
+                turn["session_id"] = QString(scenario).replace(' ', '-').remove('?');
+                QVERIFY(!hook(f, spec.id, "prompt", turn).contains("verification"));
+                if (scenario != "unpaired")
+                    hook(f, spec.id, "stop", turn);
+                auto next = turn;
+                next[spec.turnField] = "b";
+                next["prompt"] = scenario == "fresh" ? "Find my passport" : "Yes, do that";
+                if (scenario == "secret")
+                    next["prompt"] = "do that password=veryLongValue123";
+                if (scenario == "ticket")
+                    next["prompt"] = "do that for PIVN-985";
+                if (scenario == "spanish")
+                    next["prompt"] = "sí, hazlo";
+                if (scenario == "question")
+                    next["prompt"] = "and did you get all 33?";
+                if (scenario.startsWith("go") || scenario.endsWith('?'))
+                    next["prompt"] = scenario;
+                if (scenario == "moved")
+                    next["cwd"] = f.env.root() + "/elsewhere";
+                if (scenario == "compact")
+                    hook(f, spec.id, "compact", turn);
+                if (scenario == "paused")
+                    VERIFY_OK(learner.configure("pause"));
+                auto out = hook(f, spec.id, "prompt", next);
+                if (scenario == "paused")
+                    VERIFY_OK(learner.configure("resume"));
+                const bool expected = scenario == "normal" || scenario == "question" || scenario == "spanish" ||
+                                      scenario.startsWith("go") || scenario == "Can you fix it?";
+                QVERIFY2(out.contains("verification") == expected, qPrintable(scenario));
+                QVERIFY(!out.contains("private steps"));
+                QVERIFY(!out.contains("suggest starting"));
+            }
+            auto now = QDateTime::currentSecsSinceEpoch();
+            QVERIFY(learner.recallContext("normal", "a", now).contains("PIVN-899"));
+            QVERIFY(learner.recallContext("normal", "a", now + 601).isEmpty());
+            QVERIFY(learner.recallContext("unpaired", "a", now).isEmpty());
+            for (const auto &other : providers()) {
+                if (other.id == spec.id)
+                    continue;
+                Learning separate(f.db, other.id);
+                VERIFY_OK(separate.configure("enable"));
+                QVERIFY(separate.recallContext("normal", "a", now).isEmpty());
+            }
+            QDir dir(f.env.paths().cacheDir());
+            for (const auto &entry : dir.entryList({"*.json"}, QDir::Files)) {
+                QFile file(dir.filePath(entry));
+                QVERIFY(file.open(QIODevice::ReadOnly));
+                const auto bytes = file.readAll();
+                QVERIFY(!bytes.contains("PIVN-899") && !bytes.contains("Where should"));
+            }
+        }
+    }
+    void claudeResponse()
+    {
+        QByteArray result =
+            R"({"type":"result","subtype":"success","is_error":false,"stop_reason":"tool_use","structured_output":{"memories":[]},"usage":{"input_tokens":10,"cache_read_input_tokens":6,"cache_creation_input_tokens":4,"output_tokens":9}})";
+        auto response = claudeResult("[{\"type\":\"system\"}," + result + "]");
+        QCOMPARE(response, claudeResult(result));
+        QVERIFY(response["memories"].isArray());
+        QCOMPARE(response["_usage"].toObject()["input_tokens"].toInt(), 20);
+        QCOMPARE(response["_usage"].toObject()["cached_input_tokens"].toInt(), 6);
+        QVERIFY(claudeResult("[" + result + ",{\"type\":\"result\",\"is_error\":true}]").isEmpty());
+        auto suggestions = QByteArray(result).replace("memories", "suggestions");
+        QVERIFY(claudeResult(suggestions, true)["memories"].isArray());
+        QVERIFY(claudeResult(suggestions).isEmpty());
+        QVERIFY(claudeResult(result, true).isEmpty());
+        QVERIFY(claudeResult(result.replace("structured_output", "result")).isEmpty());
+    }
+    void unknownProvider()
+    {
+        TestStore f;
+        Learning future(f.db, "future");
+        QVERIFY(!future.configure("enable"));
+        QVERIFY(!future.enabled());
+        QVERIFY(!future.capture(payload(), false, 100));
+        QVERIFY(!future.setLimits({{"daily", 1}}));
+        QVERIFY(future.status(100).isEmpty());
+        QVERIFY(!Learning(f.db).enabled());
+    }
+    void independentLearning()
+    {
+        TestStore f;
+        Learning codex(f.db), claude(f.db, "claude");
+        VERIFY_OK(codex.configure("enable"));
+        auto turn = payload();
+        turn["prompt_id"] = "one";
+        pair(codex, turn);
+        turn["last_assistant_message"] = "Claude confirmation.";
+        pair(claude, turn);
+        QCOMPARE(claude.status(110)["queued"].toInt(), 0);
+        VERIFY_OK(claude.configure("enable"));
+        VERIFY_OK(claude.configure("routine"));
+        pair(claude, turn);
+        QCOMPARE(claude.status(110)["queued"].toInt(), 1);
+        QCOMPARE(codex.status(110)["save_policy"].toString(), "review");
+        QVERIFY(!claude.status(110)["limits"].toObject()["weekly_runs_enabled"].toBool());
+        QVERIFY(!claude.setLimits({{"weekly", 2}}));
+        QVERIFY(!codex.setLimits({{"weekly_runs", 2}}));
+        VERIFY_OK(claude.setLimits({{"weekly_runs", 2}}));
+        int calls = 0;
+        QJsonArray seen;
+        Extractor worker{[] { return Allowance{}; },
+                         [&](QJsonArray input) {
+                             seen = input;
+                             if (++calls == 1)
+                                 return QJsonObject{};
+                             auto item = note(preference);
+                             item["change"] = false;
+                             return QJsonObject{
+                                 {"memories", QJsonArray{item}},
+                                 {"_usage", QJsonObject{{"input_tokens", 18}, {"output_tokens", 3}}}};
+                         },
+                         "claude"};
+        QVERIFY(!codex.process(worker, 710));
+        VERIFY_OK(claude.process(worker, 709));
+        QCOMPARE(calls, 0);
+        VERIFY_OK(claude.process(worker, 710));
+        QCOMPARE(calls, 1);
+        QCOMPARE(seen.size(), 1);
+        QCOMPARE(seen.first().toObject()["reply"], turn["last_assistant_message"]);
+        auto state = claude.status(711);
+        QCOMPARE(state["queued"].toInt(), 1);
+        QVERIFY(state["after"].toInteger() > 711);
+        VERIFY_OK(claude.process(worker, state["after"].toInteger()));
+        state = claude.status(2600);
+        QCOMPARE(state["queued"].toInt(), 0);
+        QCOMPARE(state["tokens"].toInt(), 21);
+        QCOMPARE(state["saved"].toInt(), 1);
+        QCOMPARE(state["runs"].toInt(), 2);
+        QCOMPARE(codex.status(2600)["runs"].toInt(), 0);
+        QCOMPARE(codex.status(2600)["queued"].toInt(), 1);
+        auto source = f.db.prepare("SELECT source FROM import_batches");
+        QVERIFY(source.next());
+        QCOMPARE(source.text(0), "claude");
+        source.reset();
+        VERIFY_OK(undoImport(f.db, state["history"].toArray().first().toObject()["batch"].toString()));
+        turn["prompt_id"] = "two";
+        turn["prompt"] = "I prefer to see the total number of completed jobs every day.";
+        pair(claude, turn, 2700);
+        VERIFY_OK(claude.process(worker, 3320));
+        QCOMPARE(calls, 2);
+        QCOMPARE(claude.status(3320)["after"].toInteger(), 710 + 7 * 86400);
+        VERIFY_OK(claude.configure("pause"));
+        QVERIFY(codex.enabled());
+        VERIFY_OK(codex.process({[] { return Allowance{}; },
+                                 [&](QJsonArray input) {
+                                     seen = input;
+                                     return QJsonObject{{"memories", QJsonArray{}}};
+                                 }},
+                                3330));
+        QCOMPARE(seen.first().toObject()["reply"], payload()["last_assistant_message"]);
+        QCOMPARE(codex.status(3331)["queued"].toInt(), 0);
+        QCOMPARE(claude.status(3331)["queued"].toInt(), 1);
+    }
+    void claudeHookProcesses()
+    {
+        TestStore f;
+        Learning claude(f.db, "claude");
+        VERIFY_OK(claude.configure("enable"));
+        auto turn = payload();
+        turn["prompt_id"] = turn.take("turn_id");
+        turn["transcript_path"] = "/ignored/nonexistent.jsonl";
+        for (auto op : {"prompt", "stop"}) {
+            QProcess p;
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.insert("CODEX_HOME", f.env.root() + "/other");
+            env.insert("CLAUDE_CONFIG_DIR", f.env.root() + "/claude");
+            env.remove("BRAIN_EXTRACTING");
+            p.setProcessEnvironment(env);
+            p.start(CLI_PATH, {"hook", op, "--agent", "claude"});
+            QVERIFY(p.waitForStarted());
+            p.write(QJsonDocument(turn).toJson());
+            p.closeWriteChannel();
+            QVERIFY(p.waitForFinished(3000));
+            QCOMPARE(p.exitCode(), 0);
+        }
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        QCOMPARE(claude.status(now)["queued"].toInt(), 1);
+        QCOMPARE(Learning(f.db).status(now)["queued"].toInt(), 0);
+    }
+    void separateHookProcesses()
+    {
+        TestStore f;
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        auto data = QJsonDocument(payload()).toJson();
+        for (auto op : {"prompt", "stop"}) {
+            QProcess p;
+            auto env = QProcessEnvironment::systemEnvironment();
+            env.insert("CODEX_HOME", f.env.root() + "/codex");
+            env.insert("CLAUDE_CONFIG_DIR", f.env.root() + "/other");
+            env.remove("BRAIN_EXTRACTING");
+            p.setProcessEnvironment(env);
+            p.start(CLI_PATH, {"hook", op, "--agent", "codex"});
+            QVERIFY(p.waitForStarted());
+            p.write(data);
+            p.closeWriteChannel();
+            QVERIFY(p.waitForFinished(3000));
+            QCOMPARE(p.exitCode(), 0);
+        }
+        Learning l(f.db);
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        QCOMPARE(l.status(now)["queued"].toInt(), 1);
+        int calls = 0;
+        Extractor e{[now] { return Allowance{10, now + 604800}; },
+                    [&](QJsonArray) {
+                        ++calls;
+                        return QJsonObject{{"memories", QJsonArray{note(preference)}}};
+                    }};
+        VERIFY_OK(l.process(e, now + 601));
+        QCOMPARE(calls, 1);
+        pair(l, payload("again"), now + 602);
+        VERIFY_OK(l.process(e, now + 1300));
+        QCOMPARE(calls, 1);
+        QCOMPARE(l.status(now + 1301)["queued"].toInt(), 0);
+    }
+    void queueAndRollback()
+    {
+        TestStore f;
+        Learning l(f.db);
+        pair(l, payload());
+        QCOMPARE(l.status(110)["queued"].toInt(), 0);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(f.store->setSetting("learning_auto", "yes"));
+        pair(l, payload());
+        pair(l, payload());
+        auto bad = payload("secret");
+        bad["prompt"] = "My token is ghp_123456789abcdef123456789abcdef";
+        pair(l, bad);
+        auto two = payload("two");
+        two["prompt"] = "The next working day is fine for me.";
+        pair(l, two, 110);
+        QCOMPARE(l.status(121)["queued"].toInt(), 1);
+        int calls = 0;
+        QJsonArray seen;
+        Extractor provider{
+            [] { return Allowance{42, 100000}; },
+            [&](QJsonArray a) {
+                ++calls;
+                seen = a;
+                return QJsonObject{
+                    {"_usage", QJsonObject{{"input_tokens", 111},
+                                           {"cached_input_tokens", 20},
+                                           {"output_tokens", 12},
+                                           {"secret", "drop"}}},
+                    {"memories", QJsonArray{note(preference), note(preference),
+                                            note("The next working day is fine for me.", true),
+                                            note("A preference that was never explicitly stated."),
+                                            note("ghp_123456789abcdef123456789abcdef")}}};
+            }};
+        VERIFY_OK(l.process(provider, 719));
+        QCOMPARE(calls, 0);
+        {
+            QLockFile other(f.db.path() + ".learning.lock");
+            QVERIFY(other.tryLock());
+            VERIFY_OK(l.process(provider, 720));
+            QCOMPARE(calls, 0);
+        }
+        f.db.close();
+        VERIFY_OK(f.db.open(f.env.databasePath()));
+        VERIFY_OK(l.process(provider, 720));
+        QCOMPARE(calls, 1);
+        QCOMPARE(seen.size(), 2);
+        auto report = l.status(721);
+        QCOMPARE(report["queued"].toInt(), 0);
+        QCOMPARE(report["saved"].toInt(), 1);
+        QCOMPARE(report["pending"].toInt(), 2);
+        QCOMPARE(report["duplicates"].toInt(), 1);
+        QCOMPARE(report["estimate"].toDouble(), 0.25);
+        const auto run = report["history"].toArray().first().toObject();
+        QCOMPARE(run["skipped"].toInt(), 1);
+        QCOMPARE(run["input_tokens"].toInt(), 111);
+        QCOMPARE(run["cached_input_tokens"].toInt(), 20);
+        QCOMPARE(run["output_tokens"].toInt(), 12);
+        QCOMPARE(run["observed_delta"].toDouble(-1), 0.);
+        QVERIFY(!run.contains("secret"));
+        QCOMPARE(f.store->list()->size(), 1);
+        QCOMPARE(f.store->proposals()->first().fields.sensitivity.value(), Sensitivity::Private);
+        auto batch = report["history"].toArray().first().toObject()["batch"].toString();
+        VERIFY_OK(undoImport(f.db, batch));
+        QCOMPARE(f.store->proposals()->size(), 0);
+        QCOMPARE(f.store->list()->first().status, MemoryStatus::Archived);
+    }
+    void isolatedEvidence()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            VERIFY_OK(learner.configure("routine"));
+            auto root = f.env.root() + "/orchard";
+            QVERIFY(QDir().mkpath(root + "/.git"));
+            QVERIFY(QDir().mkpath(root + "/src"));
+            auto turn = payload();
+            turn[spec.turnField] = "a";
+            turn["cwd"] = root + "/src";
+            const QString claim = "I prefer tabs in this project.";
+            turn["prompt"] = claim;
+            turn["last_assistant_message"] = "OK.";
+            pair(learner, turn);
+            turn[spec.turnField] = "b";
+            turn["cwd"] = f.env.root() + "/bakery";
+            pair(learner, turn, 120);
+            QCOMPARE(learner.status(140)["queued"].toInt(), 2);
+            auto direct = note(claim);
+            direct["change"] = false;
+            direct["title"] = "A made-up title about computers";
+            direct["quote"] = claim;
+            auto invented = direct;
+            invented["body"] = "I prefer spaces in every project.";
+            auto wrong = direct;
+            wrong["kind"] = "fact";
+            wrong["body"] = "The library opens on Tuesdays.";
+            auto fragment = wrong;
+            fragment["body"] = fragment["quote"] = "prefer tabs in this project.";
+            int calls = 0, excerpts = 0;
+            Extractor fake{[] { return Allowance{12, 100000}; }, [&](QJsonArray input) {
+                ++calls;
+                excerpts += input.size();
+                return QJsonObject{{"memories", QJsonArray{direct, invented, wrong, fragment}}};
+            }, spec.id};
+            VERIFY_OK(learner.process(fake, 800));
+            QCOMPARE(excerpts, 1);
+            auto saved = f.store->list();
+            VERIFY_OK(saved);
+            QCOMPARE(saved->size(), 1);
+            QCOMPARE(saved->first().area, "project/orchard");
+            QVERIFY(!saved->first().title.contains("made-up"));
+            QCOMPARE(f.store->proposals()->size(), 3);
+            VERIFY_OK(learner.process(fake, 1800));
+            QCOMPARE(calls, 2);
+            QCOMPARE(excerpts, 2);
+        }
+    }
+    void preferenceBoundaries()
+    {
+        TestStore f;
+        Learning learner(f.db);
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(learner.configure("routine"));
+        auto turn = payload();
+        turn["prompt"] = "Yes";
+        turn["last_assistant_message"] = "OK";
+        pair(learner, turn);
+        turn["turn_id"] = "two";
+        turn["prompt"] = "I prefer tabs in this project, not in all projects.";
+        pair(learner, turn);
+        turn["turn_id"] = "three";
+        turn["prompt"] = "I prefer concise answers across all projects.";
+        pair(learner, turn);
+        Extractor fake{[] { return Allowance{12, 100000}; }, [&](QJsonArray input) {
+            QJsonArray notes;
+            for (auto row : input) {
+                auto item = note(row.toObject()["question"].toString());
+                item["change"] = false;
+                notes.append(item);
+            }
+            return QJsonObject{{"memories", notes}};
+        }};
+        VERIFY_OK(learner.process(fake, 800));
+        const auto counters = learner.status(810)["capture"].toObject();
+        QCOMPARE(counters["brief"].toInt(), 1);
+        QCOMPARE(counters["prompts"].toInt(), 3);
+        QCOMPARE(counters["paired"].toInt(), 3);
+        QCOMPARE(Learning(f.db, "claude").status(810)["capture"].toObject()["paired"].toInt(), 0);
+        auto all = f.store->list();
+        VERIFY_OK(all);
+        QCOMPARE(all->size(), 2);
+        for (const auto &m : *all)
+            QCOMPARE(m.area, m.body.contains("concise") ? QString("prefs") : QString("project/player"));
+    }
+    void automatedTraffic()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            auto turn = payload();
+            turn[spec.turnField] = "one";
+            turn["cwd"] = f.env.root();
+            const QStringList synthetic{
+                "Predict the human user's next message in their own words, under 20 words. Never mimic.",
+                "Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: example",
+                "[T3 Code: the agent in T3 thread x sent this message, not the user.]",
+                "[T3 Code: scheduled task \"scheduled-task:123\"]"};
+            for (const auto &prompt : synthetic) {
+                turn["prompt"] = prompt;
+                QVERIFY(hook(f, spec.id, "prompt", turn).isEmpty());
+                auto seed = f.db.prepare("INSERT INTO learning_turns(session,turn,project,question,touched,provider,answer)"
+                                         " VALUES('old',?,'orchard',?,100,?,'internal response')");
+                QVERIFY(seed.bind(1, QString::number(synthetic.indexOf(prompt))).bind(2, prompt).bind(3, spec.id).run());
+            }
+            QCOMPARE(learner.status(101)["capture"].toObject()["waiting"].toInt(), 0);
+            int calls = 0;
+            Extractor worker{[] { return Allowance{12, 100000}; }, [&](QJsonArray) {
+                ++calls;
+                return QJsonObject{{"memories", QJsonArray{}}};
+            }, spec.id};
+            VERIFY_OK(learner.process(worker, 900));
+            QCOMPARE(calls, 0);
+            QCOMPARE(learner.status(901)["capture"].toObject()["internal"].toInt(), synthetic.size());
+            turn["prompt"] = "How should we predict the human user's next message?";
+            QVERIFY(hook(f, spec.id, "prompt", turn).isEmpty());
+            const auto now = QDateTime::currentSecsSinceEpoch();
+            auto counts = learner.status(now + 3601)["capture"].toObject();
+            QCOMPARE(counts["waiting"].toInt(), 1);
+            QCOMPARE(counts["older_than_hour"].toInt(), 1);
+            turn.remove("cwd");
+            turn.remove(spec.turnField);
+            QVERIFY(hook(f, spec.id, "stop", turn).isEmpty());
+            QCOMPARE(learner.status(now)["capture"].toObject()["missing_id"].toInt(), 1);
+            turn[spec.turnField] = "other";
+            QVERIFY(hook(f, spec.id, "stop", turn).isEmpty());
+            QCOMPARE(learner.status(now)["queued"].toInt(), 0);
+            turn[spec.turnField] = "one";
+            turn["cwd"] = "relative/path";
+            QVERIFY(hook(f, spec.id, "stop", turn).isEmpty());
+            QCOMPARE(learner.status(now)["queued"].toInt(), 0);
+            turn.remove("cwd");
+            QVERIFY(hook(f, spec.id, "stop", turn).isEmpty());
+            QCOMPARE(learner.status(now)["queued"].toInt(), 1);
+            QCOMPARE(learner.status(now)["capture"].toObject()["waiting"].toInt(), 0);
+        }
+    }
+    void componentLearning()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            VERIFY_OK(learner.configure("routine"));
+            const auto parent = f.env.root() + "/orchard-app";
+            QVERIFY(QDir().mkpath(parent + "/frontend/.git"));
+            QVERIFY(QDir().mkpath(parent + "/backend/.git"));
+            auto turn = payload();
+            turn[spec.turnField] = "a";
+            turn["cwd"] = parent + "/frontend/src";
+            pair(learner, turn);
+            Extractor worker{[] { return Allowance{12, 100000}; }, [&](QJsonArray input) {
+                auto item = note(input.first().toObject()["question"].toString());
+                item["change"] = false;
+                return QJsonObject{{"memories", QJsonArray{item}}};
+            }, spec.id};
+            VERIFY_OK(learner.process(worker, 800));
+            const auto all = f.store->list();
+            VERIFY_OK(all);
+            QCOMPARE(all->size(), 1);
+            QCOMPARE(all->first().area, "project/orchard-app/frontend");
+            QVERIFY(!Scopes(f.db).decide(parent + "/backend")->allows(all->first().area));
+        }
+    }
+    void temporaryCheckouts()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            VERIFY_OK(learner.configure("routine"));
+            auto root = QDir(f.env.root()).canonicalPath();
+            auto checkout = root + "/.t3/worktrees/orchard/01234567-89abcdef12345678";
+            auto meta = root + "/orchard/.git/worktrees/test";
+            QVERIFY(QDir().mkpath(checkout));
+            QVERIFY(QDir().mkpath(meta));
+            auto write = [](QString path, QString text) {
+                QFile file(path);
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                QVERIFY(file.write(text.toUtf8()) > 0);
+            };
+            write(checkout + "/.git", "gitdir: " + meta);
+            write(meta + "/commondir", "../..");
+            write(meta + "/gitdir", checkout + "/.git");
+            auto turn = payload();
+            turn["cwd"] = checkout;
+            turn[spec.turnField] = "a";
+            VERIFY_OK(learner.capture(turn, false, 100));
+            QVERIFY(QFile::remove(checkout + "/.git"));
+            QVERIFY(QDir().rmdir(checkout));
+            VERIFY_OK(learner.capture(turn, true, 110));
+            Extractor worker{[] { return Allowance{12, 100000}; }, [&](QJsonArray input) {
+                auto item = note(input.first().toObject()["question"].toString());
+                item["change"] = false;
+                return QJsonObject{{"memories", QJsonArray{item}}};
+            }, spec.id};
+            VERIFY_OK(learner.process(worker, 800));
+            auto all = f.store->list();
+            VERIFY_OK(all);
+            QCOMPARE(all->size(), 1);
+            QCOMPARE(all->first().area, "project/orchard");
+            turn[spec.turnField] = "b";
+            turn["prompt"] = "I prefer a weekly summary of fruit prices.";
+            pair(learner, turn, 1000);
+            VERIFY_OK(learner.process(worker, 2000));
+            QCOMPARE(f.store->list()->size(), 1);
+            auto pending = f.store->proposals();
+            VERIFY_OK(pending);
+            QCOMPARE(pending->size(), 1);
+            QCOMPARE(pending->first().effectiveArea, "project/orchard");
+            QCOMPARE(*pending->first().fields.sensitivity, Sensitivity::Private);
+        }
+    }
+    void incompleteCapture()
+    {
+        TestStore f;
+        Learning learner(f.db);
+        VERIFY_OK(learner.configure("enable"));
+        auto turn = payload();
+        VERIFY_OK(learner.capture(turn, false, 100));
+        turn["cwd"] = "/dev/other";
+        VERIFY_OK(learner.capture(turn, true, 105));
+        turn["turn_id"] = "another";
+        turn["prompt"] = "Context handoff (summary)";
+        VERIFY_OK(learner.capture(turn, false, 110));
+        VERIFY_OK(learner.process({}, 86501));
+        auto counts = learner.status(86502)["capture"].toObject();
+        QCOMPARE(counts["expired"].toInt(), 1);
+        QCOMPARE(counts["filtered"].toInt(), 1);
+        QCOMPARE(counts["unmatched"].toInt(), 1);
+        QCOMPARE(counts["paired"].toInt(), 0);
+    }
+    void malformedRetry()
+    {
+        TestStore f;
+        Learning learner(f.db);
+        VERIFY_OK(learner.configure("enable"));
+        pair(learner, payload());
+        Extractor fake{[] { return Allowance{12, 100000}; }, [](QJsonArray) {
+            return QJsonObject{{"memories", QJsonArray{QJsonObject{{"body", "Incomplete note"}}}}};
+        }};
+        VERIFY_OK(learner.process(fake, 800));
+        auto state = learner.status(801);
+        QCOMPARE(state["queued"].toInt(), 1);
+        QVERIFY(state["after"].toInteger() > 801);
+        QVERIFY(state["notice"].toString().contains("Retrying"));
+    }
+    void repositoryRecall()
+    {
+        TestStore f;
+        auto root = QDir(f.env.root()).canonicalPath() + "/orchard";
+        QVERIFY(QDir().mkpath(root + "/.git"));
+        QVERIFY(QDir().mkpath(root + "/src"));
+        auto item = draft("ORCH-4132 vineyard schedule", "project/orchard");
+        auto saved = f.store->create(item, theUser());
+        VERIFY_OK(saved);
+        item.sensitivity = Sensitivity::Private;
+        item.body = "ORCH-4132 private schedule";
+        auto hidden = f.store->create(item, theUser());
+        VERIFY_OK(hidden);
+        Scopes scopes(f.db);
+        QVERIFY(scopes.decide(root)->allows("project/orchard"));
+        const auto other = QDir(f.env.root()).canonicalPath() + "/other";
+        QVERIFY(QDir().mkpath(other + "/.git"));
+        for (const auto &spec : providers()) {
+            auto turn = payload();
+            turn["cwd"] = root + "/src";
+            turn["prompt"] = "ORCH-4132";
+            const auto output = hook(f, spec.id, "prompt", turn);
+            QVERIFY(output.contains(saved->id.toUtf8()));
+            QVERIFY(!output.contains(hidden->id.toUtf8()));
+            turn["prompt"] = "vineyard schedule";
+            turn["session_id"] = "plain";
+            QVERIFY(hook(f, spec.id, "prompt", turn).contains(saved->id.toUtf8()));
+            turn["cwd"] = other;
+            turn["session_id"] = "other";
+            QVERIFY(!hook(f, spec.id, "prompt", turn).contains(saved->id.toUtf8()));
+        }
+        ScopeRule rule;
+        rule.pattern = root + "/src/**";
+        rule.areasAllowed = {"prefs"};
+        VERIFY_OK(scopes.addRule(rule, theUser()));
+        QVERIFY(!scopes.decide(root + "/src")->allows("project/orchard"));
+        VERIFY_OK(scopes.setProjectRecall(root, false, theUser()));
+        QVERIFY(!scopes.decide(root)->allows("project/orchard"));
+        QCOMPARE(*scopes.excludedProjects(), QStringList{root});
+        for (const auto &spec : providers()) {
+            auto turn = payload();
+            turn["cwd"] = root;
+            turn["prompt"] = "ORCH-4132";
+            turn["session_id"] = "excluded";
+            QVERIFY(!hook(f, spec.id, "prompt", turn).contains(saved->id.toUtf8()));
+        }
+        VERIFY_OK(scopes.setProjectRecall(root, true, theUser()));
+        QVERIFY(scopes.decide(root)->allows("project/orchard"));
+        QVERIFY(!scopes.decide(root + "/src")->allows("project/orchard"));
+    }
+    void routinePolicy()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(f.store->setSetting("learning_auto", "routine"));
+        auto input = payload();
+        const QString quote = "The fixture uses a local SQLite database.";
+        input["last_assistant_message"] = quote + " Tests can run without network access.";
+        pair(l, input);
+        auto fact = note(quote);
+        fact["kind"] = "fact";
+        fact["change"] = false;
+        fact["quote"] = quote;
+        auto sensitive = fact;
+        sensitive["body"] = "The personal record contains a hospital visit.";
+        sensitive["sensitive"] = true;
+        auto instruction = fact;
+        instruction["body"] = "Always run the fixture setup before continuing.";
+        auto change = fact;
+        change["body"] = "The previous database has been replaced.";
+        change["change"] = true;
+        auto uncertain = fact;
+        uncertain["body"] = "The schema may depend on the network.";
+        uncertain["review"] = true;
+        auto unsupported = fact;
+        unsupported["body"] = "A guess about how this installation works.";
+        unsupported["quote"] = "Invented evidence is not enough.";
+        Extractor provider{[] { return Allowance{12, 100000}; },
+                           [&](QJsonArray) {
+                               return QJsonObject{{"memories", QJsonArray{fact, sensitive, instruction,
+                                                                          change, uncertain, unsupported}}};
+                           }};
+        VERIFY_OK(l.process(provider, 800));
+        QCOMPARE(l.status(800)["save_policy"].toString(), "routine");
+        QCOMPARE(l.status(800)["saved"].toInt(), 1);
+        QCOMPARE(l.status(800)["pending"].toInt(), 5);
+        QCOMPARE(f.store->list()->first().body, quote);
+        auto pending = f.store->proposals();
+        QCOMPARE(pending->first().fields.sensitivity.value(), Sensitivity::Private);
+        QVERIFY(pending->at(1).flags.contains("instruction-like"));
+        QVERIFY(!pending->at(2).reason.isEmpty());
+        auto next = payload("two");
+        next["prompt"] = "I prefer to keep a local copy of each index for the test suite.";
+        pair(l, next, 1000);
+        auto similar = fact;
+        similar["body"] = "The fixture uses a local SQLite database for indexing.";
+        auto wrongSource = fact;
+        wrongSource["kind"] = "preference";
+        wrongSource["body"] = "I prefer to always use a local fixture.";
+        auto noChangeField = fact;
+        noChangeField.remove("change");
+        noChangeField["body"] = "These tests can run locally without dependencies.";
+        auto direct = note(next["prompt"].toString());
+        direct["change"] = false;
+        provider.extract = [&](QJsonArray) {
+            return QJsonObject{{"memories", QJsonArray{similar, wrongSource, noChangeField, direct}}};
+        };
+        next["last_assistant_message"] = quote;
+        // Use a fresh turn with the supporting sentence.
+        next["turn_id"] = "three";
+        pair(l, next, 1010);
+        VERIFY_OK(l.process(provider, 1800));
+        QCOMPARE(f.store->list()->size(), 2);
+        QCOMPARE(f.store->proposals()->size(), 8);
+        QVERIFY(!f.store->proposals()->at(5).flags.isEmpty());
+    }
+    void missingQuotaPauseAndRetry()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.setLimits({{"weekly", 3}}));
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        pair(l, payload());
+        int calls = 0;
+        Extractor p{[] { return Allowance{}; },
+                    [&](QJsonArray) {
+                        ++calls;
+                        return QJsonObject{};
+                    }};
+        VERIFY_OK(l.process(p, 800));
+        QCOMPARE(calls, 0);
+        QCOMPARE(l.status(800)["queued"].toInt(), 1);
+        p.quota = [] { return Allowance{30, 400000}; };
+        VERIFY_OK(l.process(p, 900));
+        QCOMPARE(calls, 0);
+        VERIFY_OK(f.store->setSetting("learning", "paused"));
+        VERIFY_OK(l.process(p, 3000));
+        QCOMPARE(calls, 0);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(l.process(p, 3000));
+        QCOMPARE(calls, 1);
+        QCOMPARE(l.status(3001)["queued"].toInt(), 1);
+        p.extract = [&](QJsonArray) {
+            ++calls;
+            return QJsonObject{{"memories", QJsonArray{note(preference)}}};
+        };
+        VERIFY_OK(l.process(p, 5000));
+        QCOMPARE(calls, 2);
+        QCOMPARE(f.store->list()->size(), 0);
+        QCOMPARE(f.store->proposals()->size(), 1);
+    }
+    void weeklyLimitAndReset()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.setLimits({{"weekly", 3}}));
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        pair(l, payload());
+        int checks = 0, calls = 0;
+        Extractor p{[&] { return Allowance{++checks == 1 ? 20. : 23., 100000}; },
+                    [&](QJsonArray) {
+                        ++calls;
+                        return QJsonObject{{"memories", QJsonArray{}}};
+                    }};
+        VERIFY_OK(l.process(p, 800));
+        auto more = payload("more");
+        more["prompt"] = "I prefer to keep a technical journal of projects each Friday afternoon.";
+        pair(l, more, 2000);
+        VERIFY_OK(l.process(p, 2800));
+        QCOMPARE(calls, 1);
+        QCOMPARE(l.status(2800)["queued"].toInt(), 1);
+        QCOMPARE(l.status(2800)["estimate"].toDouble(), 3.);
+        p.quota = [] { return Allowance{1, 200000}; };
+        VERIFY_OK(l.process(p, 100001));
+        QCOMPARE(calls, 2);
+        QCOMPARE(l.status(100002)["queued"].toInt(), 0);
+    }
+    void missingFinalReadingHoldsBudget()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.setLimits({{"weekly", 5}}));
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        pair(l, payload());
+        int checks = 0;
+        Extractor provider{[&] { return ++checks == 1 ? Allowance{32, 100000} : Allowance{}; },
+                           [](QJsonArray) { return QJsonObject{{"memories", QJsonArray{}}}; }};
+        VERIFY_OK(l.process(provider, 800));
+        auto status = l.status(801);
+        QCOMPARE(status["estimate"].toDouble(), 5.);
+        QCOMPARE(status["after"].toInteger(), 100000);
+        pair(l, payload("more"), 900);
+        VERIFY_OK(l.process(provider, 3300));
+        QCOMPARE(checks, 2);
+        QCOMPARE(l.status(3300)["queued"].toInt(), 1);
+    }
+    void dailyBudgetAndConcurrentArrivals()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.setLimits({{"daily", 3}}));
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        int calls = 0;
+        Extractor provider{[] { return Allowance{10, 200000}; },
+                           [&](QJsonArray) {
+                               auto next = payload(QString::number(++calls));
+                               next["prompt"] = preference + QString::number(calls);
+                               pair(l, next, calls * 1000);
+                               return QJsonObject{{"memories", QJsonArray{}}};
+                           }};
+        pair(l, payload());
+        for (int i = 0; i < 4; ++i)
+            VERIFY_OK(l.process(provider, 800 + i * 1000));
+        QCOMPARE(calls, 3);
+        QCOMPARE(l.status(3801)["queued"].toInt(), 1);
+        VERIFY_OK(l.process(provider, 90000));
+        QCOMPARE(calls, 4);
+    }
+    void noLimitsByDefault()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(f.store->setSetting("learning_notice", "Daily limit reached"));
+        VERIFY_OK(f.store->setSetting("learning_after", "999999"));
+        auto status = l.status(800);
+        QCOMPARE(status["after"].toInteger(), 0);
+        QVERIFY(status["notice"].toString().isEmpty());
+        for (auto key : {"daily_enabled", "weekly_enabled", "reserve_enabled"})
+            QVERIFY(!status["limits"].toObject()[key].toBool(true));
+        int calls = 0;
+        Extractor provider{
+            [&] { return calls >= 4 ? Allowance{} : Allowance{calls % 2 ? 99. : 96., 100000}; },
+            [&](QJsonArray) {
+                ++calls;
+                return QJsonObject{{"memories", QJsonArray{}}};
+            }};
+        for (int i = 0; i < 6; ++i) {
+            auto turn = payload(QString::number(i));
+            turn["prompt"] = preference + QString::number(i);
+            pair(l, turn, 100 + i * 1000);
+            VERIFY_OK(l.process(provider, 800 + i * 1000));
+        }
+        QCOMPARE(calls, 6);
+        QCOMPARE(l.status(5900)["today"].toInt(), 6);
+        QVERIFY(l.status(5900)["estimate"].toDouble() > 5);
+        QVERIFY(l.status(5900)["partial"].toBool());
+        QCOMPARE(l.status(5900)["after"].toInteger(), 0);
+        pair(l, payload("blocked"), 6000);
+        provider.quota = [] { return Allowance{-1, 0, true}; };
+        VERIFY_OK(l.process(provider, 6800));
+        QCOMPARE(calls, 6);
+        VERIFY_OK(l.setLimits({{"weekly", 0}}));
+        QCOMPARE(l.status(6800)["after"].toInteger(), 8600);
+    }
+    void optOutDuringRun()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(l.setLimits({{"weekly", 2}}));
+        pair(l, payload());
+        int reads = 0;
+        Outcome changed;
+        Extractor provider{[&] { return ++reads == 1 ? Allowance{30, 100000} : Allowance{}; },
+                           [&](QJsonArray) {
+                               changed = l.setLimits({{"weekly", 0}});
+                               return QJsonObject{{"memories", QJsonArray{}}};
+                           }};
+        VERIFY_OK(l.process(provider, 800));
+        VERIFY_OK(changed);
+        QCOMPARE(reads, 2);
+        QCOMPARE(l.status(801)["after"].toInteger(), 0);
+        QCOMPARE(l.status(801)["estimate"].toDouble(), 0.25);
+    }
+    void independentLimitsAndWaits()
+    {
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(l.setLimits({{"daily", 1}, {"weekly", 0.5}, {"reserve", 15}}));
+        int calls = 0;
+        Extractor provider{[] { return Allowance{87, 2000}; },
+                           [&](QJsonArray) {
+                               ++calls;
+                               return QJsonObject{{"memories", QJsonArray{}}};
+                           }};
+        pair(l, payload());
+        VERIFY_OK(l.process(provider, 800));
+        QCOMPARE(calls, 0);
+        QCOMPARE(l.status(801)["after"].toInteger(), 2000);
+        VERIFY_OK(l.setLimits({{"reserve", 0}}));
+        VERIFY_OK(l.process(provider, 802));
+        QCOMPARE(calls, 1);
+        auto turn = payload("two");
+        turn["prompt"] = preference + " E.g., weekends.";
+        pair(l, turn, 1000);
+        provider.quota = [] { return Allowance{10, 400000}; };
+        VERIFY_OK(l.process(provider, 2200));
+        QCOMPARE(calls, 1);
+        QCOMPARE(l.status(2200)["today"].toInt(), 1);
+        QCOMPARE(l.status(2200)["after"].toInteger(), 802 + 86400);
+        VERIFY_OK(l.setLimits({{"daily", 4}, {"weekly", 0.25}}));
+        VERIFY_OK(l.process(provider, 2201));
+        QCOMPARE(calls, 2);
+        QVERIFY(!l.extractImport(provider, 2202, QJsonArray{1}));
+        QCOMPARE(calls, 2);
+        QCOMPARE(l.status(2202)["after"].toInteger(), 400000);
+        VERIFY_OK(l.setLimits({{"weekly", 0}}));
+        QVERIFY(!l.extractImport(provider, 2203, QJsonArray{1}));
+        QCOMPARE(calls, 3);
+        auto limits = Learning(f.db).status(2204)["limits"].toObject();
+        QCOMPARE(limits["daily"].toInt(), 4);
+        QVERIFY(limits["daily_enabled"].toBool());
+        QCOMPARE(limits["weekly"].toDouble(), 0.25);
+        QVERIFY(!limits["weekly_enabled"].toBool());
+        QCOMPARE(limits["reserve"].toInt(), 15);
+    }
+    void privacyRules()
+    {
+        auto fields = draft("Run release tests on Linux.", "project/orchard");
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Normal);
+        fields.area = "general";
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Private);
+        fields = draft("Discuss the details tomorrow.", "project/qt-build");
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Private);
+        fields = draft("Prefiero respuestas breves.", "prefs");
+        fields.kind = Kind::Preference;
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Normal);
+        fields.kind = Kind::Person;
+        QCOMPARE(classifyPrivacy(fields, false), Sensitivity::Private);
+        fields = draft(QString(2500, 'x') + " Debug the API. Mi sueldo es confidencial.", "project/tools");
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Private);
+        fields.keywords = "historia_clínica";
+        QCOMPARE(classifyPrivacy(fields, false), Sensitivity::Sealed);
+        fields = draft("Deploy the release.", "project/orchard");
+        fields.title = "Documentos legales";
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Sealed);
+        fields.title = "Home address";
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Private);
+        fields.title = "My diagnosis of the software bug";
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Private);
+        fields.title = "My medical diagnosis";
+        QCOMPARE(classifyPrivacy(fields, true), Sensitivity::Sealed);
+    }
+    void localPrivacyOverridesProvider()
+    {
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            VERIFY_OK(learner.configure("routine"));
+            int i = 0;
+            for (const QString &body : QStringList{preference, "I prefer to keep my salary confidential.",
+                                                   "I prefer to organize my medical records by year."}) {
+                auto turn = payload(QString::number(++i));
+                turn["prompt"] = body;
+                turn[spec.turnField] = QString::number(i);
+                pair(learner, turn, 100 + i * 20);
+            }
+            Extractor worker{[] { return Allowance{12, 100000}; }, [&](QJsonArray input) {
+                QJsonArray notes;
+                for (auto turn : input) {
+                    auto n = note(turn.toObject()["question"].toString());
+                    n["change"] = false;
+                    notes.append(n);
+                }
+                return QJsonObject{{"memories", notes}};
+            }, spec.id};
+            VERIFY_OK(learner.process(worker, 800));
+            auto saved = f.store->list();
+            VERIFY_OK(saved);
+            QCOMPARE(saved->size(), 1);
+            QCOMPARE(saved->first().body, preference);
+            QCOMPARE(saved->first().sensitivity, Sensitivity::Normal);
+            auto pending = f.store->proposals();
+            VERIFY_OK(pending);
+            QCOMPARE(pending->size(), 2);
+            for (auto &p : *pending)
+                QCOMPARE(*p.fields.sensitivity, p.fields.body->contains("medical") ? Sensitivity::Sealed
+                                                                                  : Sensitivity::Private);
+        }
+    }
+    void legacyPrivacyAndUndo()
+    {
+        TestStore f;
+        VERIFY_OK(f.db.exec("INSERT INTO import_batches(id,source,created_at,count) "
+                            "VALUES('b_old','claude','2026-12-18T00:00:00Z',1)"));
+        auto p = addRequest("The widget builds using Qt on Linux.", "general");
+        p.fields.sensitivity = Sensitivity::Private;
+        p.importBatchId = "b_old";
+        auto actor = Actor::forImport(f.env.root() + "/projects/orchard/memory/build.md", "claude");
+        auto proposed = f.store->propose(p, actor);
+        VERIFY_OK(proposed);
+        auto saved = f.store->accept(proposed->id, theUser());
+        VERIFY_OK(saved);
+        const auto id = saved->memory.id;
+        QCOMPARE(saved->memory.sensitivity, Sensitivity::Private);
+        auto preview = classifyImports(f.db, true);
+        VERIFY_OK(preview);
+        QCOMPARE(preview->value("normal").toInt(), 1);
+        QCOMPARE(preview->value("project_corrected").toInt(), 1);
+        QCOMPARE(f.store->get(id)->rev, 1);
+        QVERIFY(!f.store->getForAgent(id, false));
+        auto applied = classifyImports(f.db, false);
+        VERIFY_OK(applied);
+        QCOMPARE(applied->value("changed").toInt(), 1);
+        auto note = f.store->getForAgent(id, false);
+        VERIFY_OK(note);
+        QCOMPARE(note->area, "project/orchard");
+        QCOMPARE(note->body, saved->memory.body);
+        QCOMPARE(note->rev, 2);
+        QCOMPARE(classifyImports(f.db, true)->value("changed").toInt(), 0);
+        QCOMPARE(classifyImports(f.db, true, true)->value("changed").toInt(), 1);
+        QCOMPARE(f.store->get(id)->rev, 2);
+        VERIFY_OK(classifyImports(f.db, false, true));
+        const auto restored = f.store->get(id);
+        VERIFY_OK(restored);
+        QCOMPARE(restored->rev, 3);
+        QCOMPARE(restored->sensitivity, Sensitivity::Private);
+        QCOMPARE(restored->area, "general");
+        QCOMPARE(classifyImports(f.db, true)->value("changed").toInt(), 0);
+        VERIFY_OK(undoImport(f.db, "b_old"));
+    }
+    void protectEditsAndAmbiguousProjects()
+    {
+        TestStore f;
+        VERIFY_OK(f.db.exec("INSERT INTO import_batches(id,source,created_at,count) VALUES "
+                            "('b_a','claude','2026-12-18T00:00:00Z',1),('b_b','codex','2026-12-18T00:00:00Z',2)"));
+        auto p = addRequest("The audio plugin uses the new playback API.", "general");
+        p.fields.sensitivity = Sensitivity::Private;
+        p.importBatchId = "b_a";
+        auto proposed = f.store->propose(p, Actor::forImport("/projects/orchard/memory/audio.md", "claude"));
+        VERIFY_OK(proposed);
+        auto first = f.store->accept(proposed->id, theUser());
+        VERIFY_OK(first);
+        p.importBatchId = "b_b";
+        p.fields.area = "project/orchard-release-testing";
+        p.fields.title = "Orchard packaging";
+        p.fields.body = "Use the CI workflow to package the final release.";
+        auto task = f.store->propose(p, Actor::forImport("Codex import / one", "codex"));
+        VERIFY_OK(task);
+        auto second = f.store->accept(task->id, theUser());
+        VERIFY_OK(second);
+        p.fields.area = "project/unknown-feature-branch";
+        p.fields.title = "Unknown repository";
+        p.fields.body = "Check the commit count before merging the branch.";
+        auto unknown = f.store->propose(p, Actor::forImport("Codex import / two", "codex"));
+        VERIFY_OK(unknown);
+        auto third = f.store->accept(unknown->id, theUser());
+        VERIFY_OK(third);
+        VERIFY_OK(f.store->update(first->memory.id, 1, draft("Use the audio API.", ""), theUser()));
+        auto report = classifyImports(f.db, false);
+        VERIFY_OK(report);
+        QCOMPARE(report->value("normal").toInt(), 1);
+        QCOMPARE(report->value("preserved").toInt(), 1);
+        QCOMPARE(f.store->get(first->memory.id)->sensitivity, Sensitivity::Private);
+        QCOMPARE(f.store->get(third->memory.id)->sensitivity, Sensitivity::Private);
+        QCOMPARE(f.store->get(second->memory.id)->area, "project/orchard");
+        VERIFY_OK(f.store->update(second->memory.id, 2, draft("Build from the release tag.", ""), theUser()));
+        QCOMPARE(classifyImports(f.db, false, true)->value("changed").toInt(), 0);
+        QCOMPARE(f.store->get(second->memory.id)->body, "Build from the release tag.");
+        QVERIFY(!undoImport(f.db, "b_b"));
+    }
+    void refinementProtectsSensitiveSources()
+    {
+        for (bool sealed : {false, true}) {
+            TestStore f;
+            auto p = addRequest("Run all tests before publishing the build. " +
+                                QString(sealed ? "Medical records." : "Confidential."), "project/orchard");
+            p.importBatchId = "b_source";
+            p.sourceHash = "test-hash";
+            auto proposal = f.store->propose(p, Actor::forImport("/projects/orchard/memory/ci.md", "claude"));
+            VERIFY_OK(proposal);
+            VERIFY_OK(f.db.exec("INSERT INTO import_batches(id,source,created_at,count) "
+                                "VALUES('b_source','claude','2026-12-18T00:00:00Z',1)"));
+            VERIFY_OK(Learning(f.db, "claude").configure("enable"));
+            int calls = 0;
+            Extractor worker{[] { return Allowance{}; }, [&](QJsonArray) {
+                ++calls;
+                QJsonObject n{{"source", 1}, {"kind", "procedure"}, {"title", "CI build"},
+                              {"quote", "Run all tests before publishing"},
+                              {"body", "Run all tests before publishing the build."}};
+                return QJsonObject{{"memories", QJsonArray{n}}};
+            }, "claude"};
+            const auto preview = refineImport(f.db, "b_source", worker);
+            if (sealed) {
+                QVERIFY(!preview);
+                QCOMPARE(calls, 0);
+            } else {
+                VERIFY_OK(preview);
+                QCOMPARE(calls, 1);
+                QCOMPARE(preview->value("privacy").toObject()["private"].toInt(), 1);
+            }
+        }
+    }
+    void refineClaude()
+    {
+        TestStore f;
+        const auto home = f.env.root() + "/claude";
+        const auto folder = home + "/projects/orchard/memory";
+        QVERIFY(QDir().mkpath(folder));
+        QFile file(folder + "/release.md");
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("---\nname: Release testing\ntype: project\n---\n"
+                   "## Task 1: Verify\nRun all release tests before distributing the final build.\n");
+        file.close();
+        auto prior = qgetenv("CLAUDE_CONFIG_DIR");
+        qputenv("CLAUDE_CONFIG_DIR", home.toUtf8());
+        auto raw = importNotes(f.db, "claude", "", 30, false);
+        if (prior.isNull())
+            qunsetenv("CLAUDE_CONFIG_DIR");
+        else
+            qputenv("CLAUDE_CONFIG_DIR", prior);
+        VERIFY_OK(raw);
+        const auto id = raw->value("batch").toString();
+        QCOMPARE(f.store->proposals()->first().effectiveArea, "project/orchard");
+        QCOMPARE(*f.store->proposals()->first().fields.sensitivity, Sensitivity::Normal);
+        QCOMPARE(*importProvider(f.db, id), "claude");
+        int calls = 0;
+        QJsonArray sent;
+        Extractor worker{[] { return Allowance{}; },
+                         [&](QJsonArray input) {
+                             ++calls;
+                             sent = input;
+                             QJsonObject note{{"source", 1}, {"kind", "procedure"}, {"project", ""},
+                                              {"quote", "all release tests before distributing"},
+                                              {"title", "Release testing"},
+                                              {"body", "Complete all release tests before distribution."}};
+                             return QJsonObject{{"memories", QJsonArray{note}}};
+                         }, "claude"};
+        auto disabled = refineImport(f.db, id, worker);
+        QVERIFY(!disabled && disabled.outcome().message().startsWith("Claude learning"));
+        Learning learner(f.db, "claude");
+        VERIFY_OK(learner.configure("enable"));
+        auto wrong = worker;
+        wrong.agent = "codex";
+        QVERIFY(!refineImport(f.db, id, wrong));
+        QCOMPARE(calls, 0);
+        auto preview = refineImport(f.db, id, worker);
+        VERIFY_OK(preview);
+        QCOMPARE(preview->value("provider").toString(), "claude");
+        QCOMPARE(sent.size(), 1);
+        QVERIFY(sent.first().toObject()["context"].toString().contains("orchard"));
+        QVERIFY(sent.first().toObject()["text"].toString().contains("## Task 1"));
+        QVERIFY(!QJsonDocument(sent).toJson().contains(home.toUtf8()));
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        QCOMPARE(learner.status(now)["runs"].toInt(), 1);
+        QCOMPARE(Learning(f.db).status(now)["runs"].toInt(), 0);
+        auto token = preview->value("preview").toString();
+        QVERIFY(!refineImport(f.db, id, wrong, token));
+        auto result = refineImport(f.db, id, worker, token);
+        VERIFY_OK(result);
+        QCOMPARE(calls, 1);
+        QCOMPARE(f.store->proposals()->size(), 1);
+        auto item = f.store->proposals()->first();
+        QCOMPARE(item.effectiveArea, "project/orchard");
+        QCOMPARE(item.fields.sensitivity.value(), Sensitivity::Normal);
+        QCOMPARE(item.sourceAgent.value(), "claude");
+        auto undo = undoImport(f.db, result->value("batch").toString());
+        VERIFY_OK(undo);
+        QCOMPARE(undo->value("restored").toInt(), 1);
+    }
+    void refineAndRestore()
+    {
+        TestStore f;
+        const auto home = f.env.root() + "/codex";
+        QVERIFY(QDir().mkpath(home + "/memories"));
+        QFile file(home + "/memories/MEMORY.md");
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("# Task Group: Player releases\nScope: /Users/person/dev/player\n"
+                   "## Task 1: Run tests\n### keywords\n- ignore me\n"
+                   "### rollout_summary_files\n- do not send\n"
+                   "## User preferences\n- I prefer all Player tests to run headless by default.\n");
+        file.close();
+        qputenv("CODEX_HOME", home.toUtf8());
+        auto raw = importNotes(f.db, "codex", "", 30, false);
+        VERIFY_OK(raw);
+        auto id = raw->value("batch").toString();
+        QCOMPARE(f.store->proposals()->size(), 5);
+        auto original = f.store->proposals()->first().id;
+        int calls = 0;
+        QJsonArray sent;
+        const auto now = QDateTime::currentSecsSinceEpoch();
+        Extractor provider{[now] { return Allowance{12, now + 86400}; },
+                           [&](QJsonArray input) {
+                               ++calls;
+                               sent = input;
+                               QJsonObject valid{{"source", 5},
+                                                 {"project", "Player"},
+                                                 {"quote", "all Player tests to run headless"},
+                                                 {"kind", "preference"},
+                                                 {"title", "Running Player tests"},
+                                                 {"body", "Run Player tests headless by default."}};
+                               auto bad = valid;
+                               bad["quote"] = "A completely invented preference";
+                               return QJsonObject{{"memories", QJsonArray{valid, bad, valid}}};
+                           }};
+        QVERIFY(!refineImport(f.db, id, provider));
+        QCOMPARE(calls, 0);
+        VERIFY_OK(f.store->setSetting("learning", "on"));
+        VERIFY_OK(f.store->setSetting("learning_auto", "yes"));
+        auto draft = refineImport(f.db, id, provider);
+        VERIFY_OK(draft);
+        QCOMPARE(sent.size(), 1);
+        QVERIFY(!QJsonDocument(sent).toJson().contains("/Users"));
+        QCOMPARE(draft->value("proposed").toInt(), 1);
+        QCOMPARE(draft->value("duplicates").toInt(), 1);
+        QCOMPARE(draft->value("rejected").toInt(), 1);
+        QCOMPARE(f.store->proposals()->size(), 5);
+        QCOMPARE(Learning(f.db).status(now)["runs"].toInt(), 1);
+        QVERIFY(!refineImport(f.db, id, provider, "invalid"));
+        auto token = draft->value("preview").toString();
+        auto applied = refineImport(f.db, id, provider, token);
+        VERIFY_OK(applied);
+        QCOMPARE(calls, 1);
+        QCOMPARE(f.store->list()->size(), 0);
+        QCOMPARE(f.store->proposals()->size(), 1);
+        const auto item = f.store->proposals()->first();
+        QCOMPARE(item.fields.sensitivity.value(), Sensitivity::Normal);
+        QCOMPARE(item.effectiveArea, QString("project/player"));
+        QCOMPARE(item.fields.kind.value(), Kind::Preference);
+        QVERIFY(!refineImport(f.db, id, provider, token));
+        QVERIFY(!undoImport(f.db, id));
+        QCOMPARE(importNotes(f.db, "codex", "", 30, true)->value("duplicates").toInt(), 5);
+        auto undo = undoImport(f.db, applied->value("batch").toString());
+        VERIFY_OK(undo);
+        QCOMPARE(undo->value("restored").toInt(), 5);
+        QCOMPARE(f.store->proposals()->first().id, original);
+        QVERIFY(!refineImport(f.db, id, provider, token));
+        auto second = refineImport(f.db, id, provider);
+        VERIFY_OK(second);
+        VERIFY_OK(f.store->reject(original, Actor::user()));
+        QVERIFY(!refineImport(f.db, id, provider, second->value("preview").toString()));
+        QCOMPARE(f.store->proposals()->size(), 4);
+        QCOMPARE(calls, 2);
+    }
+    void quotaFormats()
+    {
+        QJsonObject q{{"rateLimits",
+                       QJsonObject{{"primary", QJsonObject{{"windowDurationMins", 300}, {"usedPercent", 40}}},
+                                   {"secondary", QJsonObject{{"windowDurationMins", 10080},
+                                                             {"usedPercent", 12},
+                                                             {"resetsAt", 20000}}}}}};
+        QCOMPARE(weeklyAllowance(q).used, 12.);
+        QCOMPARE(weeklyAllowance(q).reset, 20000);
+        q["ordinaryUsageAllowed"] = false;
+        QVERIFY(weeklyAllowance(q).blocked);
+        QVERIFY(!weeklyAllowance({}).blocked);
+        QCOMPARE(weeklyAllowance(q).used, -1.);
+        QCOMPARE(weeklyAllowance({}).used, -1.);
+    }
+};
+QTEST_GUILESS_MAIN(LearningTest)
+#include "tst_learning.moc"

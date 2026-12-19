@@ -2,7 +2,9 @@
 #include "testsupport.h"
 
 #include <brain/scopes.h>
+#include <brain/reconcile.h>
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QProcess>
@@ -90,6 +92,8 @@ private slots:
     void privateNeedsTheMostSpecificRule();
     void theHomeRuleDoesNotReachSubfolders();
     void repoPlaceholder();
+    void automaticProjectAccess();
+    void componentRepositories();
     void worktreeMapsToTheMainCheckout_data();
     void worktreeMapsToTheMainCheckout();
     void worktreeOfABareRepository();
@@ -694,6 +698,97 @@ void ScopesTest::repoPlaceholder()
     QCOMPARE(decide(rules, symbols).allowedAreas, QStringList{QStringLiteral("prefs")});
 }
 
+void ScopesTest::componentRepositories()
+{
+    Scopes scopes(t->db);
+    const auto parent = mkdir("Developer/work/client/orchard-app");
+    const auto front = parent + "/frontend", back = parent + "/backend";
+    const auto encoded = QString(front).replace('/', '-');
+    QVERIFY(QDir().mkpath(front + "/.git"));
+    QCOMPARE(importProjectName(encoded, home), "frontend");
+    QCOMPARE(Scopes::resolve(front).projectPath(), "frontend");
+    QVERIFY(QDir().mkpath(back + "/.git"));
+    QCOMPARE(importProjectName(encoded, home), "orchard-app/frontend");
+    QVERIFY(QDir().mkpath(parent + "/frontend.git/.git"));
+    QCOMPARE(Scopes::resolve(parent + "/frontend.git").projectPath(), "frontend");
+    const auto decision = scopes.decide(front + "/src");
+    VERIFY_OK(decision);
+    QVERIFY(decision->allows("project/orchard-app/frontend"));
+    QVERIFY(!decision->allows("project/orchard-app/backend"));
+    QVERIFY(!decision->allows("project/orchard-app"));
+    QVERIFY(!decision->allows("project/frontend"));
+    QVERIFY(!decision->allows("project/other/frontend"));
+    QVERIFY(!decision->allowPrivate);
+    const auto checkout = mkdir(".t3/worktrees/orchard/01234567-89abcdef12345678");
+    QVERIFY(makeWorktree(front, checkout, "example"));
+    QCOMPARE(Scopes::resolve(checkout).projectPath(), "orchard-app/frontend");
+    const QString shared = "project/orchard-app/shared";
+    QVERIFY(!decision->allows(shared));
+    QVERIFY(!scopes.setPairSharing(parent, true, Actor::forAgent("codex")));
+    QVERIFY(!scopes.setPairSharing(front, true, theUser()));
+    VERIFY_OK(scopes.setPairSharing(parent, true, theUser()));
+    for (const auto &folder : {parent, front, back, checkout, front + "/src"}) {
+        auto access = scopes.decide(folder);
+        VERIFY_OK(access);
+        QVERIFY(access->allows(shared));
+        QVERIFY(!access->allows("project/orchard-app"));
+        QVERIFY(!access->allowPrivate);
+    }
+    QVERIFY(!scopes.decide(parent)->allows("project/orchard-app/frontend"));
+    QVERIFY(!scopes.decide(front)->allows("project/orchard-app/backend"));
+    QVERIFY(!scopes.decide(back)->allows("project/orchard-app/frontend"));
+    QVERIFY(!scopes.decide(parent + "/misc")->allows(shared));
+    const auto other = mkdir("Developer/other/orchard-app");
+    QVERIFY(QDir().mkpath(other + "/frontend/.git"));
+    QVERIFY(QDir().mkpath(other + "/backend/.git"));
+    QVERIFY(!scopes.decide(other + "/frontend")->allows(shared));
+    VERIFY_OK(scopes.setProjectRecall(front, false, theUser()));
+    QVERIFY(!scopes.decide(checkout)->allows("project/orchard-app/frontend"));
+    QVERIFY(!scopes.decide(checkout)->allows(shared));
+    QVERIFY(scopes.decide(back)->allows("project/orchard-app/backend"));
+    VERIFY_OK(scopes.addRule(rule(0, back + "/**", {"prefs"}), theUser()));
+    QVERIFY(!scopes.decide(back)->allows("project/orchard-app/backend"));
+    QVERIFY(!scopes.decide(back)->allows(shared));
+    VERIFY_OK(scopes.setPairSharing(parent, false, theUser()));
+    QVERIFY(!scopes.decide(parent)->allows(shared));
+    QHash<QString,QString> folders{{encoded,importProjectName(encoded, home)}};
+    const auto ref = home + "/projects/" + encoded + "/memory/test.md";
+    QCOMPARE(memoryProject("project/frontend", "claude", ref, folders), "orchard-app/frontend");
+    QCOMPARE(memoryProject("general", "claude", ref, folders), "orchard-app/frontend");
+    QCOMPARE(memoryProject("project/manual", "claude", ref, folders), "manual");
+    QCOMPARE(memoryProject("project/frontend", "codex", ref, folders), "frontend");
+}
+
+void ScopesTest::automaticProjectAccess()
+{
+    Scopes scopes(t->db);
+    const auto root = mkdir("Developer/Green Field");
+    const auto sub = mkdir("Developer/Green Field/src");
+    QVERIFY(!scopes.decide(sub)->allows("project/green-field"));
+    QVERIFY(QDir().mkpath(root + "/.git"));
+    const auto access = scopes.decide(sub);
+    VERIFY_OK(access);
+    QVERIFY(access->allows("project/green-field/team"));
+    QVERIFY(!access->allows("project/green-field-tools"));
+    QVERIFY(access->allows("prefs") && access->allows("general") && !access->allowPrivate);
+    QVERIFY(!scopes.setProjectRecall(root, false, Actor::forAgent("codex")));
+    QVERIFY(!scopes.setProjectRecall(sub, false, theUser()));
+
+    const auto key = "repo-recall/" + QCryptographicHash::hash(root.toUtf8(), QCryptographicHash::Sha256).toHex();
+    VERIFY_OK(t->store->setSetting(key, root));
+    QVERIFY(scopes.decide(sub)->allows("project/green-field"));
+    VERIFY_OK(t->store->setSetting(key, ""));
+    QVERIFY(!scopes.decide(sub)->allows("project/green-field"));
+    VERIFY_OK(scopes.setProjectRecall(root, true, theUser()));
+    QVERIFY(scopes.decide(sub)->allows("project/green-field"));
+    VERIFY_OK(scopes.setProjectRecall(root, false, theUser()));
+    QVERIFY(!scopes.decide(sub)->allows("project/green-field"));
+    QVERIFY(scopes.decide(sub)->allows("prefs"));
+    QVERIFY(QDir().rename(root, root + "-moved"));
+    VERIFY_OK(scopes.setProjectRecall(root, true, theUser()));
+    QVERIFY(scopes.excludedProjects()->isEmpty());
+}
+
 void ScopesTest::worktreeMapsToTheMainCheckout_data()
 {
     QTest::addColumn<bool>("relative");
@@ -726,6 +821,14 @@ void ScopesTest::worktreeMapsToTheMainCheckout()
     QVERIFY(inside.isWorktree);
     QCOMPARE(inside.path, main + QStringLiteral("/src/only-here"));
     QCOMPARE(inside.repoName, QStringLiteral("selector"));
+
+    Scopes sharing(t->db);
+    QVERIFY(sharing.decide(inside.original)->allows("project/selector"));
+    QVERIFY(!sharing.decide(inside.original)->allowPrivate);
+    VERIFY_OK(sharing.setProjectRecall(main, false, theUser()));
+    QVERIFY(!sharing.decide(inside.original)->allows("project/selector"));
+    VERIFY_OK(sharing.setProjectRecall(main, true, theUser()));
+    QVERIFY(sharing.decide(inside.original)->allows("project/selector"));
 
     // The main checkout is not a worktree of itself.
     const ResolvedFolder mainSrc = Scopes::resolve(main + QStringLiteral("/src"));
@@ -831,6 +934,7 @@ void ScopesTest::forgedWorktreeFilesAreNotTrusted()
         QVERIFY(!resolved.isWorktree);
         QCOMPARE(resolved.path, folder);
         QVERIFY(!decide(rules, folder).allowPrivate);
+        QVERIFY(!Scopes(t->db).decide(folder)->allows("project/" + resolved.repoName));
     }
 }
 
@@ -846,6 +950,9 @@ void ScopesTest::submoduleIsItsOwnRepository()
     QCOMPARE(resolved.path, sub);
     QCOMPARE(resolved.repoRoot, sub);
     QCOMPARE(resolved.repoName, QStringLiteral("lib"));
+    QVERIFY(writeFile(super + "/.git/modules/lib/HEAD", "ref: refs/heads/main"));
+    QVERIFY(Scopes(t->db).decide(sub)->allows("project/lib"));
+    QVERIFY(!Scopes(t->db).decide(sub)->allows("project/super"));
 }
 
 void ScopesTest::realGitWorktree()

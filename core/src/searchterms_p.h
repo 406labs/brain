@@ -29,6 +29,16 @@ QString caseFold(const QString &text);
 // A small English and Spanish list, matched on the folded form.
 bool isStopword(const QString &folded);
 
+struct SearchIntent
+{
+    QString subject;
+    QString project;
+    QStringList toolNames;
+    bool implicitProject = false;
+};
+
+SearchIntent searchIntent(const QString &query, bool allowImplicit = true);
+
 struct KeywordTerm
 {
     QString text;   // as typed; FTS5 folds it the same way it folded the index
@@ -39,7 +49,7 @@ struct KeywordTerm
 QList<KeywordTerm> keywordTerms(const QString &query, bool dropStopwords, int maxTerms);
 
 // "a" OR "b": every term is an FTS5 string, so nothing in it is read as query syntax.
-QString ftsQuery(const QList<KeywordTerm> &terms);
+QString ftsQuery(const QList<KeywordTerm> &terms, bool requireAll = false);
 
 struct IdentifierTerm
 {
@@ -61,5 +71,7 @@ QStringList significantTerms(const QString &text);
 // About `maxChars` characters of `body` around the best match, on one line.
 QString snippet(const QString &body, const QList<KeywordTerm> &terms, const QList<IdentifierTerm> &identifiers,
                 int maxChars);
+QString recallSnippet(const QString &body, const QList<KeywordTerm> &terms,
+                      const QList<IdentifierTerm> &identifiers, int maxChars);
 
 } // namespace brain::detail

@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-19T15:02:51Z",
+  "title": "Design System: Brain",
+  "extensions": {
+    "colorMeta": {
+      "paper": {
+        "role": "paper",
+        "displayName": "Paper",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.000 0)",
+          "oklch(27% 0.000 0)",
+          "oklch(38% 0.000 0)",
+          "oklch(50% 0.000 0)",
+          "oklch(62% 0.000 0)",
+          "oklch(74% 0.000 0)",
+          "oklch(86% 0.000 0)",
+          "oklch(95% 0.000 0)"
+        ]
+      },
+      "ink": {
+        "role": "ink",
+        "displayName": "Ink",
+        "canonical": "#152e4b",
+        "tonalRamp": [
+          "oklch(15% 0.009 252)",
+          "oklch(27% 0.020 252)",
+          "oklch(38% 0.034 252)",
+          "oklch(50% 0.043 252)",
+          "oklch(62% 0.043 252)",
+          "oklch(74% 0.034 252)",
+          "oklch(86% 0.018 252)",
+          "oklch(95% 0.006 252)"
+        ]
+      },
+      "muted": {
+        "role": "muted",
+        "displayName": "Muted",
+        "canonical": "#506884",
+        "tonalRamp": [
+          "oklch(15% 0.009 250)",
+          "oklch(27% 0.020 250)",
+          "oklch(38% 0.034 250)",
+          "oklch(50% 0.043 250)",
+          "oklch(62% 0.043 250)",
+          "oklch(74% 0.034 250)",
+          "oklch(86% 0.018 250)",
+          "oklch(95% 0.006 250)"
+        ]
+      },
+      "accent": {
+        "role": "accent",
+        "displayName": "Accent",
+        "canonical": "#175cc9",
+        "tonalRamp": [
+          "oklch(15% 0.032 260)",
+          "oklch(27% 0.072 260)",
+          "oklch(38% 0.121 260)",
+          "oklch(50% 0.153 260)",
+          "oklch(62% 0.153 260)",
+          "oklch(74% 0.122 260)",
+          "oklch(86% 0.065 260)",
+          "oklch(95% 0.022 260)"
+        ]
+      },
+      "edge": {
+        "role": "edge",
+        "displayName": "Edge",
+        "canonical": "#dce6f0",
+        "tonalRamp": [
+          "oklch(15% 0.009 250)",
+          "oklch(27% 0.020 250)",
+          "oklch(38% 0.034 250)",
+          "oklch(50% 0.043 250)",
+          "oklch(62% 0.043 250)",
+          "oklch(74% 0.034 250)",
+          "oklch(86% 0.018 250)",
+          "oklch(95% 0.006 250)"
+        ]
+      },
+      "map": {
+        "role": "map",
+        "displayName": "Map",
+        "canonical": "#eef6ff",
+        "tonalRamp": [
+          "oklch(15% 0.009 250)",
+          "oklch(27% 0.020 250)",
+          "oklch(38% 0.034 250)",
+          "oklch(50% 0.043 250)",
+          "oklch(62% 0.043 250)",
+          "oklch(74% 0.034 250)",
+          "oklch(86% 0.018 250)",
+          "oklch(95% 0.006 250)"
+        ]
+      },
+      "recall": {
+        "role": "recall",
+        "displayName": "Recall",
+        "canonical": "#e55512",
+        "tonalRamp": [
+          "oklch(15% 0.032 43)",
+          "oklch(27% 0.072 43)",
+          "oklch(38% 0.121 43)",
+          "oklch(50% 0.153 43)",
+          "oklch(62% 0.153 43)",
+          "oklch(74% 0.122 43)",
+          "oklch(86% 0.065 43)",
+          "oklch(95% 0.022 43)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Wordmark"
+      },
+      "heading": {
+        "displayName": "Heading",
+        "purpose": "Map heading"
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Memory title"
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "General text"
+      },
+      "excerpt": {
+        "displayName": "Excerpt",
+        "purpose": "Search excerpts"
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Dates and metadata"
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "recall",
+        "value": "4200ms",
+        "purpose": "Time a live recall remains highlighted."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "minimum-window",
+        "value": "990px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Save a note or copy a selection.",
+      "html": "<button class=\"ds-button-primary\">Save</button>",
+      "css": ".ds-button-primary{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;color:white;background:#175cc9;border-color:#175cc9}.ds-button-primary:hover{filter:brightness(.96)}.ds-button-primary:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-button-primary:active{filter:brightness(.9)}"
+    },
+    {
+      "name": "Secondary button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Show a secondary action.",
+      "html": "<button class=\"ds-button-secondary\">Copy prompt</button>",
+      "css": ".ds-button-secondary{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;}.ds-button-secondary:hover{filter:brightness(.96)}.ds-button-secondary:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-button-secondary:active{filter:brightness(.9)}"
+    },
+    {
+      "name": "Search",
+      "kind": "input",
+      "refersTo": "search",
+      "description": "Find a saved memory.",
+      "html": "<input class=\"ds-search\" type=\"search\" placeholder=\"Search your memories\" aria-label=\"Search your memories\">",
+      "css": ".ds-search{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;height:44px;border-radius:12px;font:400 16px system-ui;background:#f3f7fc}.ds-search:hover{filter:brightness(.96)}.ds-search:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-search:active{filter:brightness(.9)}"
+    },
+    {
+      "name": "Memory row",
+      "kind": "card",
+      "refersTo": "memory-row",
+      "description": "Preview a search result.",
+      "html": "<button class=\"ds-memory-row\"><small style=\"color:#506884\">Garden</small><br>Orchid watering schedule<br><span style=\"font:400 13px system-ui;color:#506884\">Water when the bark feels dry.</span></button>",
+      "css": ".ds-memory-row{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;height:104px;border-radius:10px;text-align:left;padding:12px 24px;background:#e4efff;font-size:15px;line-height:23px}.ds-memory-row:hover{filter:brightness(.96)}.ds-memory-row:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-memory-row:active{filter:brightness(.9)}"
+    },
+    {
+      "name": "Settings tab",
+      "kind": "nav",
+      "refersTo": "settings-tab",
+      "description": "Indicate the active settings section.",
+      "html": "<button class=\"ds-settings-tab\">Connections</button>",
+      "css": ".ds-settings-tab{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;height:43px;padding:0 4px;color:#175cc9;border:0;border-bottom:3px solid #175cc9;border-radius:0;font-size:14px}.ds-settings-tab:hover{filter:brightness(.96)}.ds-settings-tab:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-settings-tab:active{filter:brightness(.9)}"
+    },
+    {
+      "name": "Recall status",
+      "kind": "chip",
+      "refersTo": "recall-status",
+      "description": "Briefly identify an agent recall.",
+      "html": "<button class=\"ds-recall-status\"><svg width=\"14\" height=\"10\" aria-hidden=\"true\"><circle fill=\"#e55512\" cx=\"4\" cy=\"5\" r=\"3.5\"/></svg>Claude recalled 1</button>",
+      "css": ".ds-recall-status{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;border-radius:17px;font-size:12px;padding:0 12px}.ds-recall-status:hover{filter:brightness(.96)}.ds-recall-status:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-recall-status:active{filter:brightness(.9)}"
+    },
+    {
+      "name": "Map marker",
+      "kind": "custom",
+      "refersTo": "memory-map",
+      "description": "Highlight a returned memory on the folded surface.",
+      "html": "<button class=\"ds-memory-map\" aria-label=\"Recalled memory\"><svg width=\"46\" height=\"46\" viewBox=\"0 0 46 46\" fill=\"white\" stroke=\"#e55512\" stroke-width=\"2\"><circle cx=\"23\" cy=\"23\" r=\"16\" fill=\"#ffd5a0\"/><circle cx=\"23\" cy=\"23\" r=\"11\"/><circle cx=\"23\" cy=\"23\" r=\"6\" fill=\"#e55512\" stroke=\"white\"/></svg></button>",
+      "css": ".ds-memory-map{font: 600 13px system-ui;color:#152e4b;background:#fff;border:1px solid #dce6f0;border-radius:7px;padding:0 14px;height:34px;background:#eef6ff;height:70px;width:108px;border:0}.ds-memory-map:hover{filter:brightness(.96)}.ds-memory-map:focus-visible{outline:2px solid #175cc9;outline-offset:2px}.ds-memory-map:active{filter:brightness(.9)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Route Atlas",
+    "overview": "Brain opens with a question the owner can answer by typing. The focused search field sits above a list of saved notes and a map of the same material. A person can move between the two views without losing the search.\n\nA pale, folded 3D cortex carries memories across both hemispheres. Nearby points suggest shared meaning when local vectors are available. Fine lines lead from margin labels to colored dots. During a recall, a second ring and a brief message identify what Brain returned. The map can turn toward a hidden result or recall. Dragging takes priority.",
+    "keyCharacteristics": [
+      "Search has the first keyboard focus.",
+      "Topic colors connect the list and the map.",
+      "Activity, review and maintenance stay off the main canvas."
+    ],
+    "rules": [
+      {
+        "name": "The Recall Rule",
+        "body": "Use a double ring and a source label for a live recall. A search match has a single ring in its topic color.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "Do keep the 44 px search field visible beside the main actions.",
+      "Do pair each 8 px topic dot in the list with a name.",
+      "Do provide a list route to every saved memory."
+    ],
+    "donts": [
+      "Don't fill an empty map with example memories.",
+      "Don't treat screen distance as an exact similarity score.",
+      "Don't require a visit to Activity before searching."
+    ]
+  }
+}

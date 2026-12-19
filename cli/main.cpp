@@ -1,6 +1,9 @@
 #include "integration.h"
+#include "learner.h"
 #include "models.h"
+#include "recall.h"
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -8,6 +11,8 @@
 #include <brain/backup.h>
 #include <brain/exporter.h>
 #include <brain/imports.h>
+#include <brain/privacy.h>
+#include <brain/reconcile.h>
 #include <brain/search.h>
 #include <brain/store.h>
 #include <brain/version.h>
@@ -17,6 +22,7 @@ namespace
 {
 using Object = QJsonObject;
 using Array = QJsonArray;
+const auto choices = providerIds().join('|');
 const QMap<QString, QString> usage{
     {"search", "QUERY... [--area AREA] [--limit N] [--private] [--cwd DIR]"},
     {"get", "ID [--cwd DIR]"},
@@ -29,15 +35,21 @@ const QMap<QString, QString> usage{
      "add|update|supersede|archive|restore|history [ID] [fields] [--sensitivity normal|private|sealed]"},
     {"inbox", "list [--area A] [--agent NAME] | show ID | accept ID... | accept --all [--area A] [--agent "
               "NAME] | reject ID... [--reason R]"},
-    {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR"},
+    {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
     {"backup", ""},
+    {"reconcile", "[--dry-run]"},
+    {"privacy", "classify|undo [--dry-run]"},
     {"doctor", ""},
     {"reindex", ""},
     {"export", "--markdown DIR [--force] (includes sealed notes)"},
-    {"import", "--source claude|codex|file [--file PATH] [--dry-run] [--limit N] | rollback BATCH"},
-    {"install", "--agent claude|codex [--dry-run]"},
-    {"uninstall", "--agent claude|codex [--dry-run]"},
-    {"hook", "session-start|prompt|compact --agent claude|codex"}};
+    {"import", "--source " + choices + "|file [--file PATH] [--dry-run] [--limit N] | rollback BATCH | refine "
+               "BATCH (--dry-run | --preview ID)"},
+    {"install", "--agent " + choices + " [--dry-run]"},
+    {"uninstall", "--agent " + choices + " [--dry-run]"},
+    {"learning", "[--agent " + choices + "] status|enable|pause|resume|disable|run|check|auto|routine|review|auto-on|recall-on|recall-off "
+                 "[--dry-run] | limits [--weekly-runs N|off] [--daily "
+                 "N|off] [--weekly PERCENT|off] [--reserve PERCENT|off]"},
+    {"hook", "session-start|prompt|compact|stop --agent " + choices}};
 struct Usage {};
 void require(bool valid)
 {
@@ -162,6 +174,11 @@ QJsonValue scopeCommand(Args &a, Scopes &s)
         check(s.removeRule(id, Actor::user()));
         return Object{{"removed", id}};
     }
+    if (op == "share-pair" || op == "unshare-pair") {
+        const auto parent = a.one();
+        check(s.setPairSharing(parent, op == "share-pair", Actor::user()));
+        return Object{{"parent", parent}, {"sharing", op == "share-pair"}};
+    }
     require(op == "test");
     auto d = take(s.decide(a.one()));
     return Object{{"folder", d.folder.path},
@@ -169,7 +186,7 @@ QJsonValue scopeCommand(Args &a, Scopes &s)
                   {"deny", Array::fromStringList(d.deniedAreas)},
                   {"allow_private", d.allowPrivate}};
 }
-QJsonValue inbox(Args &a, Store &store)
+QJsonValue inbox(Args &a, Store &store, Database &db)
 {
     auto op = a.pop();
     if (op == "show") {
@@ -196,6 +213,12 @@ QJsonValue inbox(Args &a, Store &store)
     } else {
         require((op == "accept" || op == "reject") && !a.words.isEmpty());
         a.allow(op == "reject" ? QStringList{"reason"} : QStringList{});
+    }
+    if (op == "accept" && a.words.size() > 1) {
+        const auto scan = take(reconcile(db));
+        for (const auto &id : a.words)
+            if (scan.held.contains(id))
+                throw Outcome::conflict("Compare held suggestions in Activity before bulk acceptance.");
     }
     for (auto &id : a.words) {
         if (op == "accept")
@@ -290,12 +313,13 @@ QJsonValue change(QString op, Args &a, Store &s, Scopes &scopes)
         p.targetRev = rev ? rev : target.rev;
     }
     auto env = [](const char *k) { return qEnvironmentVariable(k); };
-    QString agent = env("BRAIN_AGENT"), session = env("BRAIN_SESSION");
+    QString agent = a.opt("agent", env("BRAIN_AGENT"));
     if (agent.isEmpty())
-        agent = !env("CODEX_THREAD_ID").isEmpty() ? "codex" : env("CLAUDECODE") == "1" ? "claude" : "cli";
-    if (session.isEmpty())
-        session = agent == "codex" ? env("CODEX_THREAD_ID") : env("CLAUDE_CODE_SESSION_ID");
-    auto added = s.propose(p, Actor::forAgent(a.opt("agent", agent), a.opt("session", session)));
+        agent = detectedAgent();
+    QString session = env("BRAIN_SESSION");
+    if (const auto spec = providerFor(agent); session.isEmpty() && spec)
+        session = env(spec->sessionEnv.toLatin1().constData());
+    auto added = s.propose(p, Actor::forAgent(agent, a.opt("session", session)));
     if (added.rejectReason() == RejectReason::Duplicate) {
         auto match = s.getForAgent(added.relatedId(), scope.allowPrivate);
         if (!match || !scope.allows(match->area))
@@ -326,14 +350,91 @@ QJsonValue run(QString cmd, Args &a)
     }
     const auto paths = Paths::fromEnvironment();
     Database db;
-    bool read = cmd == "search" || cmd == "get";
+    bool read = cmd == "search" || cmd == "get" ||
+                ((cmd == "reconcile" || cmd == "privacy") && a.has("dry-run"));
     check(db.open(paths.databasePath(), {read ? Database::Mode::ReadOnly : Database::Mode::ReadWrite, 3000}));
     Store s(db);
     Scopes scopes(db);
+    if (cmd == "privacy") {
+        a.allow({"dry-run"});
+        const auto action = a.one();
+        require(action == "classify" || action == "undo");
+        return take(classifyImports(db, a.has("dry-run"), action == "undo"));
+    }
+    if (cmd == "reconcile") {
+        a.allow({"dry-run"});
+        require(a.words.isEmpty());
+        return take(reconcileLibrary(db, a.has("dry-run")));
+    }
+    if (cmd == "learning") {
+        auto op = a.one();
+        auto agent = a.opt("agent", defaultAgent);
+        const auto spec = providerFor(agent);
+        require(spec != nullptr);
+        a.allow(op == "limits"   ? QStringList{"agent", "daily", "weekly", "reserve", "weekly-runs"}
+                : op == "enable" ? QStringList{"dry-run", "agent"}
+                                 : QStringList{"agent"});
+        Learning learning(db, agent);
+        if (op == "limits") {
+            Object changes;
+            for (auto key : {"daily", "weekly", "reserve", "weekly-runs"}) {
+                if (!a.has(key))
+                    continue;
+                const auto value = a.opt(key);
+                bool valid = false;
+                const double n = value.toDouble(&valid);
+                require(value == "off" || (valid && n > 0 && n <= 10080));
+                changes[QString(key).replace("-", "_")] = value == "off" ? 0 : n;
+            }
+            if (!changes.isEmpty())
+                check(learning.setLimits(changes));
+            return learning.status(QDateTime::currentSecsSinceEpoch())["limits"];
+        } else if (op == "enable") {
+            auto plan = take(configureHooks(agent, true, true, true));
+            if (a.has("dry-run")) {
+                plan["scheduler"] = spec->schedulerLabel + " runs every minute at login";
+                plan["notice"] = "After 10 idle minutes, send short prompt and reply excerpts to " +
+                                 spec->name + " using your allowance.";
+                return plan;
+            }
+            if (spec->checkSubscription && extractorFor(*spec).quota().blocked)
+                throw Outcome::error("Sign in with a " + spec->name + " subscription first.");
+            check(scheduleLearning(true, agent));
+            auto install = configureHooks(agent, true, false, true);
+            if (!install) {
+                (void)scheduleLearning(false, agent);
+                throw install.outcome();
+            }
+            check(learning.configure("enable"));
+        } else if (QStringList{"pause", "resume", "disable", "routine", "auto", "review",
+                               "auto-on", "recall-on", "recall-off"}.contains(op)) {
+            check(learning.configure(op));
+            if (op == "disable")
+                check(scheduleLearning(false, agent));
+        } else if (op == "check") {
+            auto quota = extractorFor(*spec).quota();
+            if (!spec->percentages())
+                return Object{{"signed_in", !quota.blocked}};
+            return Object{
+                {"weekly_available", quota.used >= 0 && quota.reset > QDateTime::currentSecsSinceEpoch()}};
+        } else if (op == "run") {
+            auto now = QDateTime::currentSecsSinceEpoch();
+            const auto saved = learning.status(now)["saved"].toInt();
+            check(learning.process(extractorFor(*spec), now));
+            if (learning.enabled())
+                (void)maintainLibrary(db);
+            if (learning.status(now)["saved"].toInt() > saved)
+                (void)indexNotes(db, activeModel(db));
+            return Object{};
+        } else
+            require(op == "status");
+        auto result = learning.status(QDateTime::currentSecsSinceEpoch());
+        return result;
+    }
     if (cmd == "scope")
         return scopeCommand(a, scopes);
     if (cmd == "inbox")
-        return inbox(a, s);
+        return inbox(a, s, db);
     if (cmd == "get") {
         a.allow({"cwd"});
         return visible(s, take(scopes.decide(a.opt("cwd", QDir::currentPath()))), a.one()).toJson();
@@ -368,6 +469,15 @@ QJsonValue run(QString cmd, Args &a)
         return rows;
     }
     if (cmd == "import") {
+        if (a.words.value(0) == "refine") {
+            a.pop();
+            a.allow({"dry-run", "preview"});
+            require(a.has("dry-run") != a.has("preview"));
+            require(a.has("dry-run") || !a.opt("preview").trimmed().isEmpty());
+            const auto batch = a.one();
+            const auto owner = take(importProvider(db, batch));
+            return take(refineImport(db, batch, extractorFor(*providerFor(owner), true), a.opt("preview")));
+        }
         if (!a.words.isEmpty()) {
             a.allow();
             require(a.pop() == "rollback");
@@ -448,6 +558,15 @@ int main(int argc, char **argv)
             return hook(a.one(), a.opt("agent"));
         }
         auto result = run(cmd, a);
+        if (cmd == "search" || cmd == "get") {
+            QStringList hits;
+            if (cmd == "get")
+                hits << result.toObject()["id"].toString();
+            else
+                for (const auto &hit : result.toArray())
+                    hits << hit.toObject()["id"].toString();
+            publishRecall(qEnvironmentVariable("BRAIN_AGENT", detectedAgent()), hits);
+        }
         if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && args.value(0) == "accept")) {
             Database db;
             if (db.open(Paths::fromEnvironment().databasePath())) {

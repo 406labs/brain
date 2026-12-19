@@ -1,0 +1,38 @@
+#pragma once
+#include <brain/store.h>
+#include <QMap>
+
+namespace brain {
+struct Document {
+    qint64 id = 0;
+    QString name, digest, text; // name may include the dropped folder's relative path
+    QByteArray bytes;
+    qint64 size = 0;
+    bool searchable = false, partial = false;
+};
+
+struct DocumentHit {
+    QString memoryId, name, snippet;
+    qint64 fileId;
+};
+
+struct CollectionInfo {
+    int count = 0;
+    QString root;
+};
+
+// Desktop only. Existing files are represented by metadata until explicitly read.
+class Documents {
+    Database &db;
+public:
+    explicit Documents(Database &database) : db(database) {}
+    Result<QList<Document>> list(const QString &memoryId);
+    Result<QByteArray> bytes(const QString &memoryId, qint64 id);
+    Result<QString> text(const QString &memoryId, qint64 id);
+    Result<QList<DocumentHit>> search(const QString &query);
+    Result<QMap<QString, CollectionInfo>> collections();
+    Result<QMap<qint64, QList<qint64>>> related(const QString &memoryId);
+    Result<Memory> save(const QString &memoryId, int rev, MemoryFields fields,
+                        const QMap<qint64, QString> &original, const QList<Document> &files);
+};
+} // namespace brain

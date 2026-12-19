@@ -5,6 +5,8 @@
 #include "brain/ids.h"
 #include "brain/result.h"
 #include "brain/types.h"
+#include <QHash>
+#include <QStringList>
 
 #include <memory>
 #include <optional>
@@ -30,6 +32,7 @@ struct MemoryFilter
     std::optional<MemoryStatus> status; // unset: every status
     QString areaPrefix;                 // this area and everything under it; empty: every area
     int limit = 0;                      // 0: no limit
+    bool withoutDocuments = false;
 };
 
 struct ProposalFilter
@@ -144,6 +147,9 @@ public:
     // outside any transaction, so this is how a stale one is dropped.
     Outcome putEmbedding(const QString &memoryId, const QString &modelId, const QString &contentHashAtEmbedTime,
                          const std::vector<float> &vector);
+
+    // Owner's local visualization only. Includes private and sealed notes.
+    Result<QHash<QString, std::vector<float>>> mapEmbeddings(const QStringList &ids, const QString &modelId);
 
     // For tests: replaces the id generator, e.g. to force collisions.
     void setIdGenerator(IdGenerator generator);

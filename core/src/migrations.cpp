@@ -168,6 +168,71 @@ const std::vector<Migration> &migrations()
 {
     static const std::vector<Migration> list = {
         {1, kSchemaV1},
+        {2, R"sql(
+CREATE TABLE learning_turns(
+  id INTEGER PRIMARY KEY, session TEXT NOT NULL, turn TEXT NOT NULL,
+  project TEXT NOT NULL, question TEXT NOT NULL, answer TEXT, touched INTEGER NOT NULL,
+  UNIQUE(session, turn)
+);
+CREATE TABLE learning_seen(digest TEXT PRIMARY KEY NOT NULL, processed INTEGER NOT NULL);
+CREATE TABLE learning_runs(
+  id INTEGER PRIMARY KEY, started INTEGER NOT NULL, resets INTEGER NOT NULL,
+  before_pct REAL NOT NULL, charge REAL NOT NULL, state TEXT NOT NULL,
+  saved INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, duplicates INTEGER DEFAULT 0,
+  batch TEXT
+);
+)sql"},
+        {3, R"sql(
+ALTER TABLE learning_turns RENAME TO codex_turns;
+CREATE TABLE learning_turns(
+  id INTEGER PRIMARY KEY, session TEXT NOT NULL, turn TEXT NOT NULL,
+  project TEXT NOT NULL, question TEXT NOT NULL, answer TEXT, touched INTEGER NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('codex','claude')),
+  UNIQUE(provider, session, turn)
+);
+INSERT INTO learning_turns SELECT *, 'codex' FROM codex_turns;
+DROP TABLE codex_turns;
+ALTER TABLE learning_runs ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex' CHECK(provider IN ('codex','claude'));
+CREATE INDEX learning_runs_provider ON learning_runs(provider,started);
+ALTER TABLE learning_runs ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0;
+UPDATE learning_runs SET tokens=coalesce((SELECT coalesce(json_extract(value,'$.input_tokens'),0)
+    + coalesce(json_extract(value,'$.output_tokens'),0) FROM settings WHERE key='usage/'||learning_runs.id AND json_valid(value)),0);
+)sql"},
+        {4, R"sql(
+-- Provider ids are validated by the registry. Preserve existing turn and usage identities.
+ALTER TABLE learning_turns RENAME TO old_turns;
+CREATE TABLE learning_turns(
+  id INTEGER PRIMARY KEY, session TEXT NOT NULL, turn TEXT NOT NULL,
+  project TEXT NOT NULL, question TEXT NOT NULL, answer TEXT, touched INTEGER NOT NULL,
+  provider TEXT NOT NULL CHECK(length(provider)>0),
+  UNIQUE(provider, session, turn)
+);
+INSERT INTO learning_turns SELECT * FROM old_turns;
+DROP TABLE old_turns;
+ALTER TABLE learning_runs RENAME TO old_runs;
+CREATE TABLE learning_runs(
+  id INTEGER PRIMARY KEY, started INTEGER NOT NULL, resets INTEGER NOT NULL,
+  before_pct REAL NOT NULL, charge REAL NOT NULL, state TEXT NOT NULL,
+  saved INTEGER DEFAULT 0, pending INTEGER DEFAULT 0, duplicates INTEGER DEFAULT 0,
+  batch TEXT, provider TEXT NOT NULL CHECK(length(provider)>0), tokens INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO learning_runs SELECT * FROM old_runs;
+DROP TABLE old_runs;
+CREATE INDEX learning_runs_provider ON learning_runs(provider,started);
+)sql"},
+        {5, R"sql(
+CREATE TABLE documents(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  memory_id TEXT NOT NULL REFERENCES memories(id),
+  digest TEXT NOT NULL, bytes BLOB NOT NULL, partial INTEGER NOT NULL,
+  UNIQUE(memory_id, digest)
+);
+-- Keep file text out of agent search, embedding inputs and memory history.
+CREATE VIRTUAL TABLE document_text USING fts5(name, content, tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER document_remove AFTER DELETE ON documents BEGIN
+  DELETE FROM document_text WHERE rowid=old.id;
+END;
+)sql"},
     };
     return list;
 }

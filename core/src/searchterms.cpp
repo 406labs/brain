@@ -1,5 +1,6 @@
 #include "searchterms_p.h"
 
+#include <QRegularExpression>
 #include <QSet>
 
 #include <algorithm>
@@ -260,6 +261,60 @@ bool isStopword(const QString &folded)
     return stopwords().contains(folded);
 }
 
+SearchIntent searchIntent(const QString &query, bool allowImplicit)
+{
+    SearchIntent intent{query, {}, {}};
+    // A bare name after a preposition is tentative until we check visible projects.
+    static const QRegularExpression qualifier(
+        QStringLiteral(R"(\b(?:)"
+                       R"((?:on|in|for|from)\s+(?:the\s+)?%1\s+(?:repo(?:sitory)?|project)\b)"
+                       R"(|(?:repo|project):%1)"
+                       R"(|(?:en|del|para)\s+(?:el\s+)?(?:repo(?:sitorio)?|proyecto)\s+(?:de\s+)?%1)"
+                       R"(|(?:in|on|for|from|en|para)\s+%1[.?!]?\s*$))")
+            .arg(R"((?:[\w.-]+/)?([\w-]+(?:\.[\w-]+)*))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    const auto match = qualifier.match(query);
+    if (match.hasMatch() && (allowImplicit || match.capturedStart(4) < 0)) {
+        const auto name = match.captured(match.lastCapturedIndex()).toCaseFolded();
+        const auto subject = QString(query).remove(match.capturedStart(), match.capturedLength()).trimmed();
+        const bool explicitName = match.capturedStart(2) >= 0;
+        const bool generic = isStopword(name) || name == "current" || name == "local" || name == "another";
+        if ((explicitName || !generic) && !significantTerms(subject).isEmpty()) {
+            intent.project = name;
+            intent.subject = subject;
+            intent.implicitProject = match.capturedStart(4) >= 0;
+        }
+    }
+
+    // A leading project before a named tool is tentative too. A bare "name cli" is the tool.
+    static const QRegularExpression leading(
+        R"(^\s*([\w.-]+)\s+[\w.-]+\s+cli\b)",
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    const auto prefix = leading.match(intent.subject);
+    if (allowImplicit && intent.project.isEmpty() && prefix.hasMatch() && !isStopword(foldTerm(prefix.captured(1)))) {
+        intent.project = prefix.captured(1).toCaseFolded();
+        intent.implicitProject = true;
+        intent.subject = intent.subject.mid(prefix.capturedEnd(1)).trimmed();
+    }
+
+    // The executable and the full tool name are interchangeable. "CLI" or
+    // "usage" by itself is not evidence that a note is about the named tool.
+    static const QRegularExpression namedCli(
+        R"(\b(gh|github)\s+cli\b|^\s*([\p{L}\p{N}]+)\s+cli(?:\s+(?:usage|commands|examples|help)\b|[.?!]?\s*$))",
+        QRegularExpression::CaseInsensitiveOption);
+    const auto tool = namedCli.match(intent.subject);
+    if (tool.hasMatch()) {
+        const auto name = tool.captured(tool.lastCapturedIndex()).toCaseFolded();
+        if (name == "gh" || name == "github")
+            intent.toolNames = {"gh", "github cli"};
+        else if (!isStopword(name))
+            intent.toolNames = {name};
+    }
+    if (intent.toolNames.size() == 1 && intent.toolNames.first().size() > 3 && tool.capturedLength() == intent.subject.size())
+        intent.subject = intent.toolNames.first() + " cli";
+    return intent;
+}
+
 QList<KeywordTerm> keywordTerms(const QString &query, bool dropStopwords, int maxTerms)
 {
     QList<KeywordTerm> out;
@@ -278,14 +333,14 @@ QList<KeywordTerm> keywordTerms(const QString &query, bool dropStopwords, int ma
     return out;
 }
 
-QString ftsQuery(const QList<KeywordTerm> &terms)
+QString ftsQuery(const QList<KeywordTerm> &terms, bool requireAll)
 {
     QString out;
     for (const KeywordTerm &term : terms) {
         QString quoted = term.text;
         quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
         if (!out.isEmpty())
-            out += QLatin1String(" OR ");
+            out += requireAll ? QLatin1String(" AND ") : QLatin1String(" OR ");
         out += QLatin1Char('"') + quoted + QLatin1Char('"');
     }
     return out;
@@ -483,6 +538,45 @@ QString snippet(const QString &body, const QList<KeywordTerm> &terms, const QLis
     if (end < plain.size())
         appendEllipsis(out, false);
     return out;
+}
+
+QString recallSnippet(const QString &body, const QList<KeywordTerm> &terms,
+                      const QList<IdentifierTerm> &identifiers, int maxChars)
+{
+    const auto plain = body.simplified();
+    if (plain.size() <= maxChars)
+        return plain;
+
+    // A complete sentence often contains the answer. A centred window can
+    // lose its subject or a qualifier when the matching word is near the end.
+    static const QRegularExpression boundary(R"((?<=[.!?])\s+|\n+)");
+    QString best;
+    int bestScore = -1;
+    for (const auto &part : body.split(boundary, Qt::SkipEmptyParts)) {
+        const auto sentence = part.simplified();
+        if (sentence.isEmpty())
+            continue;
+        const auto words = significantTerms(sentence);
+        int score = 0;
+        for (const auto &term : terms)
+            score += words.contains(term.folded);
+        // Introductions often state the policy before a longer list of steps.
+        if (bestScore == -1 && score >= 2 && sentence.size() <= maxChars)
+            ++score;
+        const auto folded = caseFold(sentence);
+        for (const auto &id : identifiers)
+            // Acronyms already contribute one word. Only prioritise literal codes and paths.
+            if (!id.wholeWord && folded.contains(id.folded))
+                score += terms.size() + 1;
+        if (score > bestScore) {
+            best = sentence;
+            bestScore = score;
+        }
+    }
+    if (bestScore > 0 && best.size() <= maxChars && best.size() >= 25)
+        return best;
+    // Allow room for both ellipses without clipping a final word in the hook.
+    return snippet(bestScore > 0 && best.size() > maxChars ? best : body, terms, identifiers, maxChars - 2);
 }
 
 } // namespace brain::detail

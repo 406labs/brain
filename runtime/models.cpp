@@ -24,7 +24,7 @@ class Client : public Embedder
 
   public:
     explicit Client(QString id) : m(lookup(id)) {}
-    QString modelId() const override { return m.id + "-q8-v1"; }
+    QString modelId() const override { return m.embeddingKey(); }
     std::optional<std::vector<float>> embed(const QString &text, const QDeadlineTimer &d) override
     {
         return send(text, d, false);
@@ -72,6 +72,7 @@ Result<QList<SearchResult>> hybrid(Database &db, SearchRequest r, int timeout)
 {
     Search search(db);
     SearchTuning tuning;
+    tuning.focused = true;
     // A single uncommon word in a full question is often incidental. Keep the
     // lower threshold for terse lookups. Exact identifiers always qualify.
     if (r.mode == SearchMode::Injection && r.query.simplified().count(' ') >= 3)
@@ -82,7 +83,9 @@ Result<QList<SearchResult>> hybrid(Database &db, SearchRequest r, int timeout)
                             (timeout <= 0 || r.query.startsWith('/') || r.query.simplified().count(' ') < 3)))
         return search.run(r);
     Client client(id);
-    tuning.cosineThreshold = id == "gemma" ? ModeValue{0.63, 0.78} : ModeValue{0.78, 0.85};
+    tuning.cosineThreshold = id == "gemma" ? ModeValue{0.675, 0.78} : ModeValue{0.825, 0.85};
+    tuning.semanticWindow = id == "gemma" ? 0.065 : 0.04;
+    tuning.rrfK = 5;
     tuning.embedTimeoutMs = {3500, double(timeout)};
     search.setTuning(tuning);
     search.setEmbedder(&client);

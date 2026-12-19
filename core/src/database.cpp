@@ -489,6 +489,14 @@ Outcome Database::openReadOnly()
     return Outcome::success();
 }
 
+Result<int> Database::dataVersion()
+{
+    auto version = prepare("PRAGMA data_version");
+    if (!version.next())
+        return version.outcome();
+    return version.intValue(0);
+}
+
 Result<int> Database::schemaVersion()
 {
     if (!m_db)
