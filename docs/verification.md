@@ -16,6 +16,28 @@ These prompts were also used for tuning. They provide no independent estimate of
 
 The real application build spent about nine seconds in Metal startup here. The CPU helper returned a cross-language result on first search in 0.64 s with Granite and 0.70 s with Gemma. A cold hook gives the helper up to 155 ms, then uses keyword results. The CLI has a 275 ms watchdog inside the process. The watchdog cannot bound external launcher overhead.
 
+## Independent recall check
+
+On December 19, 2026, a separate set of 32 prompts tested the existing thresholds without retuning. Each of 16 synthetic notes had one question with an intended answer. Six questions crossed languages, six paraphrased the note, and four used literal terms or identifiers. Eight more questions touched on a similar topic without an answer in the library. The remaining eight were unrelated.
+
+| Mode | Intended note ranked first | Intended note injected | Injections with no answer |
+| --- | ---: | ---: | ---: |
+| Keywords only | 4/16 | 4/16 | 0/16 |
+| EmbeddingGemma 2 | 16/16 | 6/16 | 0/16 |
+| Granite 97M | 14/16 | 10/16 | 0/16 |
+
+The CLI search and the prompt hook use different thresholds. For instance, the English question about overnight bicycle parking found the Spanish note with both models. Only Granite sent it to the agent. An injection counts as a hit if it includes the intended note anywhere. The no-answer column counts prompts that caused any injection. These results describe a small, warm, synthetic library. They do not measure cold startup or the relevance of every additional result.
+
+To repeat the check, supply a local directory containing the two verified model files named `gemma.gguf` and `granite.gguf`.
+
+```sh
+cmake -S . -B build
+cmake --build build --target recall_eval -j
+build/tests/recall_eval "$MODEL_DIRECTORY" > build/recall-results.json
+```
+
+The evaluator creates a temporary profile, indexes the notes, and runs the real CLI and Codex prompt hook in a fresh session per question. It requires local sockets. It never calls a provider or downloads weights. Each JSON row includes the question, expected-answer flag, rank (zero for missing), result count and hook outcome.
+
 ## Checks and limits
 
 The test suite covers the store, search, migrations, competing writers, backups, export, CLI lifecycle, isolated hook installation and restoration, session recall and compaction, 30-item synthetic import and rollback, all four window tabs, graphical edits, archive and restore, inbox review, and corrupt model rejection. Real GGUF tests reused the spike downloads. Interrupted HTTP download and resume were not tested against a live server.

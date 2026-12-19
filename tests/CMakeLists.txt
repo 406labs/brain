@@ -53,3 +53,10 @@ if(APPLE)
              "$<TARGET_BUNDLE_DIR:brain-window>")
     set_tests_properties(bundle_smoke PROPERTIES TIMEOUT 60)
 endif()
+
+# Opt-in evaluation with locally staged weights, separate from the offline suite.
+add_executable(recall_eval EXCLUDE_FROM_ALL recall_eval.cpp)
+target_link_libraries(recall_eval PRIVATE brain-runtime Qt6::Test)
+target_compile_definitions(recall_eval PRIVATE CLI_PATH="$<TARGET_FILE:brain>")
+add_dependencies(recall_eval brain)
+brain_enable_warnings(recall_eval)
