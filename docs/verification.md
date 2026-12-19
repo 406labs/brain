@@ -23,3 +23,17 @@ The test suite covers the store, search, migrations, competing writers, backups,
 The original hook experiments tested context delivery with dummy hooks. The Codex report records the rerun of the one test affected by the temporary folder collision. The live user's agent configs have not been connected to the finished hooks. Registration checks do not imply approval or model receipt. No personal corpus has been imported. The review after a week of real use remains outstanding.
 
 The earlier [Codex](spike/codex.md), [Claude](spike/claude-hooks.md) and [embedding](spike/embeddings.md) reports record experiments. The shipped installer deliberately leaves shell permissions and trust unchanged. The CLI uses Qt Network for local sockets. The helper is a separate executable. The app stays usable without a model.
+
+## macOS development build
+
+CI checks out the pinned llama.cpp revision, installs Qt Quick with Homebrew and runs CTest.
+Run the same build commands as in the README on a Mac with Qt installed. The headless tests
+need local sockets and access to Apple Vision for the generated OCR fixtures. They use temporary
+profiles and simulated learning providers.
+
+- The bundle test copies Brain.app to a path with spaces, starts it with an empty profile,
+  writes a note through the bundled CLI and finds it after relaunch.
+- Migration tests open each older schema with a Private memory twice and check the search index.
+- Recovery tests reopen a backup in a separate location and verify sealed attachment bytes and search.
+- The long-session test advances a simulated clock through 145 turns per provider. It reopens
+  the database between batches and checks that each eligible turn reaches its provider once.

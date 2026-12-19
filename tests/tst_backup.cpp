@@ -2,6 +2,7 @@
 #include "testsupport.h"
 
 #include <brain/backup.h>
+#include <brain/documents.h>
 #include <brain/scopes.h>
 #include <brain/search.h>
 
@@ -62,6 +63,35 @@ private slots:
     void roundTrip();
     void aBackupIsOneMomentInTime();
     void restoredBackupIsAWorkingDatabase();
+    void restoreSealedCollection()
+    {
+        Document file;
+        file.name = "Records/2026/receipt.pdf";
+        file.bytes = QByteArray("test\0data", 9);
+        file.digest = "fixture";
+        file.text = "Narwhal receipt";
+        const auto saved = Documents(t->db).save("", 0, draft("Local collection", "general"), {}, {file});
+        VERIFY_OK(saved);
+        QCOMPARE(saved->sensitivity, Sensitivity::Sealed);
+        const auto snapshot = Backup(t->db, t->env.paths(), t->clock).create();
+        VERIFY_OK(snapshot);
+        const auto path = t->env.root() + "/restored.db";
+        QVERIFY(QFile::copy(snapshot->path, path));
+        Database db;
+        VERIFY_OK(db.open(path));
+        Documents files(db);
+        const auto hits = files.search("narwhal");
+        VERIFY_OK(hits);
+        QCOMPARE(hits->size(), 1);
+        const auto hit = hits->first();
+        QCOMPARE(hit.memoryId, saved->id);
+        QCOMPARE(hit.name, file.name);
+        const auto bytes = files.bytes(hit.memoryId, hit.fileId);
+        VERIFY_OK(bytes);
+        QCOMPARE(*bytes, file.bytes);
+        QCOMPARE(count(db, "SELECT count(*) FROM memories WHERE sensitivity='sealed'"), 1);
+        VERIFY_OK(db.integrityCheck());
+    }
     void keepsTheNewestTen();
     void onlyBackupsAreEverRemoved();
     void severalInTheSameSecond();

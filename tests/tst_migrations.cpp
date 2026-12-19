@@ -64,6 +64,33 @@ class MigrationsTest : public QObject
     Q_OBJECT
 
 private slots:
+    void upgradeEverySchemaWithExistingMemory()
+    {
+        const auto &all = detail::migrations();
+        for (size_t n = 1; n < all.size(); ++n) {
+            TestEnv env;
+            VERIFY_OK(env.paths().ensureDataDir());
+            sqlite3 *raw = nullptr;
+            QCOMPARE(sqlite3_open(env.databasePath().toUtf8().constData(), &raw), SQLITE_OK);
+            VERIFY_OK(detail::applyMigrations(raw, std::vector<detail::Migration>(all.begin(), all.begin() + n)));
+            QCOMPARE(sqlite3_exec(raw, R"sql(
+                INSERT INTO memories(id,rev,title,body,kind,area,sensitivity,status,origin,provenance,
+                                     content_hash,created_at,updated_at)
+                VALUES('m_12345678',2,'Archive','Lighthouse','fact','general','private','active','user',
+                       'user-confirmed','fixture','2026-12-18T14:03:22Z','2026-12-18T14:03:22Z');
+            )sql", nullptr, nullptr, nullptr), SQLITE_OK);
+            QCOMPARE(sqlite3_close(raw), SQLITE_OK);
+            for (int pass = 0; pass < 2; ++pass) {
+                Database db;
+                VERIFY_OK(db.open(env.databasePath()));
+                QCOMPARE(count(db, "PRAGMA user_version"), all.back().version);
+                QCOMPARE(count(db, "SELECT count(*) FROM memories WHERE rev=2 AND sensitivity='private' "
+                                   "AND id='m_12345678' AND body='Lighthouse'"), 1);
+                QCOMPARE(count(db, "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'lighthouse'"), 1);
+                VERIFY_OK(db.integrityCheck());
+            }
+        }
+    }
     void upgradeCodexLearning()
     {
         TestEnv env;

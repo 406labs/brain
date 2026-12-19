@@ -500,6 +500,48 @@ class LearningTest : public QObject
         QCOMPARE(calls, 1);
         QCOMPARE(l.status(now + 1301)["queued"].toInt(), 0);
     }
+    void longSessionSurvivesRestarts()
+    {
+        TestStore f;
+        VERIFY_OK(f.opened);
+        constexpr int turns = 145;
+        for (const auto &spec : providers()) {
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            for (int i = 0; i < turns; ++i) {
+                auto turn = payload(QString::number(i));
+                turn[spec.turnField] = QString::number(i);
+                turn["prompt"] = QString("Remember milestone %1 for this project.").arg(i);
+                pair(learner, turn, 100 + 60 * i);
+            }
+        }
+        const auto last = 110 + 60 * (turns - 1);
+        for (const auto &spec : providers()) {
+            QStringList received;
+            Extractor worker{[] { return Allowance{10, 100000}; },
+                [&](const QJsonArray &batch) {
+                    for (const auto &entry : batch)
+                        received << entry.toObject()["question"].toString();
+                    return QJsonObject{{"memories", QJsonArray{}}};
+                }, spec.id};
+            VERIFY_OK(Learning(f.db, spec.id).process(worker, last + 599));
+            QVERIFY(received.isEmpty());
+            for (int i = 0; i < turns; i += 12) {
+                f.db.close();
+                VERIFY_OK(f.db.open(f.env.databasePath()));
+                Learning learner(f.db, spec.id);
+                VERIFY_OK(learner.process(worker, last + 600 + i * 5));
+                QCOMPARE(received.size(), qMin(i + 12, turns));
+            }
+            for (int i = 0; i < turns; ++i)
+                QCOMPARE(received.at(i), QString("Remember milestone %1 for this project.").arg(i));
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.process(worker, last + 3600));
+            QCOMPARE(received.size(), turns);
+            QCOMPARE(learner.status(last + 3600)["queued"].toInt(), 0);
+        }
+        VERIFY_OK(f.db.integrityCheck());
+    }
     void queueAndRollback()
     {
         TestStore f;

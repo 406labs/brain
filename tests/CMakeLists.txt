@@ -45,3 +45,9 @@ target_sources(tst_window PRIVATE ../app/window.h ../app/cortex.h ../app/cortex.
 target_include_directories(tst_window PRIVATE ../app)
 qt_add_resources(tst_window test_ui PREFIX "/" BASE "../app" FILES "../app/Main.qml" "../app/SettingsView.qml" "../app/MemoryMap.qml" "../app/CollectionView.qml" "../app/Glyph.qml" "../app/atlas/cortex.bin" "../app/atlas/LICENSE")
 set_property(TEST tst_window APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+
+if(APPLE)
+    add_test(NAME bundle_smoke COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/bundle.sh"
+             "$<TARGET_BUNDLE_DIR:brain-window>")
+    set_tests_properties(bundle_smoke PROPERTIES TIMEOUT 60)
+endif()
