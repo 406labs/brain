@@ -10,6 +10,13 @@ bundle="$profile/Test Install/Brain.app"
 mkdir -p "$profile/Test Install"
 ditto "$1" "$bundle"
 bin="$bundle/Contents/MacOS"
+icon=$(plutil -extract CFBundleIconFile raw "$bundle/Contents/Info.plist")
+test "$icon" = Brain.icns
+iconutil -c iconset "$bundle/Contents/Resources/$icon" -o "$profile/Brain.iconset"
+for size in 16 32 128 256 512; do
+    test -s "$profile/Brain.iconset/icon_${size}x${size}.png"
+    test -s "$profile/Brain.iconset/icon_${size}x${size}@2x.png"
+done
 test -x "$bin/brain-embed"
 test -x "$bin/brain-cli"
 "$bin/Brain" --smoke
