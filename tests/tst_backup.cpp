@@ -9,6 +9,8 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QLockFile>
+#include <QSemaphore>
 #include <QThread>
 
 #include <atomic>
@@ -95,6 +97,7 @@ private slots:
     void keepsTheNewestTen();
     void onlyBackupsAreEverRemoved();
     void severalInTheSameSecond();
+    void concurrentBackups();
     void theNewBackupSurvivesAClockThatWentBack();
     void verifyFindsDamage();
     void failuresLeaveNothingBehind();
@@ -420,6 +423,50 @@ void BackupTest::severalInTheSameSecond()
     const auto next = backup.create();
     VERIFY_OK(next);
     QCOMPARE(next->fileName, QStringLiteral("brain-20261218T140322Z-14.db"));
+}
+
+void BackupTest::concurrentBackups()
+{
+    fill();
+    const auto paths = t->env.paths();
+    VERIFY_OK(paths.ensureBackupsDir());
+    QLockFile held(paths.backupsDir() + "/.brain-backup.lock");
+    QVERIFY(held.tryLock());
+    Database impatient;
+    VERIFY_OK(impatient.open(t->env.databasePath(), {Database::Mode::ReadOnly, 0}));
+    QVERIFY(Backup(impatient, paths, t->clock).create().outcome().isBusy());
+    held.unlock();
+    QVERIFY(entries(paths.backupsDir()).isEmpty());
+
+    constexpr int count = 4;
+    QSemaphore ready, start;
+    QList<QThread *> threads;
+    std::atomic<int> made{0};
+    for (int i = 0; i < count; ++i) {
+        auto thread = QThread::create([&] {
+            Database db;
+            const auto opened = openReadOnly(db, paths.databasePath());
+            ready.release();
+            start.acquire();
+            if (opened && Backup(db, paths, t->clock).create())
+                ++made;
+        });
+        threads.append(thread);
+        thread->start();
+    }
+    ready.acquire(count);
+    start.release(count);
+    for (auto thread : threads) {
+        thread->wait();
+        delete thread;
+    }
+    QCOMPARE(made.load(), count);
+    auto backups = Backup(t->db, paths, t->clock).list();
+    VERIFY_OK(backups);
+    QCOMPARE(backups->size(), count);
+    QCOMPARE(entries(paths.backupsDir()).size(), count);
+    for (const auto &backup : *backups)
+        VERIFY_OK(Backup::verify(backup.path));
 }
 
 void BackupTest::theNewBackupSurvivesAClockThatWentBack()

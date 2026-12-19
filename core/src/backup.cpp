@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <QThread>
 
@@ -171,6 +172,19 @@ Result<BackupInfo> Backup::create()
     BRAIN_TRY(m_paths.ensureBackupsDir());
 
     const QString dir = m_paths.backupsDir();
+    // Name allocation, partial-file cleanup and retention share a directory
+    // across the window, CLI and workers, even on read-only DB connections.
+    QLockFile lock(dir + QStringLiteral("/.brain-backup.lock"));
+    lock.setStaleLockTime(0);
+    QElapsedTimer wait;
+    wait.start();
+    while (!lock.tryLock()) {
+        if (lock.error() != QLockFile::LockFailedError)
+            return Outcome::error(QStringLiteral("cannot lock the backup folder"));
+        if (wait.elapsed() >= m_db.busyTimeoutMs())
+            return Outcome::busy(QStringLiteral("another backup is in progress"));
+        QThread::msleep(10);
+    }
     ParsedName name;
     name.stamp = m_clock->now().toUTC().toString(kNameFormat);
     for (const Listed &existing : listBackups(dir)) {
@@ -191,7 +205,10 @@ Result<BackupInfo> Backup::create()
             return copied;
         return Outcome::error(QStringLiteral("no backup was made: %1").arg(copied.message()));
     }
-    QFile::setPermissions(partialPath, QFile::ReadOwner | QFile::WriteOwner);
+    if (!QFile::setPermissions(partialPath, QFile::ReadOwner | QFile::WriteOwner)) {
+        removeWithSideFiles(partialPath);
+        return Outcome::error(QStringLiteral("cannot protect the backup file"));
+    }
     if (QFileInfo::exists(finalPath) || !QFile::rename(partialPath, finalPath)) {
         removeWithSideFiles(partialPath);
         return Outcome::error(QStringLiteral("cannot write the backup file %1").arg(finalPath));
