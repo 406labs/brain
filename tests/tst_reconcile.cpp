@@ -339,6 +339,32 @@ class ReconcileTest : public QObject
         VERIFY_OK(f.store->setSetting("model", "other"));
         QVERIFY(reconcile(f.db)->pairs.isEmpty());
     }
+    void projectNames()
+    {
+        const QString home = "/nonexistent/home";
+        const QString prefix = "-nonexistent-home-";
+        QCOMPARE(importProjectName(prefix + "-t3-worktrees-brain-3b6b6e5f-727d9af87af60ff0", home), "brain");
+        QCOMPARE(importProjectName(prefix + "-t3-worktrees-pi-vnext-3b6b6e5f-727d9af87af60ff0", home), "pi-vnext");
+        QCOMPARE(importProjectName(prefix + "-t3-scratch-2026-12-18-plan-de61af60", home), QString());
+
+        const QSet<QString> known{"player", "brain", "pi-vnext", "pi-vnext-prototype"};
+        QCOMPARE(projectFromContent("Player aspect ratio choices", known), "player");
+        QCOMPARE(projectFromContent("brain-app-direction", known), "brain");
+        QCOMPARE(projectFromContent("## Task 2: pi-vnext prototype tokens", known), "pi-vnext-prototype");
+        QCOMPARE(projectFromContent("Move Brain notes into Player", known), QString());
+        QCOMPARE(projectFromContent("Brainstorm the release", known), QString());
+
+        TestStore f;
+        VERIFY_OK(f.store->create(draft("Release from main.", "project/player"), theUser()));
+        for (const auto &[source, area] : {std::pair{"claude", "project/garden"},
+                                           std::pair{"codex", "project/orchard-release-testing"}}) {
+            auto p = add(f, source, QString("Sign the %1 build before upload.").arg(area), "Signing", area);
+            VERIFY_OK(p);
+            VERIFY_OK(f.store->accept(p->id, theUser()));
+        }
+        // Areas named after Codex tasks don't count as projects.
+        QCOMPARE(*knownProjects(f.db), (QSet<QString>{"player", "garden"}));
+    }
 };
 QTEST_GUILESS_MAIN(ReconcileTest)
 #include "tst_reconcile.moc"

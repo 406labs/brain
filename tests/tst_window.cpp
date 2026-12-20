@@ -1672,6 +1672,88 @@ class WindowTest : public QObject
         QVERIFY(visualItem(root, "notifyPreviews")->property("checked").toBool());
     }
 
+    void recallStatistics()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        auto save = [&](QString body, QString area, Sensitivity level = Sensitivity::Normal) {
+            auto fields = draft(body, area);
+            fields.sensitivity = level;
+            auto m = f.store->create(fields, theUser());
+            return m ? m->id : QString();
+        };
+        const auto pref = save("Prefer the GitHub CLI for repositories.", "prefs");
+        const auto release = save("Sign the orchard build before upload.", "project/orchard");
+        save("Water the seedlings weekly.", "project/orchard");
+        save("Supplier phone list.", "general", Sensitivity::Private);
+        const auto at = QDateTime::currentSecsSinceEpoch();
+        for (const auto &[trigger, ids] : {std::pair{RecallTrigger::Session, QStringList{pref}},
+                                           std::pair{RecallTrigger::Prompt, QStringList{release}},
+                                           std::pair{RecallTrigger::Prompt, QStringList{release}},
+                                           std::pair{RecallTrigger::Prompt, QStringList{}}})
+            QVERIFY(RecallStats::enqueue(f.env.paths(), {at, "claude", trigger, ids}));
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(1150, 1300);
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        auto item = [root](const QString &name) { return visualItem(root, name); };
+        auto click = [&](QString name) {
+            auto control = item(name);
+            QVERIFY(control && control->isVisible() && control->isEnabled());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              control->mapToScene(control->boundingRect().center()).toPoint());
+        };
+        QTest::qWait(60);
+        click("settingsNav7");
+        QTRY_VERIFY(item("recallStatsPanel") && item("recallStatsPanel")->isVisible());
+        QVERIFY(item("keepRecallStats")->property("checked").toBool());
+        QVERIFY(item("top_promptList")->isVisible());
+        QVERIFY(item("top_sessionList")->isVisible());
+        QVERIFY(!item("top_explicitList")->isVisible());
+        QVERIFY(item("recallTimeline")->isVisible());
+        // Two of the three Normal memories were used. The private one is out of reach.
+        QCOMPARE(item("neverRecalledCount")->property("text").toString(), "1 of 3");
+        QVERIFY(item("libraryReach")->property("text").toString().contains("1 Private"));
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!shots.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("recallStats.png")));
+        }
+        // Recall budgets live in Controls.
+        click("settingsNav5");
+        click("budgetToggle");
+        QTRY_VERIFY(item("session_start_bytesBudget") && item("session_start_bytesBudget")->isVisible());
+        QCOMPARE(item("session_start_bytesBudget")->property("value").toInt(), 1200);
+        QVERIFY(w.setRecallBudget("prompt_memories", 3));
+        QVERIFY(!w.setRecallBudget("prompt_memories", 30));
+        click("resetBudget");
+        QCOMPARE(RecallBudget::load(f.db).promptMemories, 5);
+        QCOMPARE(item("prompt_memoriesBudget")->property("value").toInt(), 5);
+        if (!shots.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("recallBudget.png")));
+        }
+        click("settingsNav7");
+        // Switching tabs resets the scroll position. Let the layout settle before clicking.
+        QTest::qWait(60);
+        click("statsDays7");
+        QCOMPARE(item("settingsView")->property("statsDays").toInt(), 7);
+        QTest::qWait(60);
+        click("keepRecallStats");
+        QTRY_VERIFY(!RecallStats::enabled(f.db));
+        QVERIFY(!item("top_promptList")->isVisible());
+        QVERIFY(!item("statsEmpty")->isVisible());
+        click("keepRecallStats");
+        QTRY_VERIFY(RecallStats::enabled(f.db));
+        QVERIFY(item("statsEmpty")->isVisible());
+    }
     void settingsNavigation()
     {
         TestStore fixture;

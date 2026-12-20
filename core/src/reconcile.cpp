@@ -26,6 +26,10 @@ QString importProjectName(QString folder, const QString &homePath)
     if (!folder.startsWith(prefix))
         return folder.startsWith('-') ? QString() : folder;
     auto path = folder.mid(prefix.size());
+    // T3 Code keeps worktrees in ~/.t3/worktrees/<project>/<id>. The id never names the project.
+    static const QRegularExpression t3(R"(^-t3-worktrees-(.+)-[0-9a-f]{8}-[0-9a-f]{16}$)");
+    if (const auto m = t3.match(path); m.hasMatch() && !m.captured(1).contains(".."))
+        return m.captured(1);
     if (path.startsWith('-') || path.contains(".."))
         return {};
     const bool developer = path.startsWith("Developer-");
@@ -43,6 +47,11 @@ QString importProjectName(QString folder, const QString &homePath)
                         if (!resolved.projectParent.isEmpty() && !QFileInfo(candidate).isSymLink())
                             return resolved.projectPath();
                     }
+                    // The parent of paired frontend and backend checkouts recalls only their
+                    // shared area, so notes saved there belong in it.
+                    const auto front = Scopes::resolve(candidate + "/frontend");
+                    if (!front.projectParent.isEmpty() && !QFileInfo(candidate).isSymLink())
+                        return front.projectParent + "/shared";
                     return remaining;
                 }
                 directory = candidate;
@@ -87,6 +96,43 @@ QString projectForTask(const QString &name, const QSet<QString> &projects)
         }
     }
     return name;
+}
+
+Result<QSet<QString>> knownProjects(Database &db)
+{
+    QSet<QString> out;
+    auto q = db.prepare("SELECT DISTINCT substr(area, 9), origin, coalesce(source_agent, '') FROM memories "
+                        "WHERE status='active' AND area GLOB 'project/?*' AND area NOT GLOB 'project/*/*'");
+    while (q.next()) {
+        // Codex task imports name areas after tasks, so they can't vouch for a project.
+        const auto spec = providerFor(q.text(2));
+        if (q.text(1) != "import" || (spec && spec->format == ImportFormat::ProjectFiles))
+            out.insert(q.text(0));
+    }
+    if (q.failed())
+        return q.outcome();
+    return out;
+}
+
+QString projectFromContent(const QString &heading, const QSet<QString> &projects)
+{
+    // Claude names files with hyphens, so "brain-app-direction" and "Brain app direction" match alike.
+    static const QRegularExpression separators(R"([\s_-]+)");
+    const auto text = " " + heading.toLower().replace(separators, " ").trimmed() + " ";
+    QStringList found;
+    for (const auto &project : projects) {
+        const auto name = QString(project).toLower().replace(separators, " ").trimmed();
+        if (name.size() > 1 && text.contains(" " + name + " "))
+            found << project;
+    }
+    // "pi-vnext-prototype" also contains "pi-vnext"; the longer name is the more specific one.
+    std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.size() > b.size(); });
+    for (int i = found.size() - 1; i > 0; --i) {
+        const auto shorter = " " + QString(found.at(i)).replace(separators, " ") + " ";
+        if ((" " + QString(found.first()).replace(separators, " ") + " ").contains(shorter))
+            found.removeAt(i);
+    }
+    return found.size() == 1 ? found.first() : QString();
 }
 
 namespace

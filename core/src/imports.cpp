@@ -148,6 +148,17 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
     QSet<QString> incoming;
     QJsonObject privacy;
     QHash<QString, QString> folders;
+    auto stored = knownProjects(db);
+    if (!stored)
+        return stored.outcome();
+    auto known = stored.take();
+    // Projects named by this batch's own folders count too, so a first import can place its
+    // notes from scratch folders.
+    for (const auto &item : *items) {
+        const auto name = memoryProject("general", source, QDir::fromNativeSeparators(item.ref), folders);
+        if (!name.isEmpty() && !name.contains('/') && area::isValid("project/" + name))
+            known.insert(name);
+    }
     Store store(db);
     for (auto &item : *items) {
         if (limit && checked >= limit)
@@ -173,13 +184,19 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
         if (q.failed())
             return q.outcome();
         // Deduplication above uses the original source, even if display formatting changes.
-        if (providerFor(source))
+        // One note per file is curated, so the local policy decides. Codex task sections are raw
+        // session summaries and stay private until refinement turns them into notes.
+        if (const auto spec = providerFor(source); spec && spec->format == ImportFormat::ProjectFiles)
             p.fields.sensitivity.reset();
         if (const auto spec = providerFor(source); spec && spec->format == ImportFormat::TaskSections && p.fields.body)
             p.fields.body = codexBody(*p.fields.body);
         // Preserve the source hash across upgrades. A project folder supplies
         // scope for new imports, never permission to inject them.
-        const auto project = memoryProject("general", source, QDir::fromNativeSeparators(item.ref), folders);
+        auto project = memoryProject("general", source, QDir::fromNativeSeparators(item.ref), folders);
+        // Without a project folder, a note whose name or heading names one known project goes there.
+        if (project.isEmpty() && providerFor(source) && p.fields.area == QString("general"))
+            project = projectFromContent(
+                p.fields.title.value_or(p.fields.body.value_or("").section('\n', 0, 0).remove('#')), known);
         if (!project.isEmpty() && area::isValid("project/" + project) && SecretFilter::check(project))
             p.fields.area = "project/" + project;
         auto result = store.propose(p, Actor::forImport(item.ref, source));

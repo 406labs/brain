@@ -709,6 +709,8 @@ void ScopesTest::componentRepositories()
     QCOMPARE(Scopes::resolve(front).projectPath(), "frontend");
     QVERIFY(QDir().mkpath(back + "/.git"));
     QCOMPARE(importProjectName(encoded, home), "orchard-app/frontend");
+    // Notes saved from the pair's parent folder go to the area that folder recalls.
+    QCOMPARE(importProjectName(QString(parent).replace('/', '-'), home), "orchard-app/shared");
     QVERIFY(QDir().mkpath(parent + "/frontend.git/.git"));
     QCOMPARE(Scopes::resolve(parent + "/frontend.git").projectPath(), "frontend");
     const auto decision = scopes.decide(front + "/src");

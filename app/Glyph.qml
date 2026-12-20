@@ -54,6 +54,7 @@ Canvas {
             c.roundedRect(4,10,16,11,2,2)
             c.moveTo(7,10); c.lineTo(7,8); c.arc(12,8,5,Math.PI,2*Math.PI); c.lineTo(17,10)
             path([12,14,12,17]); break
+        case "recall": ring(12,12,3.5); ring(12,12,8.5); break
         case "usage": path([4,4,4,20,21,20]); path([9,15,9,12]); path([14,15,14,5]); path([19,15,19,9]); break
         case "archive": c.roundedRect(2,4,20,5,1,1); path([4,9,4,20,20,20,20,9]); path([10,13,14,13]); break
         case "plus": path([5,12,19,12]); path([12,5,12,19]); break

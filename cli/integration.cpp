@@ -15,6 +15,8 @@
 #include <QTimer>
 #include <QUuid>
 #include <brain/learning.h>
+#include <brain/recallbudget.h>
+#include <brain/recallstats.h>
 #include <brain/documents.h>
 #include <brain/store.h>
 #include <cstdlib>
@@ -360,7 +362,8 @@ int hook(QString op, QString agent)
             x.provenance = m.provenance;
             x.area = m.area;
             x.title = m.title;
-            x.snippet = m.body.left(160);
+            // Preferences are short rules. A brief excerpt lets several fit the session-start budget.
+            x.snippet = m.body.left(100);
             const auto content = m.area + " " + m.title + " " + m.keywords + " " + m.body;
             x.score = (!project.isEmpty() && projectWord.match(content).hasMatch() ? 8 : 0) +
                       (agentWord.match(content).hasMatch() ? 4 : 0) +
@@ -381,7 +384,9 @@ int hook(QString op, QString agent)
     QStringList emitted;
     QList<SearchResult> selected;
     const int used = state["bytes"].toInt();
-    int limit = qMin(start ? 600 : 1200, 9000 - used), n = 0;
+    const auto allowance = RecallBudget::load(db);
+    int limit = qMin(start ? allowance.sessionStartBytes : allowance.promptBytes, allowance.sessionBytes - used), n = 0;
+    const int most = start ? 8 : allowance.promptMemories;
     for (const auto &m : results) {
         if (state.value(m.id).toInt() == m.rev)
             continue;
@@ -397,15 +402,22 @@ int hook(QString op, QString agent)
         state[m.id] = m.rev;
         emitted << m.id;
         selected << m;
-        if (++n == 5)
+        if (++n == most)
             break;
     }
     if (n)
         text += "\n</brain>";
+    // Counts only: which memories reached which agent, never the prompt.
+    const auto count = [&](const QStringList &ids) {
+        if (RecallStats::enabled(db))
+            RecallStats::enqueue(paths, {QDateTime::currentSecsSinceEpoch(), agent,
+                                         start ? RecallTrigger::Session : RecallTrigger::Prompt, ids});
+    };
     if (text.isEmpty()) {
         // Even a turn with no hits can supply the topic for the next prompt.
         if (updateTopic)
             save(key, QJsonDocument(state).toJson(QJsonDocument::Compact));
+        count({});
         return 0;
     }
     if (text.toUtf8().size() > limit || budget.hasExpired() || !canDeliver(db, cwd, selected, agent) ||
@@ -418,8 +430,10 @@ int hook(QString op, QString agent)
         {"hookSpecificOutput", QJsonObject{{"hookEventName", start ? "SessionStart" : "UserPromptSubmit"},
                                            {"additionalContext", text}}}};
     auto data = QJsonDocument(output).toJson(QJsonDocument::Compact);
-    if (fwrite(data.constData(), 1, data.size(), stdout) == size_t(data.size()) && fflush(stdout) == 0)
+    if (fwrite(data.constData(), 1, data.size(), stdout) == size_t(data.size()) && fflush(stdout) == 0) {
         publishRecall(agent, emitted, true);
+        count(emitted);
+    }
     return 0;
 }
 } // namespace brain

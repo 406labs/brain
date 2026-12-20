@@ -14,6 +14,8 @@
 #include <brain/imports.h>
 #include <brain/notifications.h>
 #include <brain/privacy.h>
+#include <brain/recallbudget.h>
+#include <brain/recallstats.h>
 #include <brain/reconcile.h>
 #include <brain/search.h>
 #include <brain/store.h>
@@ -38,6 +40,8 @@ const QMap<QString, QString> usage{
     {"inbox", "list [--area A] [--agent NAME] | show ID | accept ID... | accept --all [--area A] [--agent "
               "NAME] | reject ID... [--reason R]"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
+    {"stats", "[--limit N] [--days N] | on | off | reset"},
+    {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
     {"backup", ""},
     {"reconcile", "[--dry-run]"},
     {"privacy", "classify|undo [--dry-run]"},
@@ -514,6 +518,36 @@ QJsonValue run(QString cmd, Args &a)
         auto x = take(Exporter(db).toMarkdown(a.opt("markdown"), a.has("force")));
         return Object{{"path", x.directory}, {"files", x.files}};
     }
+    if (cmd == "budget") {
+        QStringList names;
+        for (const auto &limit : RecallBudget::limits())
+            names << QString(limit.key).replace('_', '-');
+        a.allow(names);
+        if (!a.words.isEmpty()) {
+            require(a.one() == "reset");
+            check(RecallBudget::reset(db));
+        }
+        for (const auto &name : names)
+            if (a.has(name))
+                check(RecallBudget::set(db, QString(name).replace('-', '_'), a.number(name, 0)));
+        return RecallBudget::load(db).toJson();
+    }
+    if (cmd == "stats") {
+        a.allow({"limit", "days"});
+        RecallStats stats(db, paths);
+        const auto op = a.words.isEmpty() ? QString() : a.one();
+        if (op == "on" || op == "off") {
+            check(stats.setEnabled(op == "on"));
+            return Object{{"enabled", op == "on"}};
+        }
+        if (op == "reset") {
+            check(stats.reset());
+            return Object{{"reset", true}};
+        }
+        require(op.isEmpty());
+        take(stats.ingest());
+        return take(stats.report(a.number("limit", 10), a.number("days", 30)));
+    }
     if (cmd == "backup" || cmd == "reindex" || cmd == "doctor") {
         a.allow();
         require(a.words.isEmpty());
@@ -589,7 +623,15 @@ int main(int argc, char **argv)
             else
                 for (const auto &hit : result.toArray())
                     hits << hit.toObject()["id"].toString();
-            publishRecall(qEnvironmentVariable("BRAIN_AGENT", detectedAgent()), hits);
+            const auto agent = qEnvironmentVariable("BRAIN_AGENT", detectedAgent());
+            publishRecall(agent, hits);
+            // Counts only. The owner can turn statistics off, so check before touching the queue.
+            const auto paths = Paths::fromEnvironment();
+            Database db;
+            if (!hits.isEmpty() && db.open(paths.databasePath(), {Database::Mode::ReadOnly, 50}) &&
+                RecallStats::enabled(db))
+                RecallStats::enqueue(paths, {QDateTime::currentSecsSinceEpoch(),
+                                             providerFor(agent) ? agent : QString("cli"), RecallTrigger::Explicit, hits});
         }
         if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && args.value(0) == "accept")) {
             Database db;

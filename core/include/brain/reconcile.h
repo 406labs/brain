@@ -9,6 +9,10 @@ QString importProjectName(QString folder, const QString &homePath = {});
 QString memoryProject(const QString &area, const QString &source, const QString &ref,
                       QHash<QString, QString> &folders);
 QString projectForTask(const QString &name, const QSet<QString> &projects);
+// Names of the single-level project areas that hold active memories, such as "player".
+Result<QSet<QString>> knownProjects(Database &db);
+// The one known project a heading names, or empty when it names none or several.
+QString projectFromContent(const QString &heading, const QSet<QString> &projects);
 
 // Pairs contain private text for the owner's window. Only counts go to the CLI.
 struct Reconciliation {
