@@ -1358,6 +1358,36 @@ class WindowTest : public QObject
         QCOMPARE(surface->position("699"),QPointF(-1,-1));
     }
 
+    void searchFindsTopicByName()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto cli = f.store->create(draft("Use the GitHub CLI for GitHub operations.", "prefs"), theUser());
+        VERIFY_OK(cli);
+        auto general = draft("Reply in short sentences.", "general");
+        general.kind = Kind::Preference;
+        auto tone = f.store->create(general, theUser());
+        VERIFY_OK(tone);
+        auto mention = f.store->create(draft("The Preferences sheet opens from the menu.", "project/reader"), theUser());
+        VERIFY_OK(mention);
+
+        for (const QString query : {"preferences", "Preference", "prefs"}) {
+            const auto rows = w.browse(false, "active", query);
+            QStringList ids;
+            for (const auto &row : rows)
+                ids << row.toMap()["id"].toString();
+            // Only the plural also matches the note that mentions the word.
+            QCOMPARE(ids.size(), query == "preferences" ? 3 : 2);
+            QCOMPARE(QSet<QString>(ids.cbegin(), ids.cbegin() + 2), (QSet<QString>{cli->id, tone->id}));
+            if (query == "preferences")
+                QCOMPARE(ids.last(), mention->id);
+            QCOMPARE(rows.first().toMap()["matchLabel"].toString(), "In topic · Preferences");
+        }
+        // Text matches inside a topic are not enough to pull in the whole topic.
+        QCOMPARE(w.browse(false, "active", "sheet").size(), 1);
+    }
+
     void librarySearchAndOptionalSuggestions()
     {
         TestStore f;

@@ -646,6 +646,55 @@ class Window : public QObject
                 files << row;
         rows = files;
     }
+    // Topic names are labels the window derives, not text in the notes, so text search alone
+    // cannot find "Preferences". Searching for a topic's name lists that topic first.
+    static void includeTopicMatches(Database &database, const QString &query, QVariantList &rows)
+    {
+        const auto wanted = query.simplified().toCaseFolded();
+        if (wanted.isEmpty())
+            return;
+        MemoryFilter f;
+        f.status = MemoryStatus::Active;
+        auto list = Store(database).list(f);
+        if (!list)
+            return;
+        // An area name such as "prefs" selects the whole topic it shows under.
+        QList<QPair<QString, Memory>> named;
+        QString label;
+        for (const auto &m : *list) {
+            const auto name = topic(m);
+            const auto folded = name.toCaseFolded();
+            if (folded == wanted || (folded.endsWith('s') && folded.chopped(1) == wanted) ||
+                (m.area != "general" && m.area == wanted))
+                label = name;
+            named.append({name, m});
+        }
+        if (label.isEmpty())
+            return;
+        QList<Memory> members;
+        for (const auto &entry : std::as_const(named))
+            if (entry.first == label)
+                members << entry.second;
+        std::stable_sort(members.begin(), members.end(),
+                         [](const Memory &a, const Memory &b) { return a.updatedAt > b.updatedAt; });
+        const double score = rows.isEmpty() ? 1.0 : rows.first().toMap()["rankScore"].toDouble();
+        QVariantList out;
+        QSet<QString> ids;
+        for (const auto &m : std::as_const(members)) {
+            auto row = m.toJson().toVariantMap();
+            row["topic"] = topic(m);
+            row["matchLabel"] = "In topic · " + label;
+            row["rankScore"] = score;
+            ids.insert(m.id);
+            out << row;
+        }
+        for (const auto &row : std::as_const(rows)) {
+            const auto map = row.toMap();
+            if (!ids.contains(map["id"].toString()) || map.contains("fileId"))
+                out << row;
+        }
+        rows = out;
+    }
     Q_INVOKABLE QVariantList browse(bool inbox, QString status, QString query)
     {
         ++queryId;
@@ -676,6 +725,7 @@ class Window : public QObject
                         rows.append(searchRow(*full, m));
                 }
             includeFileMatches(db, query, rows);
+            includeTopicMatches(db, query, rows);
             if (active() != "keyword")
                 semantic(r, queryId);
         } else {
@@ -728,6 +778,7 @@ class Window : public QObject
                         rows.append(searchRow(*full, m));
                 }
                 includeFileMatches(d, r.query, rows);
+                includeTopicMatches(d, r.query, rows);
                 QMetaObject::invokeMethod(this, [this, generation, rows] {
                     if (generation == queryId)
                         emit ranked(rows);
