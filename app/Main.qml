@@ -861,16 +861,102 @@ ApplicationWindow {
     component Pick: ComboBox {
         id: p
         implicitHeight: 34
+        leftPadding: 12
+        rightPadding: 32
         font.pixelSize: 13
-        palette.text: ink
-        palette.buttonText: ink
-        palette.base: win.paper
-        palette.window: win.paper
-        palette.highlight: accent
+        opacity: enabled ? 1 : 0.45
         background: Rectangle {
             radius: 7
-            border.color: p.activeFocus ? accent : edge
-            color: win.paper
+            color: p.down ? win.selectedFill : p.hovered ? win.hoverFill : win.paper
+            border.color: p.activeFocus || p.popup.visible ? accent : edge
+        }
+        contentItem: Txt {
+            text: p.displayText
+            font: p.font
+            verticalAlignment: Text.AlignVCenter
+        }
+        indicator: Glyph {
+            symbol: "chevron"
+            ink: p.popup.visible ? accent : muted
+            width: 14
+            height: 14
+            x: p.width - width - 12
+            y: (p.height - height) / 2
+            rotation: p.popup.visible ? 180 : 0
+            Behavior on rotation { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+        }
+        delegate: ItemDelegate {
+            id: d
+            required property int index
+            required property var modelData
+            readonly property bool chosen: p.currentIndex === index
+            width: ListView.view.width
+            implicitHeight: 30
+            leftPadding: 9
+            rightPadding: 8
+            highlighted: p.highlightedIndex === index
+            contentItem: RowLayout {
+                spacing: 8
+                Txt {
+                    Layout.fillWidth: true
+                    text: d.modelData
+                    font.pixelSize: 13
+                    font.weight: d.chosen ? Font.DemiBold : Font.Normal
+                    color: d.chosen ? accent : ink
+                }
+                Glyph {
+                    objectName: "pickCheck"
+                    symbol: "check"
+                    ink: accent
+                    visible: d.chosen
+                    Layout.preferredWidth: 13
+                    Layout.preferredHeight: 13
+                }
+            }
+            background: Rectangle {
+                radius: 5
+                color: d.down ? win.selectedFill : d.highlighted || d.hovered ? win.hoverFill : "transparent"
+            }
+        }
+        popup: Popup {
+            y: p.height + 4
+            width: p.width
+            padding: 4
+            implicitHeight: Math.min(contentItem.implicitHeight + topPadding + bottomPadding, win.height - 40)
+            enter: Transition { NumberAnimation { property: "opacity"; from: 0; to: 1; duration: 90 } }
+            exit: Transition { NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 70 } }
+            contentItem: ListView {
+                clip: true
+                spacing: 2
+                implicitHeight: contentHeight
+                model: p.popup.visible ? p.delegateModel : null
+                currentIndex: p.highlightedIndex
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollIndicator.vertical: ScrollIndicator {}
+            }
+            background: Item {
+                // Two faint offset layers stand in for a shadow; Qt 6.4 has no MultiEffect.
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: -1
+                    anchors.topMargin: 1
+                    anchors.bottomMargin: -4
+                    radius: 10
+                    color: dark ? "#40000000" : "#14152e4b"
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.bottomMargin: -2
+                    radius: 9
+                    color: dark ? "#33000000" : "#0f152e4b"
+                }
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 9
+                    color: win.paper
+                    border.color: win.outline
+                }
+            }
         }
     }
     Dialog {
@@ -1191,6 +1277,7 @@ ApplicationWindow {
                 }
                 Pick {
                     id: levelFilter
+                    objectName: "levelFilter"
                     model: ["All privacy"].concat(levels)
                     Layout.preferredWidth: 120
                     onActivated: { detailOpen=false; select(filtered[0]) }
