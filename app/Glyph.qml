@@ -91,6 +91,7 @@ Canvas {
             c.roundedRect(8,8,12,13,2,2); path([5,16,3,16,3,3,15,3,15,5]); break
         case "check": path([4,12,10,18,20,6]); break
         case "arrow": path([9,5,16,12,9,19]); break
+        case "chevron": path([6,9,12,15,18,9]); break
         }
         c.stroke()
     }

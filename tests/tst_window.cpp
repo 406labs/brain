@@ -10,6 +10,7 @@
 #include <QPdfWriter>
 #include <QQuickTextDocument>
 #include <QTextBlock>
+#include <utility>
 
 // Simulate the helper without changing login items or invoking an agent.
 class SettingsWindow : public Window
@@ -1447,6 +1448,56 @@ class WindowTest : public QObject
     }
 
   private slots:
+    void filterMenu()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        VERIFY_OK(f.store->create(draft("Orchard", "general"), theUser()));
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        root->setProperty("filtersOpen", true);
+        auto pick = visualItem(root, "levelFilter");
+        QTRY_VERIFY(pick && pick->isVisible());
+        auto popup = pick->property("popup").value<QObject *>();
+        QVERIFY(popup);
+        // The filter row is still settling into place right after it appears.
+        QPointF centre(-1, -1);
+        QTRY_VERIFY([&] {
+            const auto now = pick->mapToScene(pick->boundingRect().center());
+            return std::exchange(centre, now) == now;
+        }());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, centre.toPoint());
+        QTRY_VERIFY(popup->property("opened").toBool());
+        auto menu = popup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(menu);
+        const auto box = pick->mapRectToScene(pick->boundingRect());
+        const auto list = menu->parentItem()->mapRectToScene(menu->parentItem()->boundingRect());
+        // The menu opens beneath the field at its width, never over it.
+        QVERIFY(list.top() > box.bottom());
+        QCOMPARE(list.width(), box.width());
+        int checks = 0;
+        QList<QQuickItem *> items{menu};
+        while (!items.isEmpty()) {
+            auto item = items.takeLast();
+            if (item->objectName() == "pickCheck" && item->isVisible()) ++checks;
+            items.append(item->childItems());
+        }
+        QCOMPARE(checks, 1);
+        const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!dir.isEmpty())
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath("filterMenu.png")));
+        QTest::keyClick(root, Qt::Key_Down);
+        QTest::keyClick(root, Qt::Key_Return);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QCOMPARE(pick->property("currentIndex").toInt(), 1);
+    }
     void automationControls()
     {
         TestStore f;
