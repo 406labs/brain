@@ -883,7 +883,8 @@ class WindowTest : public QObject
         fields.title = "Planting window";
         auto note = f.store->create(fields, theUser());
         VERIFY_OK(note);
-        VERIFY_OK(f.store->create(draft("Prune the pear tree in February.", "general"), theUser()));
+        auto pear = f.store->create(draft("Prune the pear tree in February.", "general"), theUser());
+        VERIFY_OK(pear);
         Window w;
         QVERIFY(w.open());
         auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
@@ -941,6 +942,30 @@ class WindowTest : public QObject
         root->setProperty("dark", false);
         for (const auto &secret : {"Planting", "potatoes", "orchard", "Prune", "General", "Orchard"})
             QVERIFY2(!shown().contains(secret, Qt::CaseInsensitive), secret);
+
+        // It follows the main map into 2D. With no topic labels it drops their
+        // side margins, which at this width would squeeze every dot into one column.
+        auto mainMap = root->findChild<QQuickItem *>("memoryMap");
+        QVERIFY(QMetaObject::invokeMethod(mainMap, "switchView", Q_ARG(QVariant, QVariant(true))));
+        QTRY_VERIFY(pip->property("flat").toBool());
+        QTRY_COMPARE(surface->pinCount(), 2);
+        const auto seed = surface->position(note->id), tree = surface->position(pear->id);
+        QVERIFY2(std::abs(seed.x() - tree.x()) > 15, qPrintable(QString::number(seed.x() - tree.x())));
+        for (const auto &point : {seed, tree})
+            QVERIFY(QRectF(0, 0, surface->width(), surface->height()).contains(point));
+        for (int x = 0; x < surface->width(); x += 5)
+            for (int y = 0; y < surface->height(); y += 5)
+                QVERIFY(!surface->hit(x, y).startsWith("group:"));
+        QVERIFY(surface->titleLabels().isEmpty());
+        emit w.recalled("codex", {pear->id});
+        QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Codex recalled 1 memory");
+        QVERIFY2(!shown().contains("Prune", Qt::CaseInsensitive), "Prune");
+        capture(pip, "floatingFlat");
+        root->setProperty("dark", true);
+        capture(pip, "floatingFlatDark");
+        root->setProperty("dark", false);
+        QVERIFY(QMetaObject::invokeMethod(mainMap, "switchView", Q_ARG(QVariant, QVariant(false))));
+        QTRY_VERIFY(!pip->property("flat").toBool());
 
         // Dragging snaps to the nearest corner and remembers it.
         QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));

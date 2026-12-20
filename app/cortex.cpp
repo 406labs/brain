@@ -143,7 +143,8 @@ float Cortex::scale() const { return std::min(width()/224.,frame().height()/180.
 QPointF Cortex::screen(QVector3D p) const
 {
     if (flat) {
-        const double margin = std::clamp(width() * .19, 145., 275.);
+        // The side margins hold topic labels. Without them, use the full width.
+        const double margin = labelled ? std::clamp(width() * .19, 145., 275.) : 18.;
         const double rx = std::max(1., (width()*.5 - margin)/.8);
         const double ry = std::max(1., (frame().height()*.5 - 28)/.8);
         return frame().center() + pan + zoom*QPointF(p.x()*rx,p.y()*ry);

@@ -23,6 +23,8 @@ Window {
 
     readonly property string status: host.brainPaused ? "Brain paused" : live.summary || "Waiting for agents"
     readonly property var clusters: host.mapClusters(live.ids, false).map(g => ({name: "", ids: g.ids, color: g.color}))
+    // Follows the main map's 3D or 2D choice. 2D always fits every dot, so it never turns.
+    readonly property bool flat: host.mapFlat
     property real yaw: 0
     property real pitch: 0
 
@@ -34,12 +36,12 @@ Window {
     function save() { brain.saveFloatingMap(true, corner, side) }
     function populate() {
         surface.markCollections(host.library.filter(m => m.fileCount).map(m => m.id))
-        surface.populate(clusters, host.activeModel, false)
+        surface.populate(clusters, host.activeModel, flat)
     }
     function light() { surface.illuminate([], false, live.ids, [], "", live.color) }
     function reveal() {
         const id = live.ids[0]
-        if (!id || mouse.pressed || !surface.behind(id)) return
+        if (!id || flat || mouse.pressed || !surface.behind(id)) return
         const aim = surface.facing(id)
         horizontal.to = aim.x
         vertical.to = aim.y
@@ -55,6 +57,11 @@ Window {
         brain.floatEverywhere(pip)
     }
     onClustersChanged: populate()
+    onFlatChanged: {
+        turn.stop()
+        populate()
+        if (!flat) surface.orient(yaw, pitch, 1)
+    }
     onYawChanged: surface.orient(yaw, pitch, 1)
     onPitchChanged: surface.orient(yaw, pitch, 1)
     Connections {
@@ -98,7 +105,7 @@ Window {
             dark: host.dark
             topicLabels: false
             Accessible.role: Accessible.Graphic
-            Accessible.name: "Floating memory map. " + pip.status + ". Click to open the full map."
+            Accessible.name: (pip.flat ? "Floating 2D memory graph. " : "Floating 3D memory map. ") + pip.status + ". Click to open the full map."
             Component.onCompleted: { pip.populate(); pip.light() }
             onLayoutChanged: Qt.callLater(pip.reveal)
         }

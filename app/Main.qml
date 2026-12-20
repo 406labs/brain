@@ -52,6 +52,7 @@ ApplicationWindow {
     readonly property LiveAccess live: LiveAccess { host: win }
     property bool floating: brain.floatingMap().enabled
     readonly property alias floatingMap: floatingLoader.item
+    readonly property bool mapFlat: memoryMap.flat
     function setFloating(on) {
         const place = brain.floatingMap()
         if (!brain.saveFloatingMap(on, place.corner, place.size)) return
