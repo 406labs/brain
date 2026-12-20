@@ -86,6 +86,7 @@ Canvas {
                 c.restore()
             }
             break
+        case "float": c.roundedRect(2,4,20,16,2,2); c.roundedRect(11,11,8,6,1,1); break
         case "fit":
             path([4,9,4,4,9,4]); path([15,4,20,4,20,9]); path([4,15,4,20,9,20]); path([15,20,20,20,20,15]); break
         case "copy":

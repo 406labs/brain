@@ -857,6 +857,168 @@ class WindowTest : public QObject
         QCOMPARE(access->property("summary").toString(), "CLI looked up 1 memory");
         QCOMPARE(map->property("liveIds").toStringList(), QStringList{other->id});
     }
+    void floatingMapPlacement()
+    {
+        const QRect screen(0, 25, 1440, 875);
+        QCOMPARE(desktop::nearestCorner(QRect(1100, 40, 240, 240), screen), QString("top-right"));
+        QCOMPARE(desktop::nearestCorner(QRect(20, 600, 240, 240), screen), QString("bottom-left"));
+        QCOMPARE(desktop::nearestCorner(QRect(900, 500, 240, 240), screen), QString("bottom-right"));
+        QCOMPARE(desktop::cornerPosition("top-right", QSize(240, 240), screen), QPoint(1184, 41));
+        QCOMPARE(desktop::cornerPosition("bottom-left", QSize(240, 240), screen), QPoint(16, 644));
+        QCOMPARE(desktop::cornerPosition("middle", QSize(240, 240), screen), QPoint(1184, 41));
+
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", false}, {"corner", "top-right"}, {"size", 240}}));
+        QVERIFY(w.saveFloatingMap(true, "bottom-left", 300));
+        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", true}, {"corner", "bottom-left"}, {"size", 300}}));
+        QVERIFY(w.saveFloatingMap(false, "middle", 9000));
+        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", false}, {"corner", "top-right"}, {"size", 420}}));
+    }
+    void floatingMap()
+    {
+        TestStore f;
+        auto fields = draft("Seed potatoes go in after the last frost.", "project/orchard");
+        fields.title = "Planting window";
+        auto note = f.store->create(fields, theUser());
+        VERIFY_OK(note);
+        auto pear = f.store->create(draft("Prune the pear tree in February.", "general"), theUser());
+        VERIFY_OK(pear);
+        Window w;
+        QVERIFY(w.open());
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        QTRY_COMPARE(root->property("library").toList().size(), 2);
+        QVERIFY(!root->property("floatingMap").value<QObject *>());
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+
+        auto toggle = root->findChild<QQuickItem *>("floatMap");
+        QVERIFY(toggle && toggle->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, toggle->mapToScene(toggle->boundingRect().center()).toPoint());
+        QTRY_VERIFY(root->property("floatingMap").value<QObject *>());
+        auto pip = qobject_cast<QQuickWindow *>(root->property("floatingMap").value<QObject *>());
+        QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
+        QVERIFY(w.floatingMap()["enabled"].toBool());
+        QVERIFY(!QGuiApplication::quitOnLastWindowClosed());
+        const auto available = [&] { return pip->screen()->availableGeometry(); };
+        QCOMPARE(pip->position(), desktop::cornerPosition("top-right", pip->size(), available()));
+
+        // Dots only: no topic labels, titles or memory text anywhere in the window.
+        auto surface = pip->findChild<Cortex *>("floatingCortex");
+        QVERIFY(surface && !surface->topicLabels());
+        QTRY_COMPARE(surface->pinCount(), 2);
+        QVERIFY(surface->titleLabels().isEmpty());
+        for (int x = 0; x < surface->width(); x += 5)
+            for (int y = 0; y < surface->height(); y += 5)
+                QVERIFY(!surface->hit(x, y).startsWith("group:"));
+        auto shown = [&] {
+            QStringList text;
+            for (auto item : pip->contentItem()->findChildren<QQuickItem *>())
+                if (auto value = item->property("text"); value.isValid())
+                    text << value.toString();
+            return text.join('\n');
+        };
+        const auto capture = [&](QQuickWindow *window, const QString &name) {
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (dir.isEmpty()) return;
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Waiting for agents");
+        // Just the map: a see-through background and no status until there is something to show.
+        auto pill = pip->findChild<QQuickItem *>("floatingStatusPill");
+        QVERIFY(pill && !pill->property("shown").toBool());
+        QTRY_VERIFY(!pill->isVisible());
+        const auto idle = pip->grabWindow();
+        for (const auto &corner : {QPoint(2, 2), QPoint(idle.width() - 3, 2), QPoint(2, idle.height() - 3)})
+            QCOMPARE(idle.pixelColor(corner).alpha(), 0);
+        capture(pip, "floatingIdle");
+        capture(root, "floatingToggle");
+        emit w.recalled("claude", {note->id});
+        QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Claude recalled 1 memory");
+        QTRY_COMPARE(pip->opacity(), 1.0);
+        QVERIFY(pill->property("shown").toBool());
+        QTRY_VERIFY(pill->isVisible());
+        capture(pip, "floatingRecall");
+        root->setProperty("dark", true);
+        capture(pip, "floatingRecallDark");
+        root->setProperty("dark", false);
+        for (const auto &secret : {"Planting", "potatoes", "orchard", "Prune", "General", "Orchard"})
+            QVERIFY2(!shown().contains(secret, Qt::CaseInsensitive), secret);
+
+        // It follows the main map into 2D. With no topic labels it drops their
+        // side margins, which at this width would squeeze every dot into one column.
+        auto mainMap = root->findChild<QQuickItem *>("memoryMap");
+        QVERIFY(QMetaObject::invokeMethod(mainMap, "switchView", Q_ARG(QVariant, QVariant(true))));
+        QTRY_VERIFY(pip->property("flat").toBool());
+        QTRY_COMPARE(surface->pinCount(), 2);
+        const auto seed = surface->position(note->id), tree = surface->position(pear->id);
+        QVERIFY2(std::abs(seed.x() - tree.x()) > 15, qPrintable(QString::number(seed.x() - tree.x())));
+        for (const auto &point : {seed, tree})
+            QVERIFY(QRectF(0, 0, surface->width(), surface->height()).contains(point));
+        for (int x = 0; x < surface->width(); x += 5)
+            for (int y = 0; y < surface->height(); y += 5)
+                QVERIFY(!surface->hit(x, y).startsWith("group:"));
+        QVERIFY(surface->titleLabels().isEmpty());
+        emit w.recalled("codex", {pear->id});
+        QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Codex recalled 1 memory");
+        QVERIFY2(!shown().contains("Prune", Qt::CaseInsensitive), "Prune");
+        capture(pip, "floatingFlat");
+        root->setProperty("dark", true);
+        capture(pip, "floatingFlatDark");
+        root->setProperty("dark", false);
+        QVERIFY(QMetaObject::invokeMethod(mainMap, "switchView", Q_ARG(QVariant, QVariant(false))));
+        QTRY_VERIFY(!pip->property("flat").toBool());
+
+        // Dragging snaps to the nearest corner and remembers it.
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+        QTest::mouseMove(pip, QPoint(-280, 420));
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, QPoint(-280, 420));
+        QCOMPARE(pip->property("corner").toString(), "bottom-left");
+        QTRY_COMPARE(pip->position(), desktop::cornerPosition("bottom-left", pip->size(), available()));
+        QCOMPARE(w.floatingMap()["corner"].toString(), "bottom-left");
+
+        // The grip faces the middle of the screen and keeps the snapped corner in place.
+        auto grip = pip->findChild<QQuickItem *>("floatingResize");
+        QVERIFY(grip);
+        const auto handle = grip->mapToScene(grip->boundingRect().center()).toPoint();
+        QTest::mouseMove(pip, handle);
+        QTRY_VERIFY(grip->isVisible());
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, handle);
+        QTest::mouseMove(pip, handle + QPoint(60, -60));
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, handle + QPoint(60, -60));
+        QCOMPARE(pip->width(), 300);
+        QCOMPARE(pip->position(), desktop::cornerPosition("bottom-left", QSize(300, 300), available()));
+        QCOMPARE(w.floatingMap()["size"].toInt(), 300);
+
+        // Brain keeps running with the main window closed. A click brings the full map back.
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        root->close();
+        QTRY_VERIFY(!root->isVisible());
+        QVERIFY(pip->isVisible());
+        QTest::mouseClick(pip, Qt::LeftButton, Qt::NoModifier, QPoint(150, 150));
+        QTRY_VERIFY(root->isVisible());
+        QCOMPARE(root->property("page").toInt(), 0);
+        QTRY_VERIFY(root->findChild<QQuickItem *>("memoryMap")->isVisible());
+
+        auto closer = pip->findChild<QQuickItem *>("closeFloatingMap");
+        QVERIFY(closer);
+        const auto corner = closer->mapToScene(closer->boundingRect().center()).toPoint();
+        QTest::mouseMove(pip, corner);
+        QTRY_VERIFY(closer->isVisible());
+        QTest::mouseClick(pip, Qt::LeftButton, Qt::NoModifier, corner);
+        QTRY_VERIFY(!root->property("floatingMap").value<QObject *>());
+        QVERIFY(!w.floatingMap()["enabled"].toBool());
+        QCOMPARE(w.floatingMap()["size"].toInt(), 300);
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+        QVERIFY(root->isVisible());
+    }
     void maintenanceFromDetail()
     {
         TestStore f;

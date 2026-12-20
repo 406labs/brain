@@ -2,6 +2,7 @@
 #include "models.h"
 #include "documentdraft.h"
 #include "cortex.h"
+#include "desktop.h"
 #include "recall.h"
 #include "notifier.h"
 #include <QClipboard>
@@ -14,6 +15,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QQuickTextDocument>
 #include <QTextCursor>
 #include <QRegularExpression>
@@ -49,6 +51,13 @@ class Window : public QObject
     QHash<QString, int> observed;
     bool watching = false;
     QTimer statsTimer;
+    static constexpr int floatingMin = 180, floatingMax = 420;
+    static QRect availableFor(QQuickWindow *window)
+    {
+        auto screen = QGuiApplication::screenAt(window->geometry().center());
+        if (!screen) screen = window->screen();
+        return screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
+    }
     void observeWrites(const QList<Memory> &notes)
     {
         QHash<QString, int> revisions;
@@ -167,6 +176,42 @@ class Window : public QObject
         const auto saved = store.setSetting("map_view", flat ? "2d" : "3d");
         if (!saved) fail(saved.message());
         return saved.ok();
+    }
+    Q_INVOKABLE QVariantMap floatingMap()
+    {
+        auto read = [this](const QString &key, const QString &fallback) {
+            const auto value = store.setting(key, fallback);
+            return value ? *value : fallback;
+        };
+        const auto corner = read("floating_map_corner", "top-right");
+        return {{"enabled", read("floating_map", "off") == "on"},
+                {"corner", desktop::corners().contains(corner) ? corner : QString("top-right")},
+                {"size", qBound(floatingMin, read("floating_map_size", "240").toInt(), floatingMax)}};
+    }
+    Q_INVOKABLE bool saveFloatingMap(bool enabled, const QString &corner, int size)
+    {
+        for (const auto &[key, value] : {std::pair{"floating_map", QString(enabled ? "on" : "off")},
+                                         std::pair{"floating_map_corner", desktop::corners().contains(corner) ? corner : QString("top-right")},
+                                         std::pair{"floating_map_size", QString::number(qBound(floatingMin, size, floatingMax))}}) {
+            const auto saved = store.setSetting(key, value);
+            if (!saved) {
+                fail(saved.message());
+                return false;
+            }
+        }
+        return true;
+    }
+    // While the floating map is open, closing the main window only hides it.
+    Q_INVOKABLE void keepRunning(bool keep) { QGuiApplication::setQuitOnLastWindowClosed(!keep); }
+    Q_INVOKABLE void floatEverywhere(QQuickWindow *window) { desktop::floatEverywhere(window); }
+    Q_INVOKABLE void showInDock(bool shown) { desktop::showInDock(shown); }
+    Q_INVOKABLE QString nearestCorner(QQuickWindow *window) const
+    {
+        return desktop::nearestCorner(window->geometry(), availableFor(window));
+    }
+    Q_INVOKABLE QPoint cornerPosition(QQuickWindow *window, const QString &corner) const
+    {
+        return desktop::cornerPosition(corner, window->size(), availableFor(window));
     }
     Q_INVOKABLE int visualLineStart(QQuickTextDocument *editor, int position) const
     {

@@ -42,29 +42,7 @@ Rectangle {
     // heading band.
     readonly property int labelLimit: Math.min(host.mapColors.length, 2 * Math.max(3, Math.floor((height - surface.bottomInset - 88) / 120)))
     readonly property var overflow: (collection ? collection.groups : host.clusters).find(g => g.hidden)
-    readonly property var clusters: {
-        if (collection) return collection.groups
-        if (host.library.length<=700) return host.clusters
-        // A recall may refer to the oldest note, even inside a very large topic.
-        const visibleIds = new Set()
-        for (const id of liveIds.concat(host.picked)) {
-            if (visibleIds.size >= 700) break
-            if (host.topicById[id]) visibleIds.add(id)
-        }
-        if (!host.narrowed) {
-            for (const c of host.clusters) {
-                if (visibleIds.size >= 700) break
-                visibleIds.add(c.ids[0])
-            }
-        }
-        for (const rows of host.narrowed ? [host.filtered, host.library] : [host.library]) {
-            for (const row of rows) {
-                if (visibleIds.size >= 700) break
-                if (host.topicById[row.id]) visibleIds.add(row.id)
-            }
-        }
-        return host.clusters.map(c=>Object.assign({}, c, {ids:c.ids.filter(id=>visibleIds.has(id))})).filter(c=>c.ids.length)
-    }
+    readonly property var clusters: collection ? collection.groups : host.mapClusters(liveIds.concat(host.picked), host.narrowed)
     readonly property var lights: collection ? [[], false, [], [], hoverId || collection.hoveredId] :
         [host.filtered.map(m => m.id), host.narrowed, liveIds, host.picked, hoverId || host.listHover, host.live.color]
     function highlight() {
@@ -496,12 +474,20 @@ Rectangle {
         anchors.right: parent.right
         anchors.margins: 20
         color: host.paper; radius: 10; border.color: host.edge
-        width: 116; height: 40
+        width: toolRow.implicitWidth + 8; height: 40
         Row {
+            id: toolRow
             anchors.centerIn: parent
             Tool { text: "Zoom out"; symbol: "minus"; onClicked: map.adjust(-.15) }
             Tool { text: "Zoom in"; symbol: "plus"; onClicked: map.adjust(.15) }
             Tool { text: "Reset view"; symbol: "fit"; objectName: "resetMap"; onClicked: map.centerMap() }
+            Tool {
+                visible: !map.collection
+                objectName: "floatMap"
+                text: host.floating ? "Close floating map" : "Float map over other apps"
+                symbol: "float"
+                onClicked: host.setFloating(!host.floating)
+            }
         }
     }
 }
