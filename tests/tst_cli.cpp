@@ -333,6 +333,46 @@ class CliTest : public QObject
         QVERIFY(call({"hook","session-start","--agent","codex"},0,payload).isEmpty());
         env.remove("BRAIN_EXTRACTING");
     }
+    void recallStatistics()
+    {
+        const auto pref = json({"user", "add", "Prefer the GitHub CLI for repositories", "--area", "prefs"})
+                              .object()["id"].toString();
+        const auto id = json({"user", "add", "ORCH-5521 Vineyard irrigation schedule", "--area", "general"})
+                            .object()["id"].toString();
+        auto payload = [&](QString prompt) {
+            return QJsonDocument(QJsonObject{{"session_id", "stats"}, {"cwd", tmp.path()}, {"prompt", prompt}}).toJson();
+        };
+        QVERIFY(call({"hook", "session-start", "--agent", "claude"}, 0, payload("")).contains(pref.toUtf8()));
+        QVERIFY(call({"hook", "prompt", "--agent", "claude"}, 0, payload("ORCH-5521")).contains(id.toUtf8()));
+        QVERIFY(call({"hook", "prompt", "--agent", "claude"}, 0, payload("Refactor this parser to stream input")).isEmpty());
+        QCOMPARE(json({"get", id}).object()["id"].toString(), id);
+        // The queue holds ids, agents and times, never what was asked.
+        const QDir cache(env.value("BRAIN_CACHE_DIR"));
+        const auto queued = cache.entryList({"recall-stats-*.jsonl"});
+        QCOMPARE(queued.size(), 1);
+        QFile file(cache.filePath(queued.first()));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto contents = file.readAll();
+        QVERIFY(contents.contains(id.toUtf8()));
+        QVERIFY(!contents.contains("Refactor") && !contents.contains("ORCH-5521"));
+
+        auto report = json({"stats"}).object();
+        const auto totals = report["totals"].toObject();
+        QCOMPARE(totals["session"].toObject()["hits"].toInt(), 1);
+        QCOMPARE(totals["prompt"].toObject()["events"].toInt(), 2);
+        QCOMPARE(totals["prompt"].toObject()["with_hits"].toInt(), 1);
+        QCOMPARE(totals["explicit"].toObject()["events"].toInt(), 1);
+        QCOMPARE(report["top_prompt"].toArray().first().toObject()["id"].toString(), id);
+        QCOMPARE(report["top_session"].toArray().first().toObject()["id"].toString(), pref);
+
+        QVERIFY(!json({"stats", "off"}).object()["enabled"].toBool(true));
+        call({"hook", "prompt", "--agent", "claude"}, 0, payload("ORCH-5521 again"));
+        QVERIFY(cache.entryList({"recall-stats-*.jsonl"}).isEmpty());
+        report = json({"stats", "--days", "7"}).object();
+        QVERIFY(!report["enabled"].toBool(true));
+        QCOMPARE(report["totals"].toObject()["prompt"].toObject()["events"].toInt(), 0);
+        call({"stats", "sometimes"}, 2);
+    }
     void silentRecall()
     {
         const auto id = json({"user","add","ORCH-4132 Vineyard schedule","--area","general"}).object()["id"].toString();

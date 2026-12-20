@@ -21,6 +21,12 @@ Item {
     readonly property int agentWidth: Math.min(100, Math.floor(measure * 0.44 / host.providers.length))
     property int tab: 5
     property var notify: brain.notifications()
+    property var stats: ({})
+    property int statsDays: 30
+    function refreshStats() {
+        if (visible && tab === 7) stats = brain.recallStats(statsDays)
+    }
+    function plural(n, one, many) { return n + " " + (n === 1 ? one : many) }
     property string expandedAgent: ""
     property url checkedFolder
     property var access: ({})
@@ -40,12 +46,16 @@ Item {
             view.checkedFolder = selectedFolder
         }
     }
-    onVisibleChanged: refreshAccess()
+    onVisibleChanged: {
+        refreshAccess()
+        refreshStats()
+    }
     onCheckedFolderChanged: refreshAccess()
     onTabChanged: {
         expandedAgent = ""
         if (scroll.contentItem) scroll.contentItem.contentY = 0
         refreshAccess()
+        refreshStats()
     }
 
     function timestamp(seconds) {
@@ -415,7 +425,7 @@ Item {
             Repeater {
                 model: [[5, "Controls", "filter"], [0, "Learning", "home"], [3, "Agent setup", "agents"],
                         [2, "Search", "search"], [4, "Privacy", "privacy"],
-                        [1, "Usage & limits", "usage"], [6, "Archive", "archive"]]
+                        [1, "Usage & limits", "usage"], [7, "Recall stats", "recall"], [6, "Archive", "archive"]]
                 Button {
                     id: entry
                     required property var modelData
@@ -472,7 +482,26 @@ Item {
         y: 28
         Title {
             font.pixelSize: 23
-            text: ["Background learning", "Usage & limits", "Search", "Agent setup", "Privacy", "Controls"][view.tab]
+            text: ["Background learning", "Usage & limits", "Search", "Agent setup", "Privacy", "Controls", "", "Recall stats"][view.tab]
+        }
+        RowLayout {
+            visible: view.tab === 7 && !!view.stats.enabled
+            spacing: 4
+            Repeater {
+                model: [7, 30, 90]
+                ActionButton {
+                    required property int modelData
+                    objectName: "statsDays" + modelData
+                    text: modelData + " days"
+                    Accessible.checkable: true
+                    Accessible.checked: view.statsDays === modelData
+                    primary: view.statsDays === modelData
+                    onClicked: {
+                        view.statsDays = modelData
+                        view.refreshStats()
+                    }
+                }
+            }
         }
         RowLayout {
             visible: view.tab === 1
@@ -745,6 +774,256 @@ Item {
                 }
             }
 
+            Section {
+                objectName: "recallStatsPanel"
+                visible: view.tab === 7
+                readonly property var totals: view.stats.totals || ({})
+                readonly property var prompts: totals.prompt || ({})
+                readonly property var sessions: totals.session || ({})
+                readonly property var lookups: totals.explicit || ({})
+                readonly property var library: view.stats.library || ({})
+                readonly property var timeline: view.stats.timeline || []
+                readonly property int busiest: Math.max(1, ...timeline.map(d => d.prompts))
+                readonly property bool empty: !(prompts.events || sessions.events || lookups.events)
+                id: statsPanel
+                SettingRow {
+                    name: "Keep recall statistics"
+                    description: "Count which memories Brain gives each agent and when. Only memory IDs, agent names and dates are kept, never your prompts. Turning this off deletes the counts."
+                    Layout.topMargin: 4
+                    Toggle {
+                        objectName: "keepRecallStats"
+                        Accessible.name: "Keep recall statistics"
+                        value: !!view.stats.enabled
+                        onRequested: on => {
+                            brain.setRecallStats(on)
+                            view.refreshStats()
+                        }
+                    }
+                }
+                Line {}
+                CopyText {
+                    objectName: "statsEmpty"
+                    visible: !!view.stats.enabled && statsPanel.empty
+                    Layout.topMargin: 20
+                    text: "No recall in the last " + view.statsDays + " days. Counts appear after agents start sessions or send prompts."
+                }
+                ColumnLayout {
+                    visible: !!view.stats.enabled && !statsPanel.empty
+                    Layout.fillWidth: true
+                    spacing: 0
+                    GridLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 20
+                        columns: 2
+                        columnSpacing: 42
+                        rowSpacing: 12
+                        Repeater {
+                            model: [["Prompts checked", statsPanel.prompts.events],
+                                    ["Prompts with a recall", statsPanel.prompts.with_hits],
+                                    ["Memories added to prompts", statsPanel.prompts.hits],
+                                    ["Sessions started", statsPanel.sessions.events],
+                                    ["Memories added at session start", statsPanel.sessions.hits],
+                                    ["Direct lookups", statsPanel.lookups.events]]
+                            RowLayout {
+                                required property var modelData
+                                Layout.preferredWidth: 1
+                                Layout.fillWidth: true
+                                CopyText { text: modelData[0] }
+                                Name {
+                                    Layout.fillWidth: false
+                                    text: (modelData[1] || 0).toLocaleString()
+                                }
+                            }
+                        }
+                    }
+                    CopyText {
+                        Layout.topMargin: 22
+                        font.pixelSize: 13
+                        text: "Prompts per day. The filled part found at least one memory."
+                    }
+                    Row {
+                        id: bars
+                        objectName: "recallTimeline"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 8
+                        height: 56
+                        spacing: statsPanel.timeline.length > 40 ? 1 : 2
+                        Repeater {
+                            model: statsPanel.timeline
+                            Item {
+                                required property var modelData
+                                width: Math.max(2, (bars.width - bars.spacing * (statsPanel.timeline.length - 1)) / Math.max(1, statsPanel.timeline.length))
+                                height: bars.height
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: modelData.day + ": " + modelData.prompts + " prompts, " + modelData.prompts_with_hits + " with a recall"
+                                Rectangle {
+                                    anchors.bottom: parent.bottom
+                                    width: parent.width
+                                    height: Math.max(1, parent.height * modelData.prompts / statsPanel.busiest)
+                                    radius: 1
+                                    color: view.host.edge
+                                }
+                                Rectangle {
+                                    anchors.bottom: parent.bottom
+                                    width: parent.width
+                                    height: parent.height * modelData.prompts_with_hits / statsPanel.busiest
+                                    radius: 1
+                                    color: view.host.accent
+                                }
+                                MouseArea {
+                                    id: barHover
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                }
+                                ToolTip.visible: barHover.containsMouse
+                                ToolTip.text: Qt.formatDate(new Date(modelData.day + "T12:00:00"), "MMM d") + "   ·   " + view.plural(modelData.prompts, "prompt", "prompts") + "   ·   " + modelData.prompts_with_hits + " with a recall"
+                            }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        CopyText {
+                            font.pixelSize: 12
+                            text: statsPanel.timeline.length ? Qt.formatDate(new Date(statsPanel.timeline[0].day + "T12:00:00"), "MMM d") : ""
+                        }
+                        CopyText {
+                            font.pixelSize: 12
+                            horizontalAlignment: Text.AlignRight
+                            text: "Today"
+                        }
+                    }
+                }
+                Repeater {
+                    model: [["top_prompt", "Recalled for prompts", "Memories that matched what you asked. These show recall finding relevant notes."],
+                            ["top_session", "Added at session start", "Preferences load at the start of every session in every folder, so they are counted once per session."],
+                            ["top_explicit", "Looked up directly", "Memories an agent or you fetched with search or get."]]
+                    ColumnLayout {
+                        id: ranking
+                        required property var modelData
+                        readonly property var rows: view.stats[modelData[0]] || []
+                        objectName: modelData[0] + "List"
+                        visible: !!view.stats.enabled && rows.length > 0
+                        Layout.fillWidth: true
+                        spacing: 0
+                        Line {
+                            Layout.topMargin: 22
+                            Layout.bottomMargin: 18
+                        }
+                        Title { text: ranking.modelData[1] }
+                        CopyText {
+                            Layout.topMargin: 6
+                            Layout.bottomMargin: 4
+                            font.pixelSize: 13
+                            text: ranking.modelData[2] + (view.stats.since ? " Counted since " + Qt.formatDate(new Date(view.stats.since + "T12:00:00"), "MMM d") + "." : "")
+                        }
+                        Repeater {
+                            model: ranking.rows
+                            RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Layout.topMargin: 10
+                                spacing: 16
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    spacing: 2
+                                    Name {
+                                        text: modelData.sensitivity === "sealed" ? "Sealed memory" : modelData.title
+                                        elide: Text.ElideRight
+                                        wrapMode: Text.NoWrap
+                                    }
+                                    CopyText {
+                                        font.pixelSize: 12
+                                        text: modelData.area + (modelData.sensitivity !== "normal" ? "   ·   " + modelData.sensitivity : "")
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: false
+                                    spacing: 2
+                                    Name {
+                                        Layout.alignment: Qt.AlignRight
+                                        horizontalAlignment: Text.AlignRight
+                                        text: view.plural(modelData.count, "time", "times")
+                                    }
+                                    CopyText {
+                                        Layout.alignment: Qt.AlignRight
+                                        horizontalAlignment: Text.AlignRight
+                                        font.pixelSize: 12
+                                        text: "Last " + Qt.formatDateTime(new Date(modelData.last), "MMM d, h:mm ap")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ColumnLayout {
+                    visible: !!view.stats.enabled
+                    Layout.fillWidth: true
+                    spacing: 0
+                    Line {
+                        Layout.topMargin: 22
+                        Layout.bottomMargin: 18
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Title { text: "Never recalled" }
+                        Name {
+                            Layout.fillWidth: false
+                            objectName: "neverRecalledCount"
+                            text: (view.stats.never?.count || 0) + " of " + (statsPanel.library.automatic || 0)
+                            color: view.host.accent
+                        }
+                    }
+                    CopyText {
+                        Layout.topMargin: 6
+                        font.pixelSize: 13
+                        text: "Memories automatic recall can reach that no session or prompt has used yet" + (view.stats.dormant ? ", plus " + view.plural(view.stats.dormant, "memory", "memories") + " not used in the last " + view.statsDays + " days" : "") + ". Consider archiving them, merging them or rewording their titles."
+                    }
+                    Repeater {
+                        model: view.stats.never?.items || []
+                        RowLayout {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.topMargin: 8
+                            spacing: 16
+                            CopyText {
+                                color: view.host.ink
+                                text: modelData.title
+                                elide: Text.ElideRight
+                                wrapMode: Text.NoWrap
+                            }
+                            CopyText {
+                                Layout.fillWidth: false
+                                font.pixelSize: 12
+                                text: modelData.area
+                            }
+                        }
+                    }
+                    CopyText {
+                        objectName: "libraryReach"
+                        Layout.topMargin: 18
+                        font.pixelSize: 13
+                        readonly property string excluded: [statsPanel.library.private ? statsPanel.library.private + " Private" : "",
+                                                            statsPanel.library.sealed ? statsPanel.library.sealed + " Sealed" : "",
+                                                            statsPanel.library.with_files ? statsPanel.library.with_files + " with files" : ""].filter(Boolean).join("   ·   ")
+                        text: "Of " + view.plural(statsPanel.library.active || 0, "active memory", "active memories") + ", " + (statsPanel.library.automatic || 0) + " can be recalled automatically." +
+                              (excluded ? " Kept out: " + excluded + "." : "")
+                    }
+                    RowLayout {
+                        Layout.topMargin: 22
+                        ActionButton {
+                            objectName: "resetRecallStats"
+                            text: "Reset statistics"
+                            quiet: true
+                            onClicked: {
+                                brain.resetRecallStats()
+                                view.refreshStats()
+                            }
+                        }
+                    }
+                }
+            }
             Section {
                 objectName: "usagePanel"
                 visible: view.tab === 1

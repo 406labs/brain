@@ -121,6 +121,12 @@ The local rules check English and Spanish words and common identifiers. They can
 
 For older imports, `brain privacy classify --dry-run` previews changes to unmodified Private notes without attachments. `brain privacy classify` backs up the library and applies them. It uses the original project folder, a corroborated task heading or a project you already keep notes in. Notes that stay Private still move to their project, so only that folder can reach them. `brain privacy undo --dry-run` shows how many changes can be reversed. `brain privacy undo` restores the previous areas and privacy of unchanged notes, skipping later edits.
 
+### Recall statistics
+
+**Settings → Recall stats** shows how recall is used: prompts checked and how many found a memory, the memories recalled most for prompts, those added at session start, direct lookups, and memories automatic recall can reach but has never used. Preferences load at the start of every session in every folder, so they are listed separately from prompt matches.
+
+Brain keeps counts only: memory IDs, agent names, triggers and dates, never prompts or excerpts. Hooks append events to a small queue in the cache folder, and the window or `brain stats` adds them to the library. `brain stats --days 7 --json` prints the report, which names only Normal memories. `brain stats off` stops counting and deletes the counts. `brain stats reset` clears them.
+
 ### Comparing new and saved notes
 
 **Activity → Compare** is optional. Brain sets matching suggestions aside here, outside Suggestions, Sources and group saves. You can leave them indefinitely. Saved notes stay active and pending suggestions stay out of agent recall. The tab shows short excerpts and highlights brief wording differences. Select **Read full note** for more context or **Across providers** for cross-provider pairs.

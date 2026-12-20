@@ -238,6 +238,20 @@ END;
 INSERT OR IGNORE INTO settings(key, value)
 SELECT 'notify/cursor', CAST(max(rowid) AS TEXT) FROM proposals HAVING count(*) > 0;
 )sql"},
+        {7, R"sql(
+-- Recall statistics keep counts only: no prompts, excerpts or session ids.
+CREATE TABLE recall_counts(
+  memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  agent TEXT NOT NULL, trigger TEXT NOT NULL CHECK(trigger IN ('session','prompt','explicit')),
+  count INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+  PRIMARY KEY(memory_id, agent, trigger)
+) WITHOUT ROWID;
+CREATE TABLE recall_days(
+  day TEXT NOT NULL, agent TEXT NOT NULL, trigger TEXT NOT NULL CHECK(trigger IN ('session','prompt','explicit')),
+  events INTEGER NOT NULL, with_hits INTEGER NOT NULL, hits INTEGER NOT NULL,
+  PRIMARY KEY(day, agent, trigger)
+) WITHOUT ROWID;
+)sql"},
     };
     return list;
 }

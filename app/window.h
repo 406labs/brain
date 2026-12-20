@@ -24,6 +24,7 @@
 #include <brain/reconcile.h>
 #include <brain/learning.h>
 #include <brain/notifications.h>
+#include <brain/recallstats.h>
 #include <brain/store.h>
 
 using namespace brain;
@@ -46,6 +47,7 @@ class Window : public QObject
     QByteArray lastScan;
     QHash<QString, int> observed;
     bool watching = false;
+    QTimer statsTimer;
     void observeWrites(const QList<Memory> &notes)
     {
         QHash<QString, int> revisions;
@@ -208,7 +210,13 @@ class Window : public QObject
         auto result = db.open(Paths::fromEnvironment().databasePath());
         if (result) {
             libraryChanged();
+            // Hooks queue recall counts. Fold them in shortly after activity and at startup.
+            statsTimer.setSingleShot(true);
+            statsTimer.setInterval(5000);
+            connect(&statsTimer, &QTimer::timeout, this, [this] { (void)RecallStats(db).ingest(); });
+            statsTimer.start();
             listenForRecall(this, [this](QString agent, QStringList ids, bool automatic) {
+                statsTimer.start();
                 if (automatic)
                     emit recalled(agent, ids);
                 else
@@ -443,6 +451,32 @@ class Window : public QObject
     {
         Notifications n(db);
         return {{"enabled", n.enabled()}, {"previews", n.previews()}};
+    }
+    Q_INVOKABLE QVariantMap recallStats(int days)
+    {
+        RecallStats stats(db);
+        if (auto folded = stats.ingest(); !folded && !folded.outcome().isBusy())
+            fail(folded.message());
+        auto report = stats.report(8, days, true);
+        if (!report) {
+            fail(report.message());
+            return {};
+        }
+        return report->toVariantMap();
+    }
+    Q_INVOKABLE bool setRecallStats(bool on)
+    {
+        auto result = RecallStats(db).setEnabled(on);
+        if (!result)
+            fail(result.message());
+        return bool(result);
+    }
+    Q_INVOKABLE bool resetRecallStats()
+    {
+        auto result = RecallStats(db).reset();
+        if (!result)
+            fail(result.message());
+        return bool(result);
     }
     Q_INVOKABLE bool setNotifications(QString key, bool on)
     {

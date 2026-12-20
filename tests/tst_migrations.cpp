@@ -165,13 +165,14 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
 
     const auto version = db.schemaVersion();
     VERIFY_OK(version);
-    QCOMPARE(*version, 6);
-    QCOMPARE(Database::latestSchemaVersion(), 6);
+    QCOMPARE(*version, 7);
+    QCOMPARE(Database::latestSchemaVersion(), 7);
     QCOMPARE(count(db, "SELECT count(*) FROM settings"), 0);
 
     const QStringList tables = names(db, "table");
     for (const char *table : {"memories", "revisions", "proposals", "embeddings", "scope_rules", "import_batches",
-                              "settings", "memories_fts", "documents", "document_text"}) {
+                              "settings", "memories_fts", "documents", "document_text", "recall_counts",
+                              "recall_days"}) {
         QVERIFY2(tables.contains(QLatin1String(table)), table);
     }
 
@@ -850,7 +851,8 @@ void MigrationsTest::upgradeKeepsExistingSuggestionsOutOfNotifications()
     sqlite3 *raw = nullptr;
     QCOMPARE(sqlite3_open(env.databasePath().toUtf8().constData(), &raw), SQLITE_OK);
     std::vector<detail::Migration> before = detail::migrations();
-    before.pop_back();
+    while (before.back().version > 5)
+        before.pop_back();
     QCOMPARE(before.back().version, 5);
     VERIFY_OK(detail::applyMigrations(raw, before));
     QCOMPARE(sqlite3_exec(raw,
@@ -863,7 +865,7 @@ void MigrationsTest::upgradeKeepsExistingSuggestionsOutOfNotifications()
 
     Database db;
     VERIFY_OK(db.open(env.databasePath()));
-    QCOMPARE(*db.schemaVersion(), 6);
+    QCOMPARE(*db.schemaVersion(), 7);
     QCOMPARE(pragmaText(db, "SELECT value FROM settings WHERE key = 'notify/cursor'"), QStringLiteral("2"));
 }
 
