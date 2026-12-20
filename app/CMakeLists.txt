@@ -22,7 +22,7 @@ set_target_properties(brain-window PROPERTIES OUTPUT_NAME Brain MACOSX_BUNDLE_GU
     MACOSX_BUNDLE_BUNDLE_NAME "Brain"
     MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
     MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
-qt_add_resources(brain-window ui PREFIX "/" FILES Main.qml SettingsView.qml MemoryMap.qml CollectionView.qml Glyph.qml atlas/cortex.bin atlas/LICENSE)
+qt_add_resources(brain-window ui PREFIX "/" FILES Main.qml SettingsView.qml MemoryMap.qml LiveAccess.qml CollectionView.qml Glyph.qml atlas/cortex.bin atlas/LICENSE)
 target_link_libraries(brain-window PRIVATE brain-composer brain-runtime Qt6::Quick Qt6::QuickControls2)
 brain_enable_warnings(brain-window)
 add_dependencies(brain-window brain)

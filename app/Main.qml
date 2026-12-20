@@ -49,6 +49,7 @@ ApplicationWindow {
     property var library: []
     // Only the latest automatic delivery while this window is open. Never log prompt text.
     property var lastDelivery: null
+    readonly property LiveAccess live: LiveAccess { host: win }
     property bool detailOpen: false
     property bool readingNote: false
     readonly property bool collectionOpen: page === 0 && detailOpen && !editing && !readingNote &&
