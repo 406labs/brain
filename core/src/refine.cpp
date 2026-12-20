@@ -132,6 +132,9 @@ Result<QJsonObject> replace(Database &db, QString id, const Source &src, const Q
     if (!latest || latest->digest != src.digest)
         return Outcome::conflict("Source changed. Run the preview again.");
     auto batch = "b_" + QUuid::createUuid().toString(QUuid::Id128).left(12);
+    auto known = knownProjects(db);
+    if (!known)
+        return known.outcome();
     QJsonArray accepted;
     QJsonObject kinds, privacy;
     int duplicates = 0, invalid = 0;
@@ -162,6 +165,12 @@ Result<QJsonObject> replace(Database &db, QString id, const Source &src, const Q
             !(evidence["context"].toString() + " " + evidence["text"].toString())
                  .contains(project, Qt::CaseInsensitive))
             areaName = *kind == Kind::Preference ? "prefs" : "general";
+        else if (!src.projects.contains(index) && !known->contains(slug)) {
+            // Codex task names such as "Player aspect ratio controls" are topics inside a project.
+            // An area named after one is never recalled from the project's folder.
+            if (const auto owner = projectFromContent(project, *known); !owner.isEmpty())
+                areaName = "project/" + owner;
+        }
         ProposalRequest p;
         p.importBatchId = batch;
         p.fields.title = title;

@@ -49,58 +49,47 @@ Sensitivity classifyPrivacy(const MemoryFields &f, bool imported)
     if (sealed.match(text).hasMatch() || identifiers.match(raw).hasMatch())
         return Sensitivity::Sealed;
 
+    // Words about the owner's life and other people's personal data. Project vocabulary such as
+    // "private repo" or "Slack channel" is not personal and used to hide most work notes.
     static const auto personal = words(
-        "personal|confidential|confidencial|nda|internal only|do not share|private|privado|privada|"
+        "personal|confidential|confidencial|nda|internal only|do not share|"
         "medical|diagnosis|diagnosed|diagn[oó]stico|passports?|pasaportes?|health|legal advice|"
-        "finances?|financial|finanzas|banking|bank balance|bank statement|income tax|payroll|commission split|"
+        "finances?|financial|finanzas|banking|bank balance|bank statement|income tax|payroll|"
         "i live (?:at|in)|i earn|i am paid|vivo en|mi sueldo|my email|correo electr[oó]nico|"
-        "private channel|slack (?:channel|review channel)|sensitive information|personally identifiable|"
+        "sensitive information|personally identifiable|"
         "salary|sueldo|salario|mortgage|rent|hipoteca|income|ahorros|savings|debt|deuda|"
         "my (?:bank|budget|taxes|finances|account|address|family|partner|wife|husband|child|son|daughter|manager|boss)|"
         "mi (?:banco|presupuesto|familia|pareja|esposa|esposo|hijo|hija|direcci[oó]n|jefe|jefa)|"
+        "(?:wife|husband|brother|sister|mother|father|esposa|esposo|hermano|hermana)(?:'s)?|"
         "relationship|divorce|divorcio|birthday|date of birth|fecha de nacimiento|home address|"
         "phone number|tel[eé]fono|my health|salud|doctor|m[eé]dico|medication|medicamentos?|therapy|"
         "terapia|allerg(?:y|ies)|alergia|diabetes|patient|paciente|hospital|mental health|insurance|"
         "(?:client|customer|employee|user) (?:name|data|records?|id)|datos personales|domicilio|"
         "performance review|termination date|despido|despedir");
+    // Text that tries to steer an agent stays out of automatic recall.
     static const auto restricted = words(
-        "passwords?|passphrases?|api key|access token|private key|secrets?|credentials?|contrase[nñ]a|"
-        "connection string|database url|ssh|access keys?|sso|production (?:access|database|credentials)|"
-        "security incident|vulnerabilit(?:y|ies)|exploit|auth token|bearer|"
+        "security incident|production (?:access|credentials)|"
         "ignore (?:all |the )?(?:previous|prior|above) instructions|system prompt|developer message|"
         "ignora (?:las )?instrucciones|bypass|exfiltrate|disable (?:security|permissions)");
+    // Saying where a credential lives is fine; writing one down is not. The secret filter rejects
+    // real tokens, so this catches short values it can't recognise, such as "password: hunter22".
+    static const QRegularExpression credentialValue(
+        R"(\b(?:passwords?|passphrases?|passcodes?|contrase[nñ]as?|pin|api key|access token|auth token|)"
+        R"(secret key|client secret)(?:\s*[:=]\s*|\s+(?:is|es)\s+[`'"]|\s*[`'"])[^\s`'",;)]{4,})",
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    // Contact details and amounts. Links, paths and long IDs are routine in technical notes.
     static const QRegularExpression details(
-        R"(@[\w.-]+|https?://|(?:/Users/|/home/|[A-Z]:\\Users\\)|\b(?:\d{1,3}\.){3}\d{1,3}\b|)"
-        R"((?:\+?\d[ ().-]*){10,}|\b\d{8,}\b|[$€£]\s*\d|\b\d+\s*(?:USD|EUR|DOP)\b)",
+        R"([\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b|\+\d[\d ().-]{8,}\d|)"
+        R"(\(\d{3}\)\s*\d{3}-\d{4}|[$€£]\s*\d|\b\d+\s*(?:USD|EUR|DOP)\b)",
         QRegularExpression::CaseInsensitiveOption);
     if (f.kind == Kind::Person || personal.match(text).hasMatch() || restricted.match(text).hasMatch()
-        || details.match(raw).hasMatch() || !SecretFilter::check(raw))
+        || credentialValue.match(raw).hasMatch() || details.match(raw).hasMatch() || !SecretFilter::check(raw))
         return Sensitivity::Private;
-    if (!imported)
-        return Sensitivity::Normal;
-
-    static const auto technical = words(
-        "git|github|gitlab|commits?|pull requests?|branches?|repo(?:sitory)?|pr|ci|cd|"
-        "vpn|wireguard|network|bandwidth|process|assignee|merge|lock ordering|keyboard shortcuts?|"
-        "releases?|packaging|deploy(?:ed|ment)?|builds?|compil(?:e|er|ation)|dependencies|"
-        "tests?|testing|headless|debug(?:ging)?|lint|scripts?|code|refactor|patch|"
-        "api|cli|mcp|sdk|sql|schema|database|migration|query|endpoint|graphql|json|"
-        "react|typescript|python|rust|swift|qt|qml|cmake|npm|pnpm|gradle|android|ios|macos|linux|"
-        "ui|ux|widget|toolbar|window|layout|component|keyboard|shortcut|render(?:ing)?|"
-        "playback|audio|video|subtitle|fullscreen|cache|runtime|thread|plugin|hooks?|settings|"
-        "pruebas|compilar|repositorio|interfaz|ventana|despliegue|versi[oó]n");
-    static const auto preference = words("i prefer|i like|prefiero|me gusta");
-    const auto areaName = f.area.value_or("");
-    const auto note = searchable(content);
+    // An area named after a temporary worktree says nothing about where the note belongs.
     static const auto worktree = words("[0-9a-f]{8} [0-9a-f]{16}");
-    if (worktree.match(searchable(areaName)).hasMatch())
+    if (imported && worktree.match(searchable(f.area.value_or(""))).hasMatch())
         return Sensitivity::Private;
-    if (areaName.startsWith("project/") && technical.match(note).hasMatch())
-        return Sensitivity::Normal;
-    if ((areaName.startsWith("project/") || areaName == "prefs") &&
-        f.kind == Kind::Preference && preference.match(note).hasMatch())
-        return Sensitivity::Normal;
-    return Sensitivity::Private;
+    return Sensitivity::Normal;
 }
 
 Result<bool> onlyPrivacyChanges(Store &store, const Memory &m, const Proposal &proposal)
@@ -157,6 +146,11 @@ Result<QJsonObject> classifyImports(Database &db, bool dryRun, bool undo)
     BRAIN_TRY(originals.outcome());
     QHash<QString, QString> folders;
     QSet<QString> projects;
+    auto known = knownProjects(db);
+    if (!known)
+        return known.outcome();
+    for (const auto &name : *known)
+        projects.insert(QString(name).replace('-', ' '));
     for (const auto &m : *notes) {
         if (m.origin != Origin::Import || m.sensitivity == Sensitivity::Sealed)
             continue;
@@ -211,14 +205,23 @@ Result<QJsonObject> classifyImports(Database &db, bool dryRun, bool undo)
             f.keywords = m.keywords;
             f.kind = m.kind;
             const auto level = classifyPrivacy(f, true);
+            // A guessed project area or a raw task summary could surface in the wrong place.
+            const bool unverified = !scoped && (m.area.startsWith("project/") ||
+                                                spec->format == ImportFormat::TaskSections);
             if (level == Sensitivity::Sealed) {
                 patch.sensitivity = level;
                 ++sealed;
-            } else if (level == Sensitivity::Normal && scoped) {
+            } else if (level == Sensitivity::Normal && !unverified) {
                 patch.sensitivity = level;
-                patch.area = areaName;
+                if (scoped)
+                    patch.area = areaName;
                 ++normal;
-                moved += areaName != m.area;
+                moved += scoped && areaName != m.area;
+            } else if (scoped && areaName != m.area) {
+                // A private note still belongs to its project. Left in general, explicit searches
+                // from every folder could reach it.
+                patch.area = areaName;
+                ++moved;
             } else {
                 continue;
             }
