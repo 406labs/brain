@@ -258,7 +258,7 @@ Result<QJsonObject> undoImport(Database &db, QString id)
                 return m.outcome();
             if (m->status == MemoryStatus::Archived)
                 continue;
-            const auto untouched = onlyPrivacyChanges(store, *m);
+            const auto untouched = onlyPrivacyChanges(store, *m, p);
             if (!untouched)
                 return untouched.outcome();
             // File-only edits leave the text revision unchanged.

@@ -103,10 +103,20 @@ Sensitivity classifyPrivacy(const MemoryFields &f, bool imported)
     return Sensitivity::Private;
 }
 
-Result<bool> onlyPrivacyChanges(Store &store, const Memory &m)
+Result<bool> onlyPrivacyChanges(Store &store, const Memory &m, const Proposal &proposal)
 {
-    if (m.rev == 1)
-        return true;
+    if (m.rev == 1) {
+        // Acceptance folds edits into revision one. Only text edits change provenance.
+        const auto &proposed = proposal.fields;
+        const bool raisedByArea = proposal.decidedReason == areaPrivacyReason() &&
+                                  proposed.sensitivity == Sensitivity::Normal &&
+                                  m.sensitivity == Sensitivity::Private;
+        return m.provenance != Provenance::UserConfirmed && m.kind == proposed.kind &&
+               m.area == proposed.area && (m.sensitivity == proposed.sensitivity || raisedByArea) &&
+               m.keywords == proposed.keywords.value_or("") &&
+               m.validFrom.value_or("") == proposed.validFrom.value_or("") &&
+               m.validUntil.value_or("") == proposed.validUntil.value_or("");
+    }
     const auto value = store.setting(marker(m));
     if (!value)
         return value.outcome();

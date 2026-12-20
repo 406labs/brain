@@ -1162,11 +1162,15 @@ Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, c
     }
 
     AcceptResult result;
+    QString decisionReason = textEdited ? QStringLiteral("accepted with edits") : QString();
     switch (p.action) {
     case ProposalAction::Add: {
         if (restricted && !edits.sensitivity && merged.area) {
             const Sensitivity byArea = d->defaultSensitivity(*merged.area);
             merged.sensitivity = stricter(merged.sensitivity.value_or(byArea), byArea);
+            // Undo cannot infer the policy at acceptance from later area settings.
+            if (p.importBatchId && !textEdited && merged.sensitivity != p.fields.sensitivity)
+                decisionReason = areaPrivacyReason();
         }
         const Result<Memory> created = d->createLocked(merged, authorship, change, std::nullopt);
         if (!created)
@@ -1201,8 +1205,7 @@ Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, c
     }
     }
 
-    BRAIN_TRY(d->decideProposal(p.id, ProposalStatus::Accepted, result.memory.id,
-                                textEdited ? QStringLiteral("accepted with edits") : QString()));
+    BRAIN_TRY(d->decideProposal(p.id, ProposalStatus::Accepted, result.memory.id, decisionReason));
     const Result<Proposal> decided = d->loadProposal(p.id);
     if (!decided)
         return decided.outcome();

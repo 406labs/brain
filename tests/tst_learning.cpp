@@ -1295,6 +1295,126 @@ class LearningTest : public QObject
                                                                                   : Sensitivity::Private);
         }
     }
+    void undoAfterAcceptance_data()
+    {
+        QTest::addColumn<QJsonObject>("edits");
+        QTest::newRow("body") << QJsonObject{{"body", "Use the east entrance on weekends."}};
+        QTest::newRow("title") << QJsonObject{{"title", "Weekend access"}};
+        QTest::newRow("kind") << QJsonObject{{"kind", "procedure"}};
+        QTest::newRow("area") << QJsonObject{{"area", "travel"}};
+        QTest::newRow("sensitivity") << QJsonObject{{"sensitivity", "sealed"}};
+        QTest::newRow("keywords") << QJsonObject{{"keywords", "weekends"}};
+        QTest::newRow("valid from") << QJsonObject{{"valid_from", "2026-12-01T00:00:00Z"}};
+        QTest::newRow("valid until") << QJsonObject{{"valid_until", "2027-01-01T00:00:00Z"}};
+        QTest::newRow("unchanged") << QJsonObject{};
+    }
+    void undoAfterAcceptance()
+    {
+        QFETCH(QJsonObject, edits);
+        TestStore f;
+        QFile file(f.env.root() + "/notes.md");
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("# Orchard\nPick apples in September.\n# Builds\nRun tests on Linux.\n"
+                   "# Museum\nUse the west entrance.\n");
+        file.close();
+        auto batch = importNotes(f.db, "file", file.fileName(), 0, false);
+        VERIFY_OK(batch);
+        auto proposals = f.store->proposals();
+        VERIFY_OK(proposals);
+        QCOMPARE(proposals->size(), 3);
+
+        // Undo reaches the pending and unchanged entries before the edited one.
+        const auto &pending = proposals->first();
+        auto unchanged = f.store->accept(proposals->at(1).id, theUser());
+        VERIFY_OK(unchanged);
+        const auto &last = proposals->last();
+        auto fields = MemoryFields::fromJson(edits);
+        VERIFY_OK(fields);
+        auto saved = f.store->accept(last.id, theUser(), edits.isEmpty() ? last.fields : *fields);
+        VERIFY_OK(saved);
+        QCOMPARE(saved->memory.rev, 1);
+        if (edits.contains("body") || edits.contains("title"))
+            QCOMPARE(saved->memory.provenance, Provenance::UserConfirmed);
+
+        const auto id = batch->value("batch").toString();
+        auto undo = undoImport(f.db, id);
+        if (edits.isEmpty()) {
+            VERIFY_OK(undo);
+            QCOMPARE(undo->value("removed").toInt(), 3);
+            QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Archived);
+            return;
+        }
+        QCOMPARE(undo.code(), ResultCode::Conflict);
+        auto remaining = f.store->proposal(pending.id);
+        VERIFY_OK(remaining);
+        QCOMPARE(remaining->toJson(), pending.toJson());
+        for (const auto &memory : {unchanged->memory, saved->memory}) {
+            auto current = f.store->get(memory.id);
+            VERIFY_OK(current);
+            QCOMPARE(current->toJson(), memory.toJson());
+        }
+        QCOMPARE(undoImport(f.db, id).code(), ResultCode::Conflict);
+    }
+    void undoWithAreaPrivacy_data()
+    {
+        QTest::addColumn<bool>("privateAtAcceptance");
+        QTest::addColumn<bool>("privateAtUndo");
+        QTest::addColumn<QJsonObject>("edits");
+        const QJsonObject makePrivate{{"sensitivity", "private"}};
+        QTest::newRow("automatic") << true << true << QJsonObject{};
+        QTest::newRow("automatic then policy removed") << true << false << QJsonObject{};
+        QTest::newRow("explicit under same policy") << true << true << makePrivate;
+        QTest::newRow("explicit then policy removed") << true << false << makePrivate;
+        QTest::newRow("explicit then policy added") << false << true << makePrivate;
+        QTest::newRow("automatic with another edit") << true << false << QJsonObject{{"keywords", "layout"}};
+    }
+    void undoWithAreaPrivacy()
+    {
+        QFETCH(bool, privateAtAcceptance);
+        QFETCH(bool, privateAtUndo);
+        QFETCH(QJsonObject, edits);
+        TestStore f;
+        Learning learner(f.db);
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(learner.configure("review"));
+        const QString body = "I like compact columns in reports.";
+        auto turn = payload();
+        turn["prompt"] = body;
+        pair(learner, turn);
+        auto suggestion = note(body);
+        suggestion["change"] = false;
+        suggestion["quote"] = body;
+        Extractor provider{[] { return Allowance{12, 100000}; },
+                           [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{suggestion}}}; }};
+        VERIFY_OK(learner.process(provider, 800));
+        auto pending = f.store->proposals();
+        VERIFY_OK(pending);
+        QCOMPARE(pending->size(), 1);
+        const auto &proposal = pending->first();
+        QVERIFY(proposal.importBatchId);
+        QCOMPARE(proposal.effectiveArea, "project/player");
+        QCOMPARE(proposal.fields.sensitivity.value(), Sensitivity::Normal);
+
+        const auto key = settings::privateAreasKey();
+        if (privateAtAcceptance)
+            VERIFY_OK(f.store->setSetting(key, proposal.effectiveArea));
+        auto fields = MemoryFields::fromJson(edits);
+        VERIFY_OK(fields);
+        auto saved = f.store->accept(proposal.id, theUser(), *fields);
+        VERIFY_OK(saved);
+        QCOMPARE(saved->memory.sensitivity, Sensitivity::Private);
+        QCOMPARE(saved->memory.rev, 1);
+
+        VERIFY_OK(f.store->setSetting(key, privateAtUndo ? proposal.effectiveArea : QString()));
+        auto undo = undoImport(f.db, *proposal.importBatchId);
+        if (edits.isEmpty())
+            VERIFY_OK(undo);
+        else
+            QCOMPARE(undo.code(), ResultCode::Conflict);
+        auto current = f.store->get(saved->memory.id);
+        VERIFY_OK(current);
+        QCOMPARE(current->status, edits.isEmpty() ? MemoryStatus::Archived : MemoryStatus::Active);
+    }
     void legacyPrivacyAndUndo()
     {
         TestStore f;
