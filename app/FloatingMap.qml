@@ -13,7 +13,8 @@ Window {
     property int side: 240
     objectName: "floatingMap"
     title: "Brain map"
-    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
+    // No frame, background or shadow: just the map over the desktop.
+    flags: Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
     color: "transparent"
     width: side
     height: side
@@ -88,19 +89,16 @@ Window {
         NumberAnimation { id: snapY; target: pip; property: "y"; duration: 160; easing.type: Easing.OutCubic }
     }
 
-    Rectangle {
+    Item {
         id: frame
         anchors.fill: parent
-        radius: 14
-        color: host.mapGround
-        border.color: host.edge
         HoverHandler { id: hover }
 
         Cortex {
             id: surface
             objectName: "floatingCortex"
             anchors.fill: parent
-            anchors.margins: 6
+            // Keeps a lit dot clear of the status pill.
             bottomInset: 24
             dark: host.dark
             topicLabels: false
@@ -145,37 +143,54 @@ Window {
                 pip.save()
             }
         }
-        Row {
+        // Only when there is something to say, on a pill that reads on any wallpaper.
+        Rectangle {
+            objectName: "floatingStatusPill"
+            readonly property bool shown: hover.hovered || pip.live.ids.length > 0 || host.brainPaused
             anchors.left: parent.left
             anchors.bottom: parent.bottom
-            anchors.margins: 11
-            spacing: 7
-            Rectangle {
+            anchors.margins: 4
+            width: statusRow.implicitWidth + 20
+            height: 22
+            radius: 11
+            color: host.paper
+            border.color: host.edge
+            opacity: shown ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 160 } }
+            Row {
+                id: statusRow
+                anchors.left: parent.left
+                anchors.leftMargin: 10
                 anchors.verticalCenter: parent.verticalCenter
-                width: 7; height: 7; radius: 4
-                color: host.brainPaused ? host.warningInk : live.ids.length ? live.color : host.learningOn ? host.healthy : host.accent
+                spacing: 7
                 Rectangle {
-                    id: ring
-                    anchors.centerIn: parent
-                    width: 20; height: 20; radius: 10
-                    color: parent.color
-                    opacity: 0
-                    ParallelAnimation {
-                        id: beacon
-                        NumberAnimation { target: ring; property: "scale"; from: .45; to: 1.3; duration: 720; easing.type: Easing.OutCubic }
-                        NumberAnimation { target: ring; property: "opacity"; from: .42; to: 0; duration: 720 }
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 7; height: 7; radius: 4
+                    color: host.brainPaused ? host.warningInk : live.ids.length ? live.color : host.learningOn ? host.healthy : host.accent
+                    Rectangle {
+                        id: ring
+                        anchors.centerIn: parent
+                        width: 20; height: 20; radius: 10
+                        color: parent.color
+                        opacity: 0
+                        ParallelAnimation {
+                            id: beacon
+                            NumberAnimation { target: ring; property: "scale"; from: .45; to: 1.3; duration: 720; easing.type: Easing.OutCubic }
+                            NumberAnimation { target: ring; property: "opacity"; from: .42; to: 0; duration: 720 }
+                        }
                     }
                 }
-            }
-            Label {
-                objectName: "floatingStatus"
-                text: pip.status
-                width: Math.min(implicitWidth, frame.width - 40)
-                elide: Text.ElideRight
-                textFormat: Text.PlainText
-                color: host.ink
-                font.pixelSize: 11
-                font.weight: Font.Medium
+                Label {
+                    objectName: "floatingStatus"
+                    text: pip.status
+                    width: Math.min(implicitWidth, frame.width - 48)
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    color: host.ink
+                    font.pixelSize: 11
+                    font.weight: Font.Medium
+                }
             }
         }
         Button {

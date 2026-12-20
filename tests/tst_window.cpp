@@ -931,11 +931,20 @@ class WindowTest : public QObject
             QVERIFY(window->grabWindow().save(QDir(dir).filePath(name + ".png")));
         };
         QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Waiting for agents");
+        // Just the map: a see-through background and no status until there is something to show.
+        auto pill = pip->findChild<QQuickItem *>("floatingStatusPill");
+        QVERIFY(pill && !pill->property("shown").toBool());
+        QTRY_VERIFY(!pill->isVisible());
+        const auto idle = pip->grabWindow();
+        for (const auto &corner : {QPoint(2, 2), QPoint(idle.width() - 3, 2), QPoint(2, idle.height() - 3)})
+            QCOMPARE(idle.pixelColor(corner).alpha(), 0);
         capture(pip, "floatingIdle");
         capture(root, "floatingToggle");
         emit w.recalled("claude", {note->id});
         QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Claude recalled 1 memory");
         QTRY_COMPARE(pip->opacity(), 1.0);
+        QVERIFY(pill->property("shown").toBool());
+        QTRY_VERIFY(pill->isVisible());
         capture(pip, "floatingRecall");
         root->setProperty("dark", true);
         capture(pip, "floatingRecallDark");
