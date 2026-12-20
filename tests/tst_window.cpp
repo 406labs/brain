@@ -58,6 +58,12 @@ static double frameY(const Cortex *surface, double fraction)
     return surface->topInset() + (surface->height()-surface->topInset()-surface->bottomInset())*fraction;
 }
 
+// The memories agents are using, shared by every view of the map.
+static QObject *live(QObject *root)
+{
+    return root->property("live").value<QObject *>();
+}
+
 class WindowTest : public QObject
 {
     Q_OBJECT
@@ -775,8 +781,8 @@ class WindowTest : public QObject
         refresh();
         QTRY_COMPARE(status->property("text").toString(), "Claude learned 1 memory");
         QCOMPARE(map->property("liveIds").toStringList(), QStringList{saved->memory.id});
-        QVERIFY(!map->property("automatic").toBool());
-        map->setProperty("liveIds", QStringList{});
+        QVERIFY(!live(root)->property("automatic").toBool());
+        live(root)->setProperty("ids", QStringList{});
         ProposalRequest change;
         change.action = ProposalAction::Update;
         change.fields.body = "The shed door faces west.";
@@ -796,6 +802,60 @@ class WindowTest : public QObject
         VERIFY_OK(f.store->update(saved->memory.id, 2, draft("The shed is painted green.", ""), theUser()));
         refresh();
         QCOMPARE(events.size(), 2);
+    }
+    void sharedLiveAccess()
+    {
+        TestStore f;
+        auto normal = f.store->create(draft("Citrus matures in winter.", "general"), theUser());
+        auto other = f.store->create(draft("The shed door faces east.", "general"), theUser());
+        auto personal = draft("Contact details are personal.", "general");
+        personal.sensitivity = Sensitivity::Private;
+        auto hidden = f.store->create(personal, theUser());
+        VERIFY_OK(normal);
+        VERIFY_OK(other);
+        VERIFY_OK(hidden);
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto access = live(root);
+        auto map = root->findChild<QQuickItem *>("memoryMap");
+        auto status = root->findChild<QQuickItem *>("mapLearningStatus");
+        QVERIFY(access && map && status);
+        QTRY_COMPARE(root->property("library").toList().size(), 3);
+        access->setProperty("holdTime", 150);
+        QSignalSpy accessed(access, SIGNAL(accessed()));
+
+        emit w.recalled("claude", {normal->id});
+        QCOMPARE(access->property("ids").toStringList(), QStringList{normal->id});
+        QCOMPARE(map->property("liveIds").toStringList(), QStringList{normal->id});
+        QVERIFY(access->property("automatic").toBool());
+        QCOMPARE(status->property("text").toString(), "Claude recalled 1 memory");
+
+        // A write waits for the recall to fade, and private notes never light up.
+        emit w.agentWrite("codex", {hidden->id}, false);
+        emit w.agentWrite("codex", {other->id}, true);
+        QTest::qWait(30);
+        QCOMPARE(access->property("ids").toStringList(), QStringList{normal->id});
+        QTRY_COMPARE(access->property("ids").toStringList(), QStringList{other->id});
+        QCOMPARE(access->property("kind").toString(), "updated");
+        QCOMPARE(status->property("text").toString(), "Codex updated 1 memory");
+        QTRY_VERIFY(access->property("ids").toStringList().isEmpty());
+        QTest::qWait(200);
+        QVERIFY(access->property("ids").toStringList().isEmpty());
+        QCOMPARE(accessed.size(), 2);
+
+        // Access is tracked while the map is out of view, so other views stay current.
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        QVERIFY(!map->isVisible());
+        emit w.lookedUp("cli", {other->id});
+        QCOMPARE(accessed.size(), 3);
+        QCOMPARE(access->property("summary").toString(), "CLI looked up 1 memory");
+        QCOMPARE(map->property("liveIds").toStringList(), QStringList{other->id});
     }
     void maintenanceFromDetail()
     {
@@ -1040,13 +1100,13 @@ class WindowTest : public QObject
         root->resize(1150,742);
         emit w.recalled("claude",{ids.first()});
         capture("recall");
-        QVERIFY(map->property("automatic").toBool());
+        QVERIFY(live(root)->property("automatic").toBool());
         auto preview = root->findChild<QObject *>("deliveryPreview");
         QVERIFY(preview);
         const auto sent = preview->property("text").toString();
         QVERIFY(sent.contains(titles.first()));
         emit w.lookedUp("codex", {ids.last()});
-        QVERIFY(!map->property("automatic").toBool());
+        QVERIFY(!live(root)->property("automatic").toBool());
         QCOMPARE(preview->property("text").toString(), sent);
         emit w.recalled("claude", {ids.first()});
         QCOMPARE(map->property("liveIds").toStringList(),QStringList{ids.first()});
@@ -1252,7 +1312,7 @@ class WindowTest : public QObject
         capture("meaningRecall");
         QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
         QVERIFY(surface->behind(far));
-        map->setProperty("liveIds",QStringList{});
+        live(root)->setProperty("ids",QStringList{});
         const auto farRow = root->property("library").toList().at(ids.indexOf(far));
         root->setProperty("dataRows",QVariantList{farRow});
         root->findChild<QObject *>("query")->setProperty("text","keyboard");

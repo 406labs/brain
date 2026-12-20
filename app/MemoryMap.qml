@@ -27,34 +27,13 @@ Rectangle {
         if (firstMatch) settle.restart()
     }
     property string hoverId: ""
-    property var liveIds: []
-    property string recalledBy: ""
-    property bool automatic: false
-    property string eventKind: ""
-    property var pendingWrites: []
-    readonly property color eventColor: eventKind === "learned" ? host.healthy :
-                                        eventKind === "updated" ? (host.dark ? "#d19aff" : "#8242cc") : (host.dark ? "#ffab69" : "#e55512")
-    function showAccess(agent, ids, delivery, change = "") {
-        eventKind = change || (delivery ? "recalled" : "looked up")
-        automatic = delivery
-        recalledBy = agent === "cli" ? "CLI" : host.caption(agent)
-        liveIds = ids
-        expire.restart()
+    // Document maps never show agent access.
+    readonly property var liveIds: collection ? [] : host.live.ids
+    function onAccess() {
         pulse.restart()
         if (!mouse.pressed && !host.narrowed && visible) {
             manualView = false
             Qt.callLater(() => map.reveal(map.liveIds[0]))
-        }
-    }
-    function nextWrite() {
-        if (liveIds.length) return
-        while (pendingWrites.length) {
-            const event = pendingWrites.shift()
-            const ids = event.ids.filter(id => host.library.some(m => m.id === id && m.sensitivity === "normal"))
-            if (ids.length && !host.brainPaused && Date.now() - event.at < 15000) {
-                showAccess(event.agent, ids, false, event.kind)
-                return
-            }
         }
     }
     property bool manualView: false
@@ -86,8 +65,8 @@ Rectangle {
         }
         return host.clusters.map(c=>Object.assign({}, c, {ids:c.ids.filter(id=>visibleIds.has(id))})).filter(c=>c.ids.length)
     }
-    readonly property var lights: collection ? [[], false, [], [], hoverId || collection.hoveredId, eventColor] :
-        [host.filtered.map(m => m.id), host.narrowed, liveIds, host.picked, hoverId || host.listHover, eventColor]
+    readonly property var lights: collection ? [[], false, [], [], hoverId || collection.hoveredId] :
+        [host.filtered.map(m => m.id), host.narrowed, liveIds, host.picked, hoverId || host.listHover, host.live.color]
     function highlight() {
         if (surface) surface.illuminate(...lights)
     }
@@ -190,18 +169,10 @@ Rectangle {
     Connections {
         target: map.collection ? null : brain
         function onModelChanged() { Qt.callLater(map.populate) }
-        function onRecalled(agent, ids) { map.showAccess(agent, ids, true) }
-        function onLookedUp(agent, ids) { map.showAccess(agent, ids, false) }
-        function onAgentWrite(agent, ids, updated) {
-            map.pendingWrites.push({agent, ids, kind: updated ? "updated" : "learned", at: Date.now()})
-            if (map.pendingWrites.length > 4) map.pendingWrites.shift()
-            Qt.callLater(map.nextWrite)
-        }
     }
-    Timer {
-        id: expire
-        interval: 4200
-        onTriggered: { map.liveIds = []; map.nextWrite() }
+    Connections {
+        target: map.collection ? null : host.live
+        function onAccessed() { map.onAccess() }
     }
     component Tool: Button {
         id: control
@@ -274,11 +245,11 @@ Rectangle {
         anchors.margins: 22
         implicitHeight: 34
         leftPadding: 12; rightPadding: 12
-        text: host.brainPaused ? "Brain paused" : map.liveIds.length ? map.recalledBy + " " + map.eventKind + " " + map.liveIds.length + (map.liveIds.length === 1 ? " memory" : " memories") :
+        text: host.brainPaused ? "Brain paused" : map.liveIds.length ? host.live.summary :
               host.learningOn ? (host.activeProviders.some(p => host.learning[p.id]?.notice) ? "Learning waiting" : "Learning on") :
               paused ? "Learning paused" : "Connect an agent"
         onClicked: {
-            if (!host.brainPaused && map.liveIds.length && (map.eventKind === "learned" || map.eventKind === "updated")) {
+            if (!host.brainPaused && map.liveIds.length && (host.live.kind === "learned" || host.live.kind === "updated")) {
                 if (host.narrowed) host.clearSearch()
                 host.openMemory(map.liveIds[0])
                 return
@@ -295,7 +266,7 @@ Rectangle {
             spacing: 7
             Rectangle {
                 width: 7; height: 7; radius: 4
-                color: host.brainPaused ? host.warningInk : map.liveIds.length ? map.eventColor : host.learningOn ? host.healthy : host.accent
+                color: host.brainPaused ? host.warningInk : map.liveIds.length ? host.live.color : host.learningOn ? host.healthy : host.accent
                 Rectangle {
                     anchors.centerIn: parent
                     id: beacon

@@ -47,7 +47,7 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Quick QuickControls2)
 brain_add_test(tst_window brain-composer brain-runtime Qt6::Quick Qt6::QuickControls2)
 target_sources(tst_window PRIVATE ../app/window.h ../app/cortex.h ../app/cortex.cpp ../app/atlaslayout.cpp)
 target_include_directories(tst_window PRIVATE ../app)
-qt_add_resources(tst_window test_ui PREFIX "/" BASE "../app" FILES "../app/Main.qml" "../app/SettingsView.qml" "../app/MemoryMap.qml" "../app/CollectionView.qml" "../app/Glyph.qml" "../app/atlas/cortex.bin" "../app/atlas/LICENSE")
+qt_add_resources(tst_window test_ui PREFIX "/" BASE "../app" FILES "../app/Main.qml" "../app/SettingsView.qml" "../app/MemoryMap.qml" "../app/LiveAccess.qml" "../app/CollectionView.qml" "../app/Glyph.qml" "../app/atlas/cortex.bin" "../app/atlas/LICENSE")
 set_property(TEST tst_window APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
 
 if(APPLE)
