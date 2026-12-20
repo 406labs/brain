@@ -575,6 +575,8 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
                       importing ? "Import extraction failed" : "Extraction failed. Retrying later.",
                       importing ? 0 : now + retry);
 
+    // One transaction per batch: notifications never see half a batch, or a suggestion that is
+    // about to be auto-saved.
     Transaction tx(db);
     BRAIN_TRY(tx.status());
     if (!enabled()) {

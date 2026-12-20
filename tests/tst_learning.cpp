@@ -8,6 +8,7 @@
 #include <QLockFile>
 #include <QProcess>
 #include <brain/imports.h>
+#include <brain/notifications.h>
 #include <brain/documents.h>
 #include <brain/privacy.h>
 #include <brain/search.h>
@@ -1292,6 +1293,13 @@ class LearningTest : public QObject
         QCOMPARE(pending->first().fields.sensitivity.value(), Sensitivity::Private);
         QVERIFY(pending->at(1).flags.contains("instruction-like"));
         QVERIFY(!pending->at(2).reason.isEmpty());
+        // The batch becomes one notification; the auto-saved note is not announced.
+        auto announced = Notifications(f.db).collect();
+        VERIFY_OK(announced);
+        QCOMPARE(announced->size(), 1);
+        QCOMPARE(announced->first().proposalIds.size(), 5);
+        QVERIFY(announced->first().key.startsWith("learn_"));
+        QCOMPARE(announced->first().title, "5 new suggestions from Codex");
         auto next = payload("two");
         next["prompt"] = "I prefer to keep a local copy of each index for the test suite.";
         pair(l, next, 1000);

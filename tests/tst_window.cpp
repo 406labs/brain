@@ -1604,6 +1604,74 @@ class WindowTest : public QObject
         QCOMPARE(root->property("settingsTab").toInt(), 5);
     }
 
+    void suggestionNotifications()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        auto propose = [&](QString body, QString area, QString batch) {
+            auto request = addRequest(body, area);
+            request.importBatchId = batch;
+            return f.store->propose(request, Actor::forAgent("codex", batch));
+        };
+        auto alpha = propose("Alpha builds run on the shared runner.", "project/alpha", "learn_alpha");
+        auto zeta = propose("Zeta releases are tagged from main.", "project/zeta", "learn_zeta");
+        auto zeta2 = propose("Zeta keeps a changelog per package.", "project/zeta", "learn_zeta");
+        QVERIFY(alpha && zeta && zeta2);
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        root->resize(1000, 1400);
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        QCOMPARE(root->property("page").toInt(), 0);
+
+        // A click opens the suggestions with the notified group selected, not the first one.
+        emit w.openSuggestion(zeta2->id);
+        QTRY_COMPARE(root->property("page").toInt(), 1);
+        QCOMPARE(root->property("reviewMode").toInt(), 1);
+        QCOMPARE(root->property("current").toMap()["id"].toString(), zeta2->id);
+        const auto group = root->property("session").toMap();
+        QCOMPARE(group["project"].toString(), "Zeta");
+        QCOMPARE(group["items"].toList().size(), 2);
+        QCOMPARE(root->property("groups").toList().first().toMap()["project"].toString(), "Alpha");
+        for (const auto &p : {alpha, zeta, zeta2})
+            QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
+
+        // A suggestion decided since the notification still lands on the suggestions.
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(0))));
+        VERIFY_OK(f.store->reject(alpha->id, theUser()));
+        emit w.openSuggestion(alpha->id);
+        QTRY_COMPARE(root->property("page").toInt(), 1);
+        QCOMPARE(root->property("reviewMode").toInt(), 1);
+        QCOMPARE(root->property("current").toMap()["id"].toString(), zeta->id);
+
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        QCOMPARE(root->property("settingsTab").toInt(), 5);
+        auto click = [&](QString name) {
+            auto control = visualItem(root, name);
+            QVERIFY(control && control->isVisible() && control->isEnabled());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                              control->mapToScene(control->boundingRect().center()).toPoint());
+        };
+        Notifications settings(f.db);
+        QTest::qWait(80);
+        QVERIFY(visualItem(root, "notifySuggestions")->property("checked").toBool());
+        QVERIFY(!visualItem(root, "notifyPreviews")->property("checked").toBool());
+        click("notifySuggestions");
+        QVERIFY(!settings.enabled());
+        QVERIFY(!visualItem(root, "notifySuggestions")->property("checked").toBool());
+        QVERIFY(!visualItem(root, "notifyPreviews")->isEnabled());
+        click("notifySuggestions");
+        QVERIFY(settings.enabled());
+        click("notifyPreviews");
+        QVERIFY(settings.previews());
+        QVERIFY(visualItem(root, "notifyPreviews")->property("checked").toBool());
+    }
+
     void settingsNavigation()
     {
         TestStore fixture;

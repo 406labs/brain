@@ -49,6 +49,8 @@ add_library(brain-core STATIC
     src/validation.cpp
     src/validation_p.h
     src/version.cpp
+    include/brain/notifications.h
+    src/notifications.cpp
 )
 
 target_include_directories(brain-core
