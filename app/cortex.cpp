@@ -487,7 +487,7 @@ QString Cortex::hit(double x,double y) const
         double d=QLineF(screen(pin.point),QPointF(x,y)).length();
         if (d<radius && (!searching || matches.contains(pin.id))) { radius=d; best=pin.id; }
     }
-    if (best.isEmpty() && zoom<=1.08 && (!flat || pan.isNull()))
+    if (best.isEmpty() && labelled && zoom<=1.08 && (!flat || pan.isNull()))
         for (int i=0;i<groups.size();++i)
             if (labelRect(i).contains(x,y)) return "group:" + groups[i].title;
     if (best.isEmpty() && flat && zoom>=1.25)
@@ -529,7 +529,7 @@ void Cortex::paint(QPainter *p)
         p->drawPath(path);
     }
     QSet<int> anchors;
-    if (zoom<=1.08 && (!flat || pan.isNull())) {
+    if (labelled && zoom<=1.08 && (!flat || pan.isNull())) {
         p->setFont(labelFont());
         for (int i=0;i<groups.size();++i) {
             const auto &g=groups[i];

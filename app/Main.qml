@@ -50,6 +50,30 @@ ApplicationWindow {
     // Only the latest automatic delivery while this window is open. Never log prompt text.
     property var lastDelivery: null
     readonly property LiveAccess live: LiveAccess { host: win }
+    property bool floating: brain.floatingMap().enabled
+    readonly property alias floatingMap: floatingLoader.item
+    function setFloating(on) {
+        const place = brain.floatingMap()
+        if (!brain.saveFloatingMap(on, place.corner, place.size)) return
+        floating = on
+        // Closing the floating map while this window is hidden closes Brain, as closing its last window would.
+        if (!on && !visible) Qt.quit()
+    }
+    function showMap() {
+        if (visibility === Window.Minimized || !visible) showNormal()
+        raise()
+        requestActivate()
+        if (editing) return
+        navigate(0)
+        if (live.ids.length) Qt.callLater(() => memoryMap.reveal(live.ids[0]))
+    }
+    onFloatingChanged: { brain.keepRunning(floating); brain.showInDock(visible || !floating) }
+    onVisibleChanged: brain.showInDock(visible || !floating)
+    Loader {
+        id: floatingLoader
+        active: win.floating
+        sourceComponent: FloatingMap { host: win }
+    }
     property bool detailOpen: false
     property bool readingNote: false
     readonly property bool collectionOpen: page === 0 && detailOpen && !editing && !readingNote &&
@@ -87,6 +111,29 @@ ApplicationWindow {
         "#547c24", "#83573e", "#4265a3", "#b54436", "#08759b", "#69458b", "#ad7310"]
     readonly property var mapTopics: rankTopics(library)
     readonly property var clusters: groupsForMap(mapTopics, memoryMap.labelLimit, "Other topics", topic)
+    // Maps draw at most 700 memories. Keep the ones in first, such as a recall, in view.
+    function mapClusters(first, narrowed) {
+        if (library.length<=700) return clusters
+        // A recall may refer to the oldest note, even inside a very large topic.
+        const visibleIds = new Set()
+        for (const id of first) {
+            if (visibleIds.size >= 700) break
+            if (topicById[id]) visibleIds.add(id)
+        }
+        if (!narrowed) {
+            for (const c of clusters) {
+                if (visibleIds.size >= 700) break
+                visibleIds.add(c.ids[0])
+            }
+        }
+        for (const rows of narrowed ? [filtered, library] : [library]) {
+            for (const row of rows) {
+                if (visibleIds.size >= 700) break
+                if (topicById[row.id]) visibleIds.add(row.id)
+            }
+        }
+        return clusters.map(c=>Object.assign({}, c, {ids:c.ids.filter(id=>visibleIds.has(id))})).filter(c=>c.ids.length)
+    }
     function rankTopics(rows) {
         const byName = new Map(), collections = []
         for (const m of rows) {
@@ -701,6 +748,7 @@ ApplicationWindow {
         onClosed: extracted = ""
     }
     Component.onCompleted: {
+        brain.keepRunning(floating)
         readLearning();
         refresh("");
         query.forceActiveFocus()
@@ -785,7 +833,7 @@ ApplicationWindow {
         repeat: true
         onTriggered: {
             readLearning();
-            if (page===0 && !editing && !exportPicker.visible && !fileText.visible && brain.libraryChanged()) refresh(current.id)
+            if ((page===0 || !visible) && !editing && !exportPicker.visible && !fileText.visible && brain.libraryChanged()) refresh(current.id)
             if (!inbox || savedView || editing) return;
             let value = brain.pending();
             if (value !== pending)

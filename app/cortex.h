@@ -19,6 +19,8 @@ class Cortex : public QQuickPaintedItem
     // paints under them, but fits and centres itself in the area between.
     Q_PROPERTY(qreal topInset READ topInset WRITE setTopInset NOTIFY insetsChanged)
     Q_PROPERTY(qreal bottomInset READ bottomInset WRITE setBottomInset NOTIFY insetsChanged)
+    // Off for the floating map, which shows dots only so topic names stay off the desktop.
+    Q_PROPERTY(bool topicLabels READ topicLabels WRITE setTopicLabels NOTIFY topicLabelsChanged)
     int generation = 0, placed = 0;
     QThreadPool layoutWorker;
     struct Group {
@@ -39,6 +41,7 @@ class Cortex : public QQuickPaintedItem
     QPointF pan;
     float yaw = 0, pitch = 0, zoom = 1;
     bool darkMode = false;
+    bool labelled = true;
     qreal top = 0, bottom = 0;
     QRectF frame() const { return {0, top, width(), std::max(1., height() - top - bottom)}; }
     void setInset(qreal &inset, qreal value) {
@@ -64,6 +67,13 @@ public:
         surface = {};
         update();
         emit darkChanged();
+    }
+    bool topicLabels() const { return labelled; }
+    void setTopicLabels(bool value) {
+        if (labelled == value) return;
+        labelled = value;
+        update();
+        emit topicLabelsChanged();
     }
     qreal topInset() const { return top; }
     qreal bottomInset() const { return bottom; }
@@ -97,6 +107,7 @@ public:
 signals:
     void darkChanged();
     void insetsChanged();
+    void topicLabelsChanged();
     void layoutChanged();
 private:
     QList<TitleLabel> labels;
