@@ -49,6 +49,13 @@ class AtlasWindow : public Window
     Q_INVOKABLE QString active() { return modelName; }
 };
 
+// A vertical fraction of the area the map fits into, between its floating
+// heading and controls.
+static double frameY(const Cortex *surface, double fraction)
+{
+    return surface->topInset() + (surface->height()-surface->topInset()-surface->bottomInset())*fraction;
+}
+
 class WindowTest : public QObject
 {
     Q_OBJECT
@@ -505,14 +512,14 @@ class WindowTest : public QObject
         QCOMPARE(groups()[4].toMap()["ids"].toStringList(),QStringList{note->id});
         QCOMPARE(groups()[4].toMap()["files"].toInt(),56);
         QCOMPARE(surface->pinCount(),root->property("library").toList().size());
-        QCOMPARE(surface->hit(24,surface->height()*.858),"group:Archive");
+        QCOMPARE(surface->hit(24,frameY(surface,.858)),"group:Archive");
         capture("topicSmall");
         map->setProperty("zoom",2.7);
-        QVERIFY(legend->mapToItem(map,{0,legend->height()}).y() < surface->y());
+        QVERIFY(legend->mapToItem(map,{0,legend->height()}).y() < surface->y() + surface->topInset());
         capture("topicZoom");
         QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
         QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
-        const QPointF other(surface->width()-28,surface->height()*.858);
+        const QPointF other(surface->width()-28,frameY(surface,.858));
         QCOMPARE(surface->hit(other.x(),other.y()),"group:Other topics");
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(other).toPoint());
         QTRY_VERIFY(visualItem(root,"pickTopic-Home"));
@@ -932,6 +939,24 @@ class WindowTest : public QObject
         capture("flat");
         const auto flatPoint = surface->position(ids.first());
         QVERIFY(flatPoint != original);
+        // The map runs under the floating controls instead of stopping above
+        // them, but the graph itself still fits clear of them.
+        auto reset = visualItem(root,"resetMap");
+        QVERIFY(reset);
+        const double mapBottom = map->mapToScene(QPointF(0,map->height())).y();
+        const double controlsTop = reset->parentItem()->parentItem()->mapToScene(QPointF(0,0)).y();
+        const double mapTop = map->mapToScene(QPointF(0,0)).y();
+        auto legend = visualItem(root,"mapLegend");
+        QVERIFY(legend);
+        const double headingBottom = legend->mapToScene(QPointF(0,legend->height())).y();
+        QCOMPARE(surface->mapToScene(QPointF(0,surface->height())).y(), mapBottom);
+        QCOMPARE(surface->mapToScene(QPointF(0,0)).y(), mapTop);
+        QVERIFY(surface->bottomInset() >= mapBottom - controlsTop);
+        QVERIFY(surface->topInset() >= headingBottom - mapTop);
+        for (const auto &id : ids) {
+            const double y = surface->mapToScene(surface->position(id)).y();
+            QVERIFY(y > headingBottom && y < controlsTop);
+        }
         double within = 0, across = 0;
         for (const auto &id : ids) {
             const auto point = surface->position(id);
@@ -1009,7 +1034,7 @@ class WindowTest : public QObject
             const auto point = surface->position(id);
             QCOMPARE(surface->hit(point.x(),point.y()),id);
         }
-        QCOMPARE(surface->hit(31,surface->height()*.494),QString("group:Player"));
+        QCOMPARE(surface->hit(31,frameY(surface,.494)),QString("group:Player"));
         root->resize(1150,742);
         emit w.recalled("claude",{ids.first()});
         capture("recall");
@@ -1219,7 +1244,7 @@ class WindowTest : public QObject
         QCOMPARE(map->property("yaw").toDouble(),dragged);
         QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
         emit w.recalled("codex",{far});
-        const QPointF center(surface->width()/2,surface->height()/2);
+        const QPointF center(surface->width()/2,frameY(surface,.5));
         QTRY_VERIFY(QLineF(surface->position(far),center).length()<1.);
         QVERIFY(!surface->behind(far));
         capture("meaningRecall");
@@ -1231,7 +1256,7 @@ class WindowTest : public QObject
         root->findChild<QObject *>("query")->setProperty("text","keyboard");
         root->setProperty("searchApplied", true);
         QTRY_VERIFY(surface->width() < center.x() * 2);
-        QTRY_VERIFY(QLineF(surface->position(far), QPointF(surface->width()/2, surface->height()/2)).length()<1.);
+        QTRY_VERIFY(QLineF(surface->position(far), QPointF(surface->width()/2, frameY(surface,.5))).length()<1.);
         QVERIFY(!surface->behind(far));
         surface->populate(groups,"gemma");
         surface->populate(groups,"keyword");
@@ -1312,7 +1337,7 @@ class WindowTest : public QObject
         for (QSize size : {QSize(990,650),QSize(1500,880)}) {
             root->resize(size);
             QTest::qWait(50);
-            const QPointF right(surface->width()-30,surface->height()*.138);
+            const QPointF right(surface->width()-30,frameY(surface,.138));
             QCOMPARE(surface->hit(right.x(),right.y()),"group:"+garden);
             QTest::mouseMove(root,surface->mapToScene(right).toPoint());
             QTRY_VERIFY(tip->isVisible());

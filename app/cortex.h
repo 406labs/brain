@@ -1,6 +1,7 @@
 #pragma once
 #include "atlaslayout.h"
 #include <QThreadPool>
+#include <algorithm>
 #include <QImage>
 #include <QQuickPaintedItem>
 #include <QSet>
@@ -14,6 +15,10 @@ class Cortex : public QQuickPaintedItem
     Q_PROPERTY(bool dark READ dark WRITE setDark NOTIFY darkChanged)
     Q_PROPERTY(int semanticCount READ semanticCount NOTIFY layoutChanged)
     Q_PROPERTY(int pinCount READ pinCount NOTIFY layoutChanged)
+    // Bands covered by the floating heading and controls. The map still
+    // paints under them, but fits and centres itself in the area between.
+    Q_PROPERTY(qreal topInset READ topInset WRITE setTopInset NOTIFY insetsChanged)
+    Q_PROPERTY(qreal bottomInset READ bottomInset WRITE setBottomInset NOTIFY insetsChanged)
     int generation = 0, placed = 0;
     QThreadPool layoutWorker;
     struct Group {
@@ -34,6 +39,15 @@ class Cortex : public QQuickPaintedItem
     QPointF pan;
     float yaw = 0, pitch = 0, zoom = 1;
     bool darkMode = false;
+    qreal top = 0, bottom = 0;
+    QRectF frame() const { return {0, top, width(), std::max(1., height() - top - bottom)}; }
+    void setInset(qreal &inset, qreal value) {
+        if (inset == value) return;
+        inset = value;
+        placeTitles();
+        update();
+        emit insetsChanged();
+    }
     QImage surface;
     float cachedYaw = -1, cachedPitch = -1;
     QVector3D project(QVector3D p) const;
@@ -51,6 +65,10 @@ public:
         update();
         emit darkChanged();
     }
+    qreal topInset() const { return top; }
+    qreal bottomInset() const { return bottom; }
+    void setTopInset(qreal value) { setInset(top, value); }
+    void setBottomInset(qreal value) { setInset(bottom, value); }
     int semanticCount() const { return placed; }
     int pinCount() const { return pins.size(); }
     QVector3D location(const QString &id) const;
@@ -78,6 +96,7 @@ public:
     }
 signals:
     void darkChanged();
+    void insetsChanged();
     void layoutChanged();
 private:
     QList<TitleLabel> labels;

@@ -139,16 +139,16 @@ void Cortex::geometryChange(const QRectF &now, const QRectF &before)
 }
 
 QVector3D Cortex::project(QVector3D p) const { return flat ? p : Camera(yaw,pitch).transform(p); }
-float Cortex::scale() const { return std::min(width()/224.,height()/180.) * zoom; }
+float Cortex::scale() const { return std::min(width()/224.,frame().height()/180.) * zoom; }
 QPointF Cortex::screen(QVector3D p) const
 {
     if (flat) {
         const double margin = std::clamp(width() * .19, 145., 275.);
         const double rx = std::max(1., (width()*.5 - margin)/.8);
-        const double ry = std::max(1., (height()*.5 - 28)/.8);
-        return QPointF(width()/2,height()/2) + pan + zoom*QPointF(p.x()*rx,p.y()*ry);
+        const double ry = std::max(1., (frame().height()*.5 - 28)/.8);
+        return frame().center() + pan + zoom*QPointF(p.x()*rx,p.y()*ry);
     }
-    return QPointF(width()/2,height()/2) + project(p).toPointF()*scale();
+    return frame().center() + project(p).toPointF()*scale();
 }
 namespace {
 // Spread sites across a disk with a golden-angle spiral. Lift them onto
@@ -369,7 +369,8 @@ void Cortex::placeTitles()
 {
     labels.clear();
     if (!flat || zoom < 1.25f || titles.isEmpty()) return;
-    const QRectF canvas = boundingRect().adjusted(4,4,-4,-4);
+    // Titles under the floating heading or controls would collide with them.
+    const QRectF canvas = frame().adjusted(4,4,-4,-4);
     const QFontMetrics metrics(titleFont());
     const int maxWidth = std::min(226, int(84*zoom));
     QList<QRectF> occupied;
@@ -426,7 +427,8 @@ QPointF Cortex::tooltipPosition(const QString &id, qreal w, qreal h) const
 {
     const auto anchor = position(id);
     const auto nearby = neighborhood(id);
-    const QRectF canvas = boundingRect().adjusted(5,5,-5,-5);
+    // Keep tips clear of the floating heading and controls.
+    const QRectF canvas = frame().adjusted(5,5,-5,-5);
     for (double gap : {18.,52.,86.}) {
         for (const auto &offset : {QPointF(-w/2,-h-gap),QPointF(-w/2,gap),
                                    QPointF(gap,-h/2),QPointF(-gap-w,-h/2)}) {
@@ -439,7 +441,7 @@ QPointF Cortex::tooltipPosition(const QString &id, qreal w, qreal h) const
         }
     }
     return {qBound(5.,anchor.x()-w/2,std::max(5.,width()-w-5)),
-            anchor.y()>h+22 ? anchor.y()-h-18 : anchor.y()+18};
+            anchor.y()>top+h+22 ? anchor.y()-h-18 : anchor.y()+18};
 }
 QRectF Cortex::labelRect(int g, QString *text) const
 {
@@ -469,7 +471,7 @@ QRectF Cortex::labelRect(int g, QString *text) const
     const double h = 32 + (lines.size()-1)*metrics.lineSpacing() + (detail.isEmpty() ? 0 : 17);
     const int rows = (groups.size()+1)/2;
     const double y = rows == 1 ? .20 : .138 + .72 * (g/2) / (rows-1);
-    return {g%2 ? width()-w-20 : 20, y*height()-h/2,w,h};
+    return {g%2 ? width()-w-20 : 20, top+y*frame().height()-h/2,w,h};
 }
 QPointF Cortex::position(const QString &id) const
 {
@@ -506,7 +508,7 @@ void Cortex::paint(QPainter *p)
     const QColor ground(darkMode ? "#0b1728" : "#eef6ff");
     const QColor labelInk(darkMode ? "#eef5ff" : "#183857");
     const auto side = scale()*200.;
-    if (!flat) p->drawImage(QRectF((width()-side)/2,(height()-side)/2,side,side),surface);
+    if (!flat) p->drawImage(QRectF(frame().center()-QPointF(side,side)/2,QSizeF(side,side)),surface);
     QList<int> children(flat ? pins.size() : 0,0);
     const auto nearby = neighborhood(hovered);
     const bool inspecting = !nearby.isEmpty();
