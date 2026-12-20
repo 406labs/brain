@@ -961,6 +961,88 @@ class LearningTest : public QObject
         QCOMPARE(f.store->get(m.id)->status, MemoryStatus::Active);
         QCOMPARE(Documents(f.db).list(m.id)->size(), 1);
     }
+    void preferenceEvidence_data()
+    {
+        QTest::addColumn<QString>("policy");
+        QTest::addColumn<QString>("prompt");
+        QTest::addColumn<QString>("reply");
+        QTest::addColumn<QString>("body");
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("shouldSave");
+
+        auto replyOnly = [](const char *name, const QString &body, const QString &kind = "fact") {
+            QTest::newRow(name) << "routine" << "What was the last decision?" << body << body << kind << false;
+        };
+        const QString compact = "I prefer compact tables in reports.";
+        const QString spaced = "I  prefer compact tables in reports.";
+        const QString plural = "Me gustan las tablas compactas.";
+        replyOnly("assistant prefer", compact);
+        replyOnly("assistant like", "I like compact tables in reports.", "decision");
+        replyOnly("repeated spaces", spaced);
+        replyOnly("line break", "I prefer\ncompact tables in reports.");
+        replyOnly("tab", "I\tLIKE compact tables in reports.");
+        replyOnly("conditional", "I would prefer compact tables in reports.");
+        replyOnly("contraction", "I’d rather use compact tables in reports.");
+        replyOnly("negative", "I don't like wide tables in reports.");
+        replyOnly("preference noun", "My preference is compact tables.");
+        replyOnly("assistant prefiero", "Prefiero tablas compactas en los informes.");
+        replyOnly("assistant me gusta", "Me gusta el formato compacto.");
+        replyOnly("Spanish plural", plural);
+        replyOnly("Spanish pronoun", "Yo prefiero tablas compactas.");
+        replyOnly("Spanish conditional", "Me gustaría usar tablas compactas.");
+        replyOnly("Spanish nonbreaking space", "A mí me\u00a0gustan las tablas compactas.");
+        replyOnly("Spanish preference noun", "Mi preferencia es el formato compacto.");
+
+        QTest::newRow("user preference")
+            << "routine" << compact << "Understood." << compact << "preference" << true;
+        QTest::newRow("user preference as fact")
+            << "routine" << compact << "Understood." << compact << "fact" << true;
+        QTest::newRow("Spanish user preference as fact")
+            << "routine" << plural << "Understood." << plural << "fact" << true;
+        QTest::newRow("nonverbatim prompt") << "routine" << compact << spaced << spaced << "fact" << false;
+        QTest::newRow("strict auto") << "auto" << spaced << "Understood." << spaced << "preference" << false;
+        QTest::newRow("strict auto plural")
+            << "auto" << plural << "Understood." << plural << "preference" << false;
+        QTest::newRow("explicit auto")
+            << "auto" << compact << "Understood." << compact << "preference" << true;
+        const QString fact = "Reports use compact tables.";
+        QTest::newRow("assistant fact")
+            << "routine" << "What was the last decision?" << fact << fact << "fact" << true;
+    }
+    void preferenceEvidence()
+    {
+        QFETCH(QString, policy);
+        QFETCH(QString, prompt);
+        QFETCH(QString, reply);
+        QFETCH(QString, body);
+        QFETCH(QString, kind);
+        QFETCH(bool, shouldSave);
+        TestStore f;
+        Learning learner(f.db);
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(learner.configure(policy));
+        auto turn = payload();
+        turn["prompt"] = prompt;
+        turn["last_assistant_message"] = reply;
+        pair(learner, turn);
+        auto item = note(body);
+        item["kind"] = kind;
+        item["quote"] = body;
+        item["change"] = false;
+        Extractor provider{[] { return Allowance{12, 100000}; },
+                           [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{item}}}; }};
+        VERIFY_OK(learner.process(provider, 800));
+        auto saved = f.store->list();
+        auto pending = f.store->proposals();
+        VERIFY_OK(saved);
+        VERIFY_OK(pending);
+        QCOMPARE(saved->size(), shouldSave ? 1 : 0);
+        QCOMPARE(pending->size(), shouldSave ? 0 : 1);
+        if (shouldSave)
+            QCOMPARE(saved->first().body, body);
+        else if (policy == "routine")
+            QCOMPARE(pending->first().reason, "Check the source before saving");
+    }
     void routinePolicy()
     {
         TestStore f;

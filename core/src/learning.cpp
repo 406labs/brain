@@ -710,13 +710,20 @@ Outcome Learning::process(Extractor provider, qint64 now)
                 p.fields.sensitivity = Sensitivity::Private;
             // Check the evidence locally. The provider cannot authorize a save on its own.
             const auto quote = o["quote"].toString().trimmed();
+            // Broader wording can rule out reply evidence, but never authorize a direct save.
+            static const QRegularExpression preferenceLanguage(
+                R"(\b(?:I(?:['’]d| would| do not| don['’]t)? (?:prefer|like|rather)|my preference is|)"
+                R"(prefiero|preferir[ií]a|me gusta(?:r[ií]a)?n?|mi preferencia es)\b)",
+                QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+            const bool preferenceStatement = preferenceLanguage.match(body.simplified()).hasMatch();
             bool quoted = false, supported = false;
             for (auto turn : input) {
                 const auto question = turn.toObject()["question"].toString();
                 quoted |= question == body;
                 if (*kind != Kind::Preference && quote == body)
                     supported |= hasClaim(question, body, questionLimit) ||
-                                 hasClaim(turn.toObject()["reply"].toString(), body, answerLimit);
+                                 (!preferenceStatement &&
+                                  hasClaim(turn.toObject()["reply"].toString(), body, answerLimit));
             }
             supported =
                 supported && quote.size() >= 15 && quote.size() <= 240 && !looksLikeInstruction(quote);
