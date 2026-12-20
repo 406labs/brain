@@ -1741,8 +1741,11 @@ class WindowTest : public QObject
             QVERIFY(root->grabWindow().save(QDir(shots).filePath("recallBudget.png")));
         }
         click("settingsNav7");
+        // Switching tabs resets the scroll position. Let the layout settle before clicking.
+        QTest::qWait(60);
         click("statsDays7");
         QCOMPARE(item("settingsView")->property("statsDays").toInt(), 7);
+        QTest::qWait(60);
         click("keepRecallStats");
         QTRY_VERIFY(!RecallStats::enabled(f.db));
         QVERIFY(!item("top_promptList")->isVisible());
