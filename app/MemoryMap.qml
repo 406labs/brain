@@ -58,7 +58,10 @@ Rectangle {
         }
     }
     property bool manualView: false
-    readonly property int labelLimit: Math.min(host.mapColors.length, 2 * Math.max(3, Math.floor(surface.height / 120)))
+    // Not surface.frame: the frame follows the heading, whose legend follows the
+    // layout these labels feed, which would make a binding loop. 88 is the
+    // heading band.
+    readonly property int labelLimit: Math.min(host.mapColors.length, 2 * Math.max(3, Math.floor((height - surface.bottomInset - 88) / 120)))
     readonly property var overflow: (collection ? collection.groups : host.clusters).find(g => g.hidden)
     readonly property var clusters: {
         if (collection) return collection.groups
@@ -107,14 +110,14 @@ Rectangle {
     function panTo(x,y) {
         const limit = (value,size) => Math.max(-size,Math.min(size,value))
         pan = Qt.point(limit(x,(surface.width/2 - 28)*flatZoom),
-                       limit(y,(surface.height/2 - 28)*flatZoom))
+                       limit(y,(surface.frame/2 - 28)*flatZoom))
     }
     function adjust(amount, x, y) {
         takeControl()
         if (flat) {
             // Keep the point under the pointer stationary while scrolling.
             const dx = x === undefined ? 0 : x - surface.width/2
-            const dy = y === undefined ? 0 : y - surface.height/2
+            const dy = y === undefined ? 0 : y - surface.middle
             const previous = flatZoom
             flatZoom = Math.max(.65, Math.min(4, flatZoom + amount))
             panTo(dx+(pan.x-dx)*flatZoom/previous, dy+(pan.y-dy)*flatZoom/previous)
@@ -148,10 +151,10 @@ Rectangle {
         const point = surface.position(id)
         if (point.x === -1 && point.y === -1) return
         turn.stop()
-        if (!surface.behind(id) && point.x>=16 && point.y>=16
-                && point.x<surface.width-16 && point.y<surface.height-16) return
+        if (!surface.behind(id) && point.x>=16 && point.y>=surface.topInset+16
+                && point.x<surface.width-16 && point.y<surface.middle+surface.frame/2-16) return
         if (flat) {
-            pan = Qt.point(pan.x + surface.width/2 - point.x, pan.y + surface.height/2 - point.y)
+            pan = Qt.point(pan.x + surface.width/2 - point.x, pan.y + surface.middle - point.y)
             return
         }
         const aim = surface.facing(id)
@@ -221,6 +224,7 @@ Rectangle {
     Column {
         id: heading
         x: 28; y: 24; spacing: 5
+        z: 2
         Row {
             spacing: 10
             Label {
@@ -259,6 +263,7 @@ Rectangle {
     }
     Button {
         id: state
+        z: 1
         visible: !map.collection
         objectName: "mapLearningStatus"
         readonly property bool paused: host.providers.some(p => host.learning[p.id]?.mode === "paused")
@@ -310,8 +315,11 @@ Rectangle {
         dark: host.dark
         objectName: map.collection ? "documentCortex" : "cortex"
         anchors.fill: parent
-        anchors.topMargin: heading.y + heading.height + 12
-        anchors.bottomMargin: tools.height + 28
+        // The heading and controls float over the map instead of cutting it off.
+        topInset: heading.y + heading.height + 12
+        bottomInset: map.height - tools.y + 8
+        readonly property real frame: height - topInset - bottomInset
+        readonly property real middle: topInset + frame/2
         Accessible.role: Accessible.Graphic
         Accessible.name: map.collection ? "Map of files in this collection" :
                          (map.flat ? "2D" : "3D") + " map of saved memories. Choose Browse or search to open the list."
@@ -381,7 +389,7 @@ Rectangle {
             readonly property point flatTip: map.flat && note ? surface.tooltipPosition(map.hoverId,width,height) : Qt.point(0,0)
             x: map.flat && note ? flatTip.x : Math.max(6,Math.min(surface.width-width-6,mouse.mouseX-width/2))
             readonly property real clearance: topicTitle ? 64 : 15
-            y: map.flat && note ? flatTip.y : mouse.mouseY < height+clearance ? mouse.mouseY+clearance : mouse.mouseY-height-clearance
+            y: map.flat && note ? flatTip.y : mouse.mouseY < surface.topInset+height+clearance ? mouse.mouseY+clearance : mouse.mouseY-height-clearance
             width: Math.min(390, surface.width-12, hoverTitle.implicitWidth+24)
             height: Math.max(34, hoverTitle.contentHeight+16)
             Label {
@@ -452,7 +460,18 @@ Rectangle {
             }
         }
     }
+    // Backings keep edges that run under floating text from striking through it.
+    component Backing: Rectangle {
+        anchors.margins: -8
+        anchors.leftMargin: -10; anchors.rightMargin: -10
+        radius: 8
+        color: map.color
+        opacity: .82
+    }
+    Backing { anchors.fill: heading; z: 1 }
+    Backing { anchors.fill: hint }
     Label {
+        id: hint
         anchors.left: parent.left; anchors.leftMargin: 28
         anchors.verticalCenter: tools.verticalCenter
         text: map.collection && map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" :
