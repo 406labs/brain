@@ -252,8 +252,10 @@ Rectangle {
                 if (host.narrowed) {
                     const n = host.filtered.length
                     const count = new Set(host.filtered.map(row => row.id)).size
-                    if (count !== n) return n + " matches in " + count + (count === 1 ? " memory" : " memories")
-                    return n + (n === 1 ? " search match" : " search matches")
+                    const summary = count !== n ? n + " matches in " + count + (count === 1 ? " memory" : " memories")
+                        : n + (n === 1 ? " search match" : " search matches")
+                    // Matches from one project can sit far apart. Keep the reason in view.
+                    return surface.semanticCount ? summary + " · Placed by meaning" : summary
                 }
                 if (!host.library.length) return "Your memories will appear here"
                 if (!surface.semanticCount) return "Grouped by topic"

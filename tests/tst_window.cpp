@@ -11,6 +11,8 @@
 #include <QQuickTextDocument>
 #include <QTextBlock>
 #include <utility>
+#include <random>
+#include <brain/embedder.h>
 
 // Simulate the helper without changing login items or invoking an agent.
 class SettingsWindow : public Window
@@ -1258,11 +1260,109 @@ class WindowTest : public QObject
         QTRY_VERIFY(surface->width() < center.x() * 2);
         QTRY_VERIFY(QLineF(surface->position(far), QPointF(surface->width()/2, frameY(surface,.5))).length()<1.);
         QVERIFY(!surface->behind(far));
+        QCOMPARE(visualItem(root,"mapLegend")->property("text").toString(), "1 search match · Placed by meaning");
         surface->populate(groups,"gemma");
         surface->populate(groups,"keyword");
         QTest::qWait(100);
         QCOMPARE(surface->semanticCount(),0);
         QCOMPARE(distance(20),baseline);
+    }
+
+    void projectNotesFollowMeaning()
+    {
+        // Issue #5: one project's install, release and workflow notes (cosine about .83,
+        // .77 and .66), while other projects' workflow notes are closer still to its
+        // workflow note. Placement follows meaning, not project. See docs/map-layout.md.
+        std::mt19937 rng(7);
+        std::normal_distribution<float> gauss;
+        QHash<QString, std::vector<float>> tags, vectors;
+        QHash<QString, QStringList> projects;
+        auto vector = [&](QList<QPair<QString, float>> parts) {
+            std::vector<float> v(384);
+            parts.prepend({"common", .69f});
+            parts.append({QString("own%1").arg(vectors.size()), .42f});
+            for (const auto &[name, weight] : parts) {
+                if (!tags.contains(name)) {
+                    std::vector<float> t(384);
+                    for (auto &x : t) x = gauss(rng);
+                    tags.insert(name, t);
+                }
+                for (int i = 0; i < 384; ++i) v[i] += weight * tags[name][i];
+            }
+            return v;
+        };
+        auto add = [&](const QString &project, const QList<QPair<QString, float>> &parts, QString id = {}) {
+            if (id.isEmpty()) id = QString("n%1").arg(vectors.size());
+            vectors.insert(id, vector(parts));
+            projects[project] << id;
+        };
+        add("target", {{"dev", .4f}, {"shipping", .62f}, {"install", .12f}}, "install");
+        add("target", {{"dev", .4f}, {"shipping", .62f}, {"release", .12f}, {"workflow", .2f}}, "release");
+        add("target", {{"dev", .4f}, {"shipping", .3f}, {"workflow", .55f}}, "workflow");
+        const QStringList repos{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"};
+        const QStringList themes{"build", "tests", "architecture", "database", "ui", "api"};
+        QStringList workflows;
+        for (int r = 0; r < repos.size(); ++r) {
+            for (int k = 0; k < 14; ++k)
+                add(repos[r], {{"dev", .4f}, {themes[(k + r) % 6], .5f}, {repos[r], .25f}});
+            workflows << QString("n%1").arg(vectors.size());
+            add(repos[r], {{"dev", .4f}, {"workflow", .55f}, {repos[r], .15f}});
+        }
+        const QStringList life{"travel", "food", "health", "money", "books"};
+        while (vectors.size() < 118) add("personal", {{life[vectors.size() % 5], .55f}});
+        auto similarity = [&](const QString &a, const QString &b) {
+            return *brain::embedding::cosine(vectors[a], vectors[b]);
+        };
+        for (const auto &id : workflows)
+            QVERIFY(similarity("workflow", id) > similarity("workflow", "release"));
+
+        QStringList order = projects.keys();
+        std::sort(order.begin(), order.end());
+        for (int seed = 1; seed <= 4; ++seed) {
+            // Start from the app's own topic layout on the real surface sites.
+            std::shuffle(order.begin(), order.end(), std::mt19937(seed));
+            QVariantList clusters;
+            for (const auto &name : order)
+                clusters << QVariantMap{{"name", name}, {"ids", projects[name]}, {"color", "#888888"}};
+            Cortex cortex;
+            cortex.populate(clusters, "keyword");
+            QList<MapPin> pins;
+            for (const auto &name : order)
+                for (const auto &id : projects[name]) pins.append({id, cortex.location(id), 0, -1});
+            QCOMPARE(arrangeByMeaning(pins, vectors), 118);
+            auto at = [&](const QString &id) {
+                return std::find_if(pins.cbegin(), pins.cend(), [&](const MapPin &p) { return p.id == id; })->point;
+            };
+            // How many dots sit closer to a than b does.
+            auto rank = [&](const QString &a, const QString &b) {
+                const float d = (at(a) - at(b)).length();
+                return std::count_if(pins.cbegin(), pins.cend(), [&](const MapPin &p) {
+                    return p.id != a && p.id != b && (p.point - at(a)).length() < d;
+                }) + 1;
+            };
+            // Mutual nearest neighbors stay together: the optimizer is not the cause.
+            QList<int> mutual;
+            for (const auto &a : vectors.keys()) {
+                QString best;
+                for (const auto &b : vectors.keys())
+                    if (b != a && (best.isEmpty() || similarity(a, b) > similarity(a, best))) best = b;
+                QString back;
+                for (const auto &b : vectors.keys())
+                    if (b != best && (back.isEmpty() || similarity(best, b) > similarity(best, back))) back = b;
+                if (back == a && a < best) mutual << rank(a, best);
+            }
+            std::sort(mutual.begin(), mutual.end());
+            QVERIFY2(mutual.size() > 30 && mutual[mutual.size() / 2] <= 3 && mutual.last() <= 20,
+                     qPrintable(QString("seed %1 median %2 worst %3").arg(seed)
+                                .arg(mutual[mutual.size() / 2]).arg(mutual.last())));
+            // The workflow note is pulled about equally toward its project's release note and
+            // toward other projects' workflow notes. The starting topic order decides which
+            // neighbors win, so either is fine, but it must sit beside one of them.
+            int closest = rank("workflow", "release");
+            for (const auto &id : workflows) closest = std::min<int>(closest, rank("workflow", id));
+            QVERIFY2(closest <= 3, qPrintable(QString("seed %1 rank %2").arg(seed).arg(closest)));
+            QVERIFY(rank("install", "release") <= 8);
+        }
     }
 
     void mapVectorValidity()
