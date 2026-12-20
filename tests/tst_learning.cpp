@@ -18,6 +18,8 @@ class LearningTest : public QObject
 {
     Q_OBJECT
     const QString preference = "I prefer to review saved changes together at the end of each week.";
+    const QString compactPreference = "I prefer compact tables in reports.";
+    const QString routineFact = "The fixture uses a local SQLite database.";
     QJsonObject payload(QString turn = "one")
     {
         return {{"session_id", "abc"},
@@ -31,6 +33,8 @@ class LearningTest : public QObject
         return {{"title", body.left(30)},
                 {"kind", "preference"},
                 {"body", body},
+                {"quote", body},
+                {"change", false},
                 {"review", false},
                 {"sensitive", sensitive}};
     }
@@ -346,6 +350,14 @@ class LearningTest : public QObject
         QVERIFY(response["memories"].isArray());
         QCOMPARE(response["_usage"].toObject()["input_tokens"].toInt(), 20);
         QCOMPARE(response["_usage"].toObject()["cached_input_tokens"].toInt(), 6);
+        auto spoofed = QJsonDocument::fromJson(result).object();
+        spoofed["structured_output"] = QJsonObject{{"memories", QJsonArray{}},
+                                                   {"_usage", QJsonObject{{"input_tokens", 999}}}};
+        const auto rejected = claudeResult(QJsonDocument(spoofed).toJson());
+        QVERIFY(!rejected.contains("memories"));
+        QCOMPARE(rejected["_usage"], response["_usage"]);
+        spoofed.remove("usage");
+        QVERIFY(claudeResult(QJsonDocument(spoofed).toJson()).isEmpty());
         QVERIFY(claudeResult("[" + result + ",{\"type\":\"result\",\"is_error\":true}]").isEmpty());
         auto suggestions = QByteArray(result).replace("memories", "suggestions");
         QVERIFY(claudeResult(suggestions, true)["memories"].isArray());
@@ -845,20 +857,118 @@ class LearningTest : public QObject
         QCOMPARE(counts["unmatched"].toInt(), 1);
         QCOMPARE(counts["paired"].toInt(), 0);
     }
+    void malformedRetry_data()
+    {
+        QTest::addColumn<QJsonArray>("batch");
+        const auto valid = note(compactPreference);
+        auto incomplete = valid;
+        incomplete.remove("change");
+        incomplete.remove("quote");
+        QTest::newRow("missing change and quote") << QJsonArray{incomplete};
+        QTest::newRow("mixed") << QJsonArray{valid, incomplete};
+        auto extra = valid;
+        extra["unexpected"] = true;
+        QTest::newRow("mixed with extra note field") << QJsonArray{valid, extra};
+        for (auto it = valid.begin(); it != valid.end(); ++it) {
+            auto item = valid;
+            item.remove(it.key());
+            QTest::newRow(qPrintable("missing " + it.key())) << QJsonArray{item};
+            item[it.key()] = it.value().isBool() ? QJsonValue("false") : QJsonValue(false);
+            QTest::newRow(qPrintable("mistyped " + it.key())) << QJsonArray{item};
+        }
+        for (auto kind : {"event", "person", "Preference"}) {
+            auto item = valid;
+            item["kind"] = kind;
+            QTest::newRow(kind) << QJsonArray{item};
+        }
+    }
     void malformedRetry()
     {
+        QFETCH(QJsonArray, batch);
         TestStore f;
         Learning learner(f.db);
         VERIFY_OK(learner.configure("enable"));
-        pair(learner, payload());
-        Extractor fake{[] { return Allowance{12, 100000}; }, [](QJsonArray) {
-            return QJsonObject{{"memories", QJsonArray{QJsonObject{{"body", "Incomplete note"}}}}};
+        VERIFY_OK(learner.configure("auto"));
+        auto turn = payload();
+        turn["prompt"] = compactPreference;
+        pair(learner, turn);
+        int calls = 0;
+        Extractor fake{[] { return Allowance{12, 100000}; }, [&](QJsonArray) {
+            ++calls;
+            return QJsonObject{{"memories", batch}};
         }};
         VERIFY_OK(learner.process(fake, 800));
+        QCOMPARE(calls, 1);
+        QCOMPARE(f.store->list()->size(), 0);
+        QCOMPARE(f.store->proposals()->size(), 0);
         auto state = learner.status(801);
         QCOMPARE(state["queued"].toInt(), 1);
-        QVERIFY(state["after"].toInteger() > 801);
+        QCOMPARE(state["after"].toInteger(), 2600);
         QVERIFY(state["notice"].toString().contains("Retrying"));
+
+        batch = QJsonArray{note(compactPreference)};
+        VERIFY_OK(learner.process(fake, 2599));
+        QCOMPARE(calls, 1);
+        VERIFY_OK(learner.process(fake, 2600));
+        QCOMPARE(calls, 2);
+        state = learner.status(2601);
+        QCOMPARE(state["queued"].toInt(), 0);
+        QCOMPARE(state["saved"].toInt(), 1);
+        QVERIFY(state["notice"].toString().isEmpty());
+        QCOMPARE(f.store->list()->size(), 1);
+        QCOMPARE(f.store->list()->first().body, compactPreference);
+    }
+    void unexpectedLearningFields_data()
+    {
+        QTest::addColumn<QJsonObject>("reply");
+        QTest::addColumn<int>("tokens");
+        QTest::addColumn<QJsonObject>("valid");
+        auto item = note(routineFact);
+        item["kind"] = "fact";
+        const QJsonObject usage{{"input_tokens", 18}, {"output_tokens", 3}, {"cached_input_tokens", 6}};
+        const QJsonObject valid{{"memories", QJsonArray{item}}, {"_usage", usage}};
+        auto root = valid;
+        root["unexpected"] = true;
+        QTest::newRow("root with usage") << root << 21 << valid;
+        root.remove("_usage");
+        QTest::newRow("root without usage") << root << 0 << valid;
+        auto invalidUsage = valid;
+        invalidUsage["_usage"] = true;
+        QTest::newRow("invalid usage") << invalidUsage << 0 << valid;
+        item["unexpected"] = true;
+        QTest::newRow("note") << QJsonObject{{"memories", QJsonArray{item}}, {"_usage", usage}} << 21 << valid;
+    }
+    void unexpectedLearningFields()
+    {
+        QFETCH(QJsonObject, reply);
+        QFETCH(int, tokens);
+        QFETCH(QJsonObject, valid);
+        TestStore f;
+        Learning learner(f.db);
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(learner.configure("routine"));
+        auto turn = payload();
+        turn["last_assistant_message"] = routineFact;
+        pair(learner, turn);
+        Extractor fake{[] { return Allowance{12, 100000}; }, [&](QJsonArray) { return reply; }};
+        VERIFY_OK(learner.process(fake, 800));
+        QCOMPARE(f.store->list()->size(), 0);
+        QCOMPARE(f.store->proposals()->size(), 0);
+        const auto failed = learner.status(801);
+        QCOMPARE(failed["queued"].toInt(), 1);
+        QCOMPARE(failed["after"].toInteger(), 2600);
+        QCOMPARE(failed["tokens"].toInt(), tokens);
+
+        reply = valid;
+        VERIFY_OK(learner.process(fake, 2600));
+        const auto state = learner.status(2601);
+        QCOMPARE(state["queued"].toInt(), 0);
+        QCOMPARE(state["saved"].toInt(), 1);
+        QCOMPARE(f.store->list()->first().body, routineFact);
+        const auto run = state["history"].toArray().first().toObject();
+        QCOMPARE(run["input_tokens"].toInt(), 18);
+        QCOMPARE(run["output_tokens"].toInt(), 3);
+        QCOMPARE(run["cached_input_tokens"].toInt(), 6);
     }
     void repositoryRecall()
     {
@@ -1144,13 +1254,9 @@ class LearningTest : public QObject
         auto wrongSource = fact;
         wrongSource["kind"] = "preference";
         wrongSource["body"] = "I prefer to always use a local fixture.";
-        auto noChangeField = fact;
-        noChangeField.remove("change");
-        noChangeField["body"] = "These tests can run locally without dependencies.";
         auto direct = note(next["prompt"].toString());
-        direct["change"] = false;
         provider.extract = [&](QJsonArray) {
-            return QJsonObject{{"memories", QJsonArray{similar, wrongSource, noChangeField, direct}}};
+            return QJsonObject{{"memories", QJsonArray{similar, wrongSource, direct}}};
         };
         next["last_assistant_message"] = quote;
         // Use a fresh turn with the supporting sentence.
@@ -1158,7 +1264,7 @@ class LearningTest : public QObject
         pair(l, next, 1010);
         VERIFY_OK(l.process(provider, 1800));
         QCOMPARE(f.store->list()->size(), 2);
-        QCOMPARE(f.store->proposals()->size(), 8);
+        QCOMPARE(f.store->proposals()->size(), 7);
         QVERIFY(!f.store->proposals()->at(5).flags.isEmpty());
     }
     void missingQuotaPauseAndRetry()
@@ -1708,7 +1814,7 @@ class LearningTest : public QObject
                                               {"quote", "all release tests before distributing"},
                                               {"title", "Release testing"},
                                               {"body", "Complete all release tests before distribution."}};
-                             return QJsonObject{{"memories", QJsonArray{note}}};
+                             return QJsonObject{{"memories", QJsonArray{note}}, {"reusable_sources", QJsonArray{1}}};
                          }, "claude"};
         auto disabled = refineImport(f.db, id, worker);
         QVERIFY(!disabled && disabled.outcome().message().startsWith("Claude learning"));

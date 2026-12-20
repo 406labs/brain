@@ -70,6 +70,16 @@ QString safeProject(QString folder)
 constexpr int questionLimit = 1500;
 constexpr int answerLimit = 2000;
 
+bool validLearningNote(const QJsonObject &note)
+{
+    // The background extractor schema is stricter than the store's general kind parser.
+    static const QStringList kinds{"preference", "decision", "fact", "procedure", "reference"};
+    return note.size() == 7 && kinds.contains(note["kind"].toString()) &&
+           !note["title"].toString().trimmed().isEmpty() && !note["body"].toString().trimmed().isEmpty() &&
+           note["sensitive"].isBool() && note["review"].isBool() && note["change"].isBool() &&
+           note["quote"].isString();
+}
+
 // A verbatim substring can still reverse the claim by dropping a qualifier or negation.
 bool hasClaim(const QString &source, const QString &body, int limit)
 {
@@ -533,7 +543,8 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
     QJsonObject counts{{"import", importing}};
     if (measured)
         counts["observed_delta"] = after.used - before.used;
-    const auto tokens = reply["_usage"].toObject();
+    const auto usage = reply.take("_usage");
+    const auto tokens = usage.toObject();
     for (auto key : {"input_tokens", "output_tokens", "cached_input_tokens"})
         if (tokens[key].toInteger(-1) >= 0)
             counts[key] = tokens[key].toInteger();
@@ -546,13 +557,14 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
         return track.outcome();
     if (!enabled())
         return finish(run, charge, "Paused during extraction", 0);
-    const auto notes = reply["memories"].toArray();
-    bool malformed = !reply["memories"].isArray() || notes.size() > (importing ? 32 : 6);
+    const auto memories = reply.value("memories");
+    const auto notes = memories.toArray();
+    bool malformed = !memories.isArray() || notes.size() > (importing ? 32 : 6);
+    if (!importing && (reply.size() != 1 || (!usage.isUndefined() && !usage.isObject())))
+        malformed = true;
     if (!importing && !malformed) {
         for (auto item : notes) {
-            auto o = item.toObject();
-            if (!parseKind(o["kind"].toString()) || !o["sensitive"].isBool() ||
-                o["title"].toString().trimmed().isEmpty() || o["body"].toString().trimmed().isEmpty()) {
+            if (!validLearningNote(item.toObject())) {
                 malformed = true;
                 break;
             }
@@ -570,7 +582,7 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
         return tx.commit();
     }
 
-    BRAIN_TRY(save(run, reply["memories"].toArray()));
+    BRAIN_TRY(save(run, notes));
     const bool waitForReset =
         !measured && weekly && policyUnchanged && status(now)["limits"].toObject() == limits;
     BRAIN_TRY(finish(run, charge,
@@ -730,7 +742,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
             static const QRegularExpression preference("^(I prefer |I like |Prefiero |Me gusta )",
                                                        QRegularExpression::CaseInsensitiveOption);
             const bool direct = quoted && !body.endsWith('?') && preference.match(body).hasMatch() && *kind == Kind::Preference;
-            const bool reviewed = o["review"].toBool(true) || o["change"].toBool(policy == "routine");
+            const bool reviewed = o["review"].toBool(true) || o["change"].toBool(true);
             const bool routine = policy == "routine" && (supported || direct) && *kind != Kind::Event;
             const bool candidate = !sensitive && !reviewed && (routine || (policy == "auto" && direct));
             if (candidate)

@@ -135,6 +135,16 @@ QString executable(Protocol protocol)
     return {};
 }
 
+QJsonObject withUsage(QJsonObject result, const QJsonObject &usage, bool importing)
+{
+    // Reject model-supplied metadata before attaching the CLI's actual usage, even on failure.
+    if (!importing && result.contains("_usage"))
+        result = {};
+    if (!usage.isEmpty())
+        result["_usage"] = usage;
+    return result;
+}
+
 QJsonObject extract(const QJsonArray &input, bool importing, Protocol protocol)
 {
     QTemporaryDir dir;
@@ -262,12 +272,13 @@ QJsonObject extract(const QJsonArray &input, bool importing, Protocol protocol)
     auto result = QJsonDocument::fromJson(file.readAll()).object();
     if (importing)
         result["memories"] = result.take("suggestions");
+    QJsonObject usage;
     while (p.canReadLine()) {
         auto event = QJsonDocument::fromJson(p.readLine()).object();
         if (event["type"] == "turn.completed")
-            result["_usage"] = event["usage"];
+            usage = event["usage"].toObject();
     }
-    return result;
+    return withUsage(result, usage, importing);
 }
 } // namespace
 Extractor extractorFor(const Provider &provider, bool importing)
@@ -304,9 +315,10 @@ QJsonObject claudeResult(const QByteArray &output, bool importing)
         usage["cached_input_tokens"] = read;
         usage["input_tokens"] =
             usage["input_tokens"].toInteger() + read + usage["cache_creation_input_tokens"].toInteger();
-        result["_usage"] = usage;
+    } else {
+        usage = {};
     }
-    return result;
+    return withUsage(result, usage, importing);
 }
 
 Outcome installScheduler(const QString &path, const QByteArray &bytes, bool loaded,
