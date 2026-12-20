@@ -621,6 +621,52 @@ class LearningTest : public QObject
         QCOMPARE(f.store->proposals()->size(), 0);
         QCOMPARE(f.store->list()->first().status, MemoryStatus::Archived);
     }
+    void learningDigestWindow()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        const auto orchard = f.env.root() + "/orchard";
+        const auto vineyard = f.env.root() + "/vineyard";
+        QVERIFY(QDir().mkpath(orchard + "/.git"));
+        QVERIFY(QDir().mkpath(vineyard + "/.git"));
+        Learning codex(f.db), claude(f.db, "claude");
+        VERIFY_OK(codex.configure("enable"));
+        VERIFY_OK(claude.configure("enable"));
+
+        int calls = 0;
+        Extractor worker{[] { return Allowance{}; }, [&](const QJsonArray &) {
+            ++calls;
+            auto item = note(preference);
+            item["change"] = false;
+            item["quote"] = preference;
+            return QJsonObject{{"memories", QJsonArray{item}}};
+        }};
+        auto repeat = [&](Learning &learner, const QString &project, int day) {
+            const qint64 now = 100 + day * 86400;
+            auto turn = payload(QString::number(day));
+            turn["prompt_id"] = turn["turn_id"];
+            turn["cwd"] = project;
+            pair(learner, turn, now);
+            QCOMPARE(learner.status(now + 10)["queued"].toInt(), 1);
+            VERIFY_OK(learner.process(worker, now + 610));
+            QCOMPARE(learner.status(now + 610)["queued"].toInt(), 0);
+        };
+
+        repeat(codex, orchard, 0);
+        QCOMPARE(calls, 1);
+        repeat(codex, orchard, 31);
+        QCOMPARE(calls, 2);
+        repeat(codex, orchard, 60);
+        QCOMPARE(calls, 2);
+        // Skipping day 60 must not extend the window started on day 31.
+        repeat(codex, orchard, 62);
+        QCOMPARE(calls, 3);
+        repeat(codex, vineyard, 63);
+        QCOMPARE(calls, 4);
+        worker.agent = "claude";
+        repeat(claude, orchard, 64);
+        QCOMPARE(calls, 5);
+    }
     void isolatedEvidence()
     {
         for (const auto &spec : providers()) {

@@ -648,6 +648,10 @@ Outcome Learning::process(Extractor provider, qint64 now)
     const bool uncertain = project.startsWith(unverified);
     const auto projectName = uncertain ? project.mid(unverified.size()) : project;
     first.reset();
+    // The first batch after a long idle period may itself contain an expired digest.
+    auto purge = db.prepare("DELETE FROM learning_seen WHERE processed<?");
+    if (!purge.bind(1, now - 30 * 86400).run())
+        return purge.outcome();
     auto rows = db.prepare(
         "SELECT id,question,answer FROM learning_turns WHERE session=? AND provider=? AND project=? AND answer IS NOT NULL "
         "ORDER BY id LIMIT 12");
@@ -687,9 +691,6 @@ Outcome Learning::process(Extractor provider, qint64 now)
             if (!drop.bind(1, session).bind(2, it.key()).run())
                 return drop.outcome();
         }
-        auto purge = db.prepare("DELETE FROM learning_seen WHERE processed<?");
-        if (!purge.bind(1, now - 30 * 86400).run())
-            return purge.outcome();
         return tx.commit();
     };
     if (input.isEmpty())
