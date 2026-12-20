@@ -1,6 +1,7 @@
 #include "testsupport.h"
 #include <QFile>
 #include <QJsonArray>
+#include <brain/recallbudget.h>
 #include <brain/recallstats.h>
 using namespace brain;
 
@@ -159,6 +160,32 @@ class StatsTest : public QObject
         QCOMPARE(*stats.ingest(), 1);
         VERIFY_OK(stats.reset());
         QCOMPARE((*stats.report())["totals"].toObject()["prompt"].toObject()["events"].toInt(), 0);
+    }
+    void budgetDefaultsAndValidation()
+    {
+        TestStore f;
+        auto budget = RecallBudget::load(f.db);
+        QCOMPARE(budget.sessionStartBytes, 1200);
+        QCOMPARE(budget.promptBytes, 1200);
+        QCOMPARE(budget.promptMemories, 5);
+        QCOMPARE(budget.sessionBytes, 9000);
+        VERIFY_OK(RecallBudget::set(f.db, "session_start_bytes", 800));
+        VERIFY_OK(RecallBudget::set(f.db, "prompt_memories", 2));
+        QCOMPARE(RecallBudget::load(f.db).sessionStartBytes, 800);
+        QCOMPARE(RecallBudget::load(f.db).promptMemories, 2);
+        // Out of range or unknown values are refused, not clamped.
+        QVERIFY(!RecallBudget::set(f.db, "prompt_memories", 11));
+        QVERIFY(!RecallBudget::set(f.db, "session_bytes", 999));
+        QVERIFY(!RecallBudget::set(f.db, "everything", 5));
+        QCOMPARE(RecallBudget::load(f.db).promptMemories, 2);
+        // A hook never fails on a bad stored value; it uses the default.
+        VERIFY_OK(f.store->setSetting("recall_budget/prompt_bytes", "lots"));
+        QCOMPARE(RecallBudget::load(f.db).promptBytes, 1200);
+        VERIFY_OK(RecallBudget::reset(f.db));
+        QCOMPARE(RecallBudget::load(f.db).sessionStartBytes, 1200);
+        QCOMPARE(RecallBudget::load(f.db).promptMemories, 5);
+        const auto ranges = RecallBudget::load(f.db).toJson()["ranges"].toObject();
+        QCOMPARE(ranges["session_start_bytes"].toObject()["max"].toInt(), 4000);
     }
     void fullQueueDropsEvents()
     {

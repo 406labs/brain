@@ -24,6 +24,7 @@
 #include <brain/reconcile.h>
 #include <brain/learning.h>
 #include <brain/notifications.h>
+#include <brain/recallbudget.h>
 #include <brain/recallstats.h>
 #include <brain/store.h>
 
@@ -463,6 +464,21 @@ class Window : public QObject
             return {};
         }
         return report->toVariantMap();
+    }
+    Q_INVOKABLE QVariantMap recallBudget() { return RecallBudget::load(db).toJson().toVariantMap(); }
+    Q_INVOKABLE bool setRecallBudget(QString key, int value)
+    {
+        auto result = RecallBudget::set(db, key, value);
+        if (!result)
+            fail(result.message());
+        return bool(result);
+    }
+    Q_INVOKABLE bool resetRecallBudget()
+    {
+        auto result = RecallBudget::reset(db);
+        if (!result)
+            fail(result.message());
+        return bool(result);
     }
     Q_INVOKABLE bool setRecallStats(bool on)
     {

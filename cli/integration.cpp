@@ -15,6 +15,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <brain/learning.h>
+#include <brain/recallbudget.h>
 #include <brain/recallstats.h>
 #include <brain/documents.h>
 #include <brain/store.h>
@@ -361,7 +362,8 @@ int hook(QString op, QString agent)
             x.provenance = m.provenance;
             x.area = m.area;
             x.title = m.title;
-            x.snippet = m.body.left(160);
+            // Preferences are short rules. A brief excerpt lets several fit the session-start budget.
+            x.snippet = m.body.left(100);
             const auto content = m.area + " " + m.title + " " + m.keywords + " " + m.body;
             x.score = (!project.isEmpty() && projectWord.match(content).hasMatch() ? 8 : 0) +
                       (agentWord.match(content).hasMatch() ? 4 : 0) +
@@ -382,7 +384,9 @@ int hook(QString op, QString agent)
     QStringList emitted;
     QList<SearchResult> selected;
     const int used = state["bytes"].toInt();
-    int limit = qMin(start ? 600 : 1200, 9000 - used), n = 0;
+    const auto allowance = RecallBudget::load(db);
+    int limit = qMin(start ? allowance.sessionStartBytes : allowance.promptBytes, allowance.sessionBytes - used), n = 0;
+    const int most = start ? 8 : allowance.promptMemories;
     for (const auto &m : results) {
         if (state.value(m.id).toInt() == m.rev)
             continue;
@@ -398,7 +402,7 @@ int hook(QString op, QString agent)
         state[m.id] = m.rev;
         emitted << m.id;
         selected << m;
-        if (++n == 5)
+        if (++n == most)
             break;
     }
     if (n)

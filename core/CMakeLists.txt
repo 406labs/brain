@@ -11,6 +11,7 @@ add_library(brain-core STATIC
     include/brain/ids.h
     include/brain/paths.h
     include/brain/privacy.h
+    include/brain/recallbudget.h
     include/brain/recallstats.h
     include/brain/proposalflags.h
     include/brain/result.h
@@ -32,6 +33,7 @@ add_library(brain-core STATIC
     src/migrations_p.h
     src/paths.cpp
     src/privacy.cpp
+    src/recallbudget.cpp
     src/recallstats.cpp
     src/provider.cpp
     include/brain/provider.h

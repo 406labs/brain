@@ -121,6 +121,10 @@ The local rules check English and Spanish words and common identifiers. They can
 
 For older imports, `brain privacy classify --dry-run` previews changes to unmodified Private notes without attachments. `brain privacy classify` backs up the library and applies them. It uses the original project folder, a corroborated task heading or a project you already keep notes in. Notes that stay Private still move to their project, so only that folder can reach them. `brain privacy undo --dry-run` shows how many changes can be reversed. `brain privacy undo` restores the previous areas and privacy of unchanged notes, skipping later edits.
 
+### Recall budget
+
+**Settings → Controls → Recall budget** sets how much recall may add to an agent's context. Session start carries only preferences, because there is no prompt yet to judge relevance by: 1,200 bytes by default, about four short preferences. Each prompt may add up to 5 memories and 1,200 bytes, and a session up to 9,000 bytes until it is compacted. `brain budget` shows the values and their ranges. Change them with `brain budget --session-start-bytes N --prompt-bytes N --prompt-memories N --session-bytes N`, or restore the defaults with `brain budget reset`. Recalled text goes to the agent's provider, so larger budgets send more.
+
 ### Recall statistics
 
 **Settings → Recall stats** shows how recall is used: prompts checked and how many found a memory, the memories recalled most for prompts, those added at session start, direct lookups, and memories automatic recall can reach but has never used. Preferences load at the start of every session in every folder, so they are listed separately from prompt matches.

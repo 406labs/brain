@@ -14,6 +14,7 @@
 #include <brain/imports.h>
 #include <brain/notifications.h>
 #include <brain/privacy.h>
+#include <brain/recallbudget.h>
 #include <brain/recallstats.h>
 #include <brain/reconcile.h>
 #include <brain/search.h>
@@ -40,6 +41,7 @@ const QMap<QString, QString> usage{
               "NAME] | reject ID... [--reason R]"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
+    {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
     {"backup", ""},
     {"reconcile", "[--dry-run]"},
     {"privacy", "classify|undo [--dry-run]"},
@@ -515,6 +517,20 @@ QJsonValue run(QString cmd, Args &a)
         require(a.words.isEmpty() && !a.opt("markdown").isEmpty());
         auto x = take(Exporter(db).toMarkdown(a.opt("markdown"), a.has("force")));
         return Object{{"path", x.directory}, {"files", x.files}};
+    }
+    if (cmd == "budget") {
+        QStringList names;
+        for (const auto &limit : RecallBudget::limits())
+            names << QString(limit.key).replace('_', '-');
+        a.allow(names);
+        if (!a.words.isEmpty()) {
+            require(a.one() == "reset");
+            check(RecallBudget::reset(db));
+        }
+        for (const auto &name : names)
+            if (a.has(name))
+                check(RecallBudget::set(db, QString(name).replace('-', '_'), a.number(name, 0)));
+        return RecallBudget::load(db).toJson();
     }
     if (cmd == "stats") {
         a.allow({"limit", "days"});

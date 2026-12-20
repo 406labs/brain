@@ -22,6 +22,7 @@ Item {
     property int tab: 5
     property var notify: brain.notifications()
     property var stats: ({})
+    property var budget: brain.recallBudget()
     property int statsDays: 30
     function refreshStats() {
         if (visible && tab === 7) stats = brain.recallStats(statsDays)
@@ -358,6 +359,58 @@ Item {
         }
     }
 
+    component BudgetRow: RowLayout {
+        id: budgetRow
+        required property string keyName
+        required property string name
+        required property string detail
+        required property string unit
+        readonly property var range: (view.budget.ranges || {})[keyName] || ({min: 1, max: 1, "default": 1})
+        Layout.fillWidth: true
+        Layout.topMargin: 13
+        Layout.bottomMargin: 13
+        spacing: 14
+        ColumnLayout {
+            Layout.minimumWidth: 0
+            Layout.fillWidth: true
+            spacing: 3
+            Name { text: budgetRow.name }
+            CopyText {
+                font.pixelSize: 13
+                text: budgetRow.detail + " Default " + budgetRow.range["default"].toLocaleString() + "."
+            }
+        }
+        SpinBox {
+            id: budgetBox
+            objectName: budgetRow.keyName + "Budget"
+            Accessible.name: budgetRow.name + " in " + budgetRow.unit
+            Layout.preferredWidth: 132
+            implicitHeight: 34
+            editable: true
+            from: budgetRow.range.min
+            to: budgetRow.range.max
+            stepSize: budgetRow.unit === "bytes" ? 100 : 1
+            value: view.budget[budgetRow.keyName] || budgetRow.range["default"]
+            palette.text: view.host.ink
+            palette.highlight: view.host.accent
+            onValueModified: {
+                brain.setRecallBudget(budgetRow.keyName, value)
+                view.budget = brain.recallBudget()
+                value = Qt.binding(() => view.budget[budgetRow.keyName] || budgetRow.range["default"])
+            }
+            background: Rectangle {
+                radius: 6
+                color: view.host.paper
+                border.color: budgetBox.activeFocus ? view.host.accent : view.host.outline
+            }
+        }
+        CopyText {
+            Layout.fillWidth: false
+            Layout.preferredWidth: 68
+            text: budgetRow.unit
+            font.pixelSize: 13
+        }
+    }
     component Disclosure: Button {
         id: link
         property bool expanded: false
@@ -624,6 +677,64 @@ Item {
                     }
                 }
                 Line { Layout.topMargin: 18 }
+                Disclosure {
+                    id: budgetToggle
+                    objectName: "budgetToggle"
+                    Layout.topMargin: 10
+                    text: "Recall budget"
+                    detail: "How much recall may add to an agent's context."
+                    onClicked: expanded = !expanded
+                }
+                ColumnLayout {
+                    visible: budgetToggle.expanded
+                    Layout.fillWidth: true
+                    spacing: 0
+                    CopyText {
+                        Layout.topMargin: 6
+                        font.pixelSize: 13
+                        text: "Recalled text is sent to the agent's provider and uses context on every turn. Session start carries only preferences, because there is no prompt yet to judge relevance by. About four bytes make a token."
+                    }
+                    BudgetRow {
+                        keyName: "session_start_bytes"
+                        name: "Session start"
+                        detail: "Preferences added when a session begins, in every folder."
+                        unit: "bytes"
+                    }
+                    Line {}
+                    BudgetRow {
+                        keyName: "prompt_bytes"
+                        name: "Each prompt"
+                        detail: "Memories that matched a new prompt."
+                        unit: "bytes"
+                    }
+                    Line {}
+                    BudgetRow {
+                        keyName: "prompt_memories"
+                        name: "Memories per prompt"
+                        detail: "The most memories one prompt can add."
+                        unit: "memories"
+                    }
+                    Line {}
+                    BudgetRow {
+                        keyName: "session_bytes"
+                        name: "Whole session"
+                        detail: "Everything recall adds until the conversation is compacted."
+                        unit: "bytes"
+                    }
+                    RowLayout {
+                        Layout.topMargin: 4
+                        ActionButton {
+                            objectName: "resetBudget"
+                            text: "Restore defaults"
+                            quiet: true
+                            onClicked: {
+                                brain.resetRecallBudget()
+                                view.budget = brain.recallBudget()
+                            }
+                        }
+                    }
+                }
+                Line { Layout.topMargin: 10 }
                 SettingRow {
                     name: "Notify about new suggestions"
                     description: "Show a desktop notification when agents suggest new notes, one per batch, even while Brain is closed. Click it to open Activity."

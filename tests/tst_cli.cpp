@@ -2,6 +2,7 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <algorithm>
 class CliTest : public QObject
 {
     Q_OBJECT
@@ -372,6 +373,35 @@ class CliTest : public QObject
         QVERIFY(!report["enabled"].toBool(true));
         QCOMPARE(report["totals"].toObject()["prompt"].toObject()["events"].toInt(), 0);
         call({"stats", "sometimes"}, 2);
+    }
+    void recallBudgets()
+    {
+        QStringList prefs;
+        for (const auto &rule : {"Use the GitHub CLI for every GitHub operation instead of the connector.",
+                                 "Link every pull request and ticket with a short description of what it is.",
+                                 "Write commit messages in the imperative mood and keep the subject short."})
+            prefs << json({"user", "add", rule, "--area", "prefs", "--kind", "preference"}).object()["id"].toString();
+        QStringList notes;
+        for (int i = 0; i < 3; ++i)
+            notes << json({"user", "add", "ORCH-7001 vineyard step " + QString::number(i), "--area", "general"})
+                         .object()["id"].toString();
+        auto start = [&](QString session) {
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", session}, {"cwd", tmp.path()}}).toJson();
+            return call({"hook", "session-start", "--agent", "claude"}, 0, payload);
+        };
+        auto count = [](const QByteArray &out, const QStringList &ids) {
+            return int(std::count_if(ids.cbegin(), ids.cend(), [&](const QString &id) { return out.contains(id.toUtf8()); }));
+        };
+        // The default leaves room for several short preferences.
+        QCOMPARE(count(start("roomy"), prefs), 3);
+        auto shown = json({"budget", "--session-start-bytes", "400", "--prompt-memories", "1"}).object();
+        QCOMPARE(shown["session_start_bytes"].toInt(), 400);
+        QCOMPARE(count(start("tight"), prefs), 1);
+        const auto prompt = QJsonDocument(QJsonObject{{"session_id", "tight"}, {"cwd", tmp.path()}, {"prompt", "ORCH-7001"}}).toJson();
+        QCOMPARE(count(call({"hook", "prompt", "--agent", "claude"}, 0, prompt), notes), 1);
+        call({"budget", "--prompt-memories", "11"}, 1);
+        QCOMPARE(json({"budget", "reset"}).object()["prompt_memories"].toInt(), 5);
+        call({"budget", "everything"}, 2);
     }
     void silentRecall()
     {

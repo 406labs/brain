@@ -1726,6 +1726,21 @@ class WindowTest : public QObject
             QTest::qWait(100);
             QVERIFY(root->grabWindow().save(QDir(shots).filePath("recallStats.png")));
         }
+        // Recall budgets live in Controls.
+        click("settingsNav5");
+        click("budgetToggle");
+        QTRY_VERIFY(item("session_start_bytesBudget") && item("session_start_bytesBudget")->isVisible());
+        QCOMPARE(item("session_start_bytesBudget")->property("value").toInt(), 1200);
+        QVERIFY(w.setRecallBudget("prompt_memories", 3));
+        QVERIFY(!w.setRecallBudget("prompt_memories", 30));
+        click("resetBudget");
+        QCOMPARE(RecallBudget::load(f.db).promptMemories, 5);
+        QCOMPARE(item("prompt_memoriesBudget")->property("value").toInt(), 5);
+        if (!shots.isEmpty()) {
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("recallBudget.png")));
+        }
+        click("settingsNav7");
         click("statsDays7");
         QCOMPARE(item("settingsView")->property("statsDays").toInt(), 7);
         click("keepRecallStats");

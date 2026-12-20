@@ -135,13 +135,13 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
 **Settings → Controls** stores a global pause and independent per-agent choices for Recall, Learn and Auto-save. A global pause silences hooks and suspends queued work. With Recall off, hooks emit nothing and skip lookup. Prompt and Stop still capture excerpts when Learn is on. Auto-save off routes new suggestions to Activity. Toggling these settings after setup leaves installed hooks in place.
 
 - **SessionStart → `brain hook session-start`:**
-  - up to 600 bytes of ranked preferences and a short note about background learning or manual search,
+  - ranked preferences, each with a short excerpt, up to a configurable budget (default 1,200 bytes), and a short note about background learning or manual search,
   - when the session start comes from a compaction (Claude passes `source: "compact"`; Codex equivalent to be checked), it also resets the session's injection state.
 - **UserPromptSubmit → `brain hook prompt`:**
   1. keyword search runs first, from the database opened read-only,
   2. embedding of the prompt runs under a **hard deadline** (target p95 total ≤ 300 ms). The deadline is enforced by running the embedding on a worker thread or in the helper process and dropping its result once time is up. A slow synchronous call is never allowed to block the prompt,
   3. gate, fuse, and filter against the session state,
-  4. at most 5 memories / 400 tokens per prompt, and a cumulative cap per session (for example 3k tokens) until the next compaction,
+  4. at most 5 memories and 1,200 bytes per prompt, and 9,000 bytes per session until the next compaction. All four budgets are settings (`brain budget`, **Settings → Controls → Recall budget**) with bounded ranges,
   5. any error or timeout means the hook prints nothing and exits 0.
 - **Per-session state** (in the cache folder) is keyed by agent + session id + compaction generation + memory id + revision. An edited memory can be injected again, and everything can be injected again after compaction.
 - Prompts of 3 words or fewer, and slash commands, skip vector search but still get exact-identifier matching.
