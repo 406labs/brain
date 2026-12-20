@@ -910,6 +910,57 @@ class LearningTest : public QObject
         QVERIFY(scopes.decide(root)->allows("project/orchard"));
         QVERIFY(!scopes.decide(root + "/src")->allows("project/orchard"));
     }
+    void wrappedClaim_data()
+    {
+        QTest::addColumn<QString>("field");
+        QTest::addColumn<QString>("source");
+        QTest::addColumn<QString>("quote");
+        QTest::addColumn<bool>("save");
+
+        const QString claim = "The build supports Linux";
+        const QString qualified = claim + "\nonly in the emulator, never on real devices.";
+        const QString sentence = claim + ".";
+        for (bool reply : {false, true}) {
+            const QString field = reply ? "last_assistant_message" : "prompt";
+            const char *side = reply ? "reply" : "prompt";
+            QTest::addRow("%s-trailing-qualification", side) << field << qualified << claim << false;
+            QTest::addRow("%s-complete-wrapped", side) << field << qualified << qualified << true;
+            QTest::addRow("%s-leading-qualification", side)
+                << field << "Only in the emulator:\r\n" + sentence << sentence << false;
+            QTest::addRow("%s-standalone", side)
+                << field << "Build complete.\n" + sentence + "\nTests passed." << sentence << true;
+        }
+    }
+    void wrappedClaim()
+    {
+        QFETCH(QString, field);
+        QFETCH(QString, source);
+        QFETCH(QString, quote);
+        QFETCH(bool, save);
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.configure("enable"));
+        VERIFY_OK(l.configure("routine"));
+        auto turn = payload();
+        turn[field] = source;
+        pair(l, turn);
+        auto fact = note(quote);
+        fact["kind"] = "fact";
+        fact["change"] = false;
+        fact["quote"] = quote;
+        Extractor provider{[] { return Allowance{12, 100000}; },
+                           [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{fact}}}; }};
+        VERIFY_OK(l.process(provider, 800));
+        const auto report = l.status(800);
+        QCOMPARE(report["saved"].toInt(), save ? 1 : 0);
+        QCOMPARE(report["pending"].toInt(), save ? 0 : 1);
+        if (save) {
+            const auto saved = f.store->list();
+            VERIFY_OK(saved);
+            QCOMPARE(saved->size(), 1);
+            QCOMPARE(saved->first().body, quote);
+        }
+    }
     void truncatedClaim()
     {
         for (bool reply : {false, true}) {

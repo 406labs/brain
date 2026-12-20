@@ -73,7 +73,7 @@ constexpr int answerLimit = 2000;
 // A verbatim substring can still reverse the claim by dropping a qualifier or negation.
 bool hasClaim(const QString &source, const QString &body, int limit)
 {
-    static const QRegularExpression boundary(R"((?<=[.!?])\s+|\n+)");
+    static const QRegularExpression boundary(R"((?<=[.!?])\s+)");
     if (body.endsWith('?') || body.startsWith(QStringLiteral("¿")))
         return false;
     auto sentences = source.split(boundary, Qt::SkipEmptyParts);
