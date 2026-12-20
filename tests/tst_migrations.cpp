@@ -152,6 +152,7 @@ private slots:
     void concurrentFirstOpenMigratesOnce();
     void statementWrapperBasics();
     void transactionRollsBackUnlessCommitted();
+    void upgradeKeepsExistingSuggestionsOutOfNotifications();
 };
 
 void MigrationsTest::freshDatabaseHasTheWholeSchema()
@@ -164,8 +165,9 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
 
     const auto version = db.schemaVersion();
     VERIFY_OK(version);
-    QCOMPARE(*version, 5);
-    QCOMPARE(Database::latestSchemaVersion(), 5);
+    QCOMPARE(*version, 6);
+    QCOMPARE(Database::latestSchemaVersion(), 6);
+    QCOMPARE(count(db, "SELECT count(*) FROM settings"), 0);
 
     const QStringList tables = names(db, "table");
     for (const char *table : {"memories", "revisions", "proposals", "embeddings", "scope_rules", "import_batches",
@@ -839,6 +841,30 @@ void MigrationsTest::transactionRollsBackUnlessCommitted()
         tx.rollback();
         QVERIFY(!db.inTransaction());
     }
+}
+
+void MigrationsTest::upgradeKeepsExistingSuggestionsOutOfNotifications()
+{
+    TestEnv env;
+    VERIFY_OK(env.paths().ensureDataDir());
+    sqlite3 *raw = nullptr;
+    QCOMPARE(sqlite3_open(env.databasePath().toUtf8().constData(), &raw), SQLITE_OK);
+    std::vector<detail::Migration> before = detail::migrations();
+    before.pop_back();
+    QCOMPARE(before.back().version, 5);
+    VERIFY_OK(detail::applyMigrations(raw, before));
+    QCOMPARE(sqlite3_exec(raw,
+                          "INSERT INTO proposals(id, action, payload, origin, source_agent, status, created_at) VALUES "
+                          "('p_old1', 'add', '{}', 'agent', 'codex', 'pending', '2026-01-01T00:00:00Z'),"
+                          "('p_old2', 'add', '{}', 'agent', 'codex', 'pending', '2026-01-01T00:00:00Z');",
+                          nullptr, nullptr, nullptr),
+             SQLITE_OK);
+    QCOMPARE(sqlite3_close(raw), SQLITE_OK);
+
+    Database db;
+    VERIFY_OK(db.open(env.databasePath()));
+    QCOMPARE(*db.schemaVersion(), 6);
+    QCOMPARE(pragmaText(db, "SELECT value FROM settings WHERE key = 'notify/cursor'"), QStringLiteral("2"));
 }
 
 QTEST_GUILESS_MAIN(MigrationsTest)

@@ -1,6 +1,7 @@
 #include "integration.h"
 #include "learner.h"
 #include "models.h"
+#include "notifier.h"
 #include "recall.h"
 #include <QCoreApplication>
 #include <QDateTime>
@@ -11,6 +12,7 @@
 #include <brain/backup.h>
 #include <brain/exporter.h>
 #include <brain/imports.h>
+#include <brain/notifications.h>
 #include <brain/privacy.h>
 #include <brain/reconcile.h>
 #include <brain/search.h>
@@ -49,6 +51,7 @@ const QMap<QString, QString> usage{
     {"learning", "[--agent " + choices + "] status|enable|pause|resume|disable|run|check|auto|routine|review|auto-on|recall-on|recall-off "
                  "[--dry-run] | limits [--weekly-runs N|off] [--daily "
                  "N|off] [--weekly PERCENT|off] [--reserve PERCENT|off]"},
+    {"notifications", "status|on|off|previews-on|previews-off (previews show suggestion text)"},
     {"hook", "session-start|prompt|compact|stop --agent " + choices}};
 struct Usage {};
 void require(bool valid)
@@ -418,6 +421,7 @@ QJsonValue run(QString cmd, Args &a)
             auto now = QDateTime::currentSecsSinceEpoch();
             const auto saved = learning.status(now)["saved"].toInt();
             check(learning.process(extractorFor(*spec), now));
+            announceSuggestions(db);
             if (learning.enabled())
                 (void)maintainLibrary(db);
             if (learning.status(now)["saved"].toInt() > saved)
@@ -432,6 +436,18 @@ QJsonValue run(QString cmd, Args &a)
         return scopeCommand(a, scopes);
     if (cmd == "inbox")
         return inbox(a, s, db);
+    if (cmd == "notifications") {
+        a.allow();
+        const auto op = a.words.isEmpty() ? QString("status") : a.one();
+        Notifications n(db);
+        if (op == "on" || op == "off")
+            check(n.setEnabled(op == "on"));
+        else if (op == "previews-on" || op == "previews-off")
+            check(n.setPreviews(op == "previews-on"));
+        else
+            require(op == "status");
+        return Object{{"enabled", n.enabled()}, {"previews", n.previews()}};
+    }
     if (cmd == "get") {
         a.allow({"cwd"});
         Transaction snapshot(db, Database::TransactionMode::Deferred);
@@ -519,7 +535,10 @@ QJsonValue run(QString cmd, Args &a)
                       {"model", activeModel(db)},
                       {"hooks", hookStatus()}};
     }
-    return change(cmd, a, s, scopes);
+    auto result = change(cmd, a, s, scopes);
+    if (cmd != "user")
+        announceSuggestions(db);
+    return result;
 }
 QString line(const Object &o)
 {

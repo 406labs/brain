@@ -108,6 +108,73 @@ class CliTest : public QObject
         QCOMPARE(detected["source_session"].toString(), "test-claude");
         call({"learning", "status", "--agent", "unsupported"}, 2);
     }
+    void suggestionNotifications()
+    {
+        const auto add = [&](QStringList args) {
+            args.prepend("add");
+            args << "--area" << "project/garden" << "--agent" << "codex" << "--session" << "s1";
+            return json(args).object()["id"].toString();
+        };
+        const auto logged = [&] {
+            QFile file(env.value("BRAIN_NOTIFY_LOG"));
+            QList<QJsonObject> rows;
+            if (file.open(QIODevice::ReadOnly))
+                for (const auto &line : file.readAll().split('\n'))
+                    if (!line.isEmpty())
+                        rows << QJsonDocument::fromJson(line).object();
+            return rows;
+        };
+        // A copy that can't post, here one with a custom data folder, leaves suggestions waiting.
+        const auto first = add({"Keep release notes short.", "--title", "Release notes"});
+        env.insert("BRAIN_NOTIFY_LOG", tmp.filePath(QString(QTest::currentTestFunction()) + "/notify.jsonl"));
+        const auto second = add({"Tag releases from the main branch."});
+        auto rows = logged();
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows[0]["ids"].toVariant().toStringList(), (QStringList{first, second}));
+        QCOMPARE(rows[0]["title"].toString(), "2 new suggestions from Codex");
+        QCOMPARE(rows[0]["body"].toString(), QString("garden \u00B7 Open Activity to review."));
+        auto status = json({"notifications"}).object();
+        QVERIFY(status["enabled"].toBool());
+        QVERIFY(!status["previews"].toBool());
+
+        QVERIFY(!json({"notifications", "off"}).object()["enabled"].toBool());
+        add({"Ship on Thursdays."});
+        QCOMPARE(logged().size(), 1);
+        json({"notifications", "on"});
+        QVERIFY(json({"notifications", "previews-on"}).object()["previews"].toBool());
+        add({"Name branches after tickets.", "--title", "Branch naming"});
+        rows = logged();
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows[1]["body"].toString(), QString("\u201CBranch naming\u201D"));
+        call({"notifications", "loud"}, 2);
+    }
+#ifdef Q_OS_MACOS
+    void bundledNotificationsGoThroughTheApp()
+    {
+        // Only the app's own executable may post, so the bundled CLI hands announcements to it.
+        const auto log = tmp.filePath(QString(QTest::currentTestFunction()) + "/notify.jsonl");
+        env.insert("BRAIN_NOTIFY_LOG", log);
+        QProcess p;
+        p.setProcessEnvironment(env);
+        p.setWorkingDirectory(tmp.path());
+        p.start(QFileInfo(WINDOW_PATH).absolutePath() + "/brain-cli",
+                {"add", "Bundles hand off to the app.", "--area", "general", "--agent", "claude", "--session", "s9", "--json"});
+        QVERIFY(p.waitForFinished(15000));
+        QCOMPARE(p.exitCode(), 0);
+        QFile file(log);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto row = QJsonDocument::fromJson(file.readLine()).object();
+        QCOMPARE(row["title"].toString(), "New suggestion from Claude");
+        QCOMPARE(row["key"].toString(), "claude/s9");
+        QCOMPARE(row["via"].toString(), "Brain");
+
+        // Malformed input posts nothing.
+        call({"--post-notifications"}, 0, "not json", true);
+        file.close();
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll().count('\n'), 1);
+    }
+#endif
     void savePolicy()
     {
         for (auto policy : {"routine", "auto", "review"}) {

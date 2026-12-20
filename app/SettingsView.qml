@@ -20,6 +20,7 @@ Item {
     readonly property real measure: Math.max(0, Math.min(740, scroll.width - margin * 2))
     readonly property int agentWidth: Math.min(100, Math.floor(measure * 0.44 / host.providers.length))
     property int tab: 5
+    property var notify: brain.notifications()
     property string expandedAgent: ""
     property url checkedFolder
     property var access: ({})
@@ -591,6 +592,35 @@ Item {
                         text: "Choose what gets saved"
                         quiet: true
                         onClicked: view.tab = 0
+                    }
+                }
+                Line { Layout.topMargin: 18 }
+                SettingRow {
+                    name: "Notify about new suggestions"
+                    description: "Show a desktop notification when agents suggest new notes, one per batch, even while Brain is closed. Click it to open Activity."
+                    Toggle {
+                        objectName: "notifySuggestions"
+                        Accessible.name: "Notify about new suggestions"
+                        value: !!view.notify.enabled
+                        onRequested: on => {
+                            brain.setNotifications("enabled", on)
+                            view.notify = brain.notifications()
+                        }
+                    }
+                }
+                Line {}
+                SettingRow {
+                    name: "Show suggestion text"
+                    description: "Include a suggestion’s title in the notification. Private suggestions never show text."
+                    Toggle {
+                        objectName: "notifyPreviews"
+                        Accessible.name: "Show suggestion text in notifications"
+                        enabled: !!view.notify.enabled
+                        value: !!view.notify.previews
+                        onRequested: on => {
+                            brain.setNotifications("previews", on)
+                            view.notify = brain.notifications()
+                        }
                     }
                 }
             }

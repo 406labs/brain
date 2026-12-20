@@ -2,6 +2,12 @@
 
 int main(int argc, char **argv)
 {
+    // Headless: no window or Dock icon, just the app's identity for the notification service.
+    if (argc == 2 && qstrcmp(argv[1], "--post-notifications") == 0) {
+        QCoreApplication core(argc, argv);
+        core.setApplicationName("Brain");
+        return postNotificationsFromInput();
+    }
     QGuiApplication app(argc, argv);
     app.setApplicationName("Brain");
     Window window;
@@ -10,6 +16,10 @@ int main(int argc, char **argv)
         qCritical() << opened.message();
         return 1;
     }
+    // Before the event loop starts, so a click that launched Brain still arrives.
+    receiveNotificationClicks(&window, [&window](QString id) { emit window.openSuggestion(id); });
+    if (window.notifications()["enabled"].toBool())
+        requestNotificationPermission();
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("brain", &window);
     engine.load(QUrl("qrc:/Main.qml"));

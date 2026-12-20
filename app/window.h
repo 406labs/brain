@@ -3,6 +3,7 @@
 #include "documentdraft.h"
 #include "cortex.h"
 #include "recall.h"
+#include "notifier.h"
 #include <QClipboard>
 #include <QDateTime>
 #include <QDir>
@@ -22,6 +23,7 @@
 #include <brain/imports.h>
 #include <brain/reconcile.h>
 #include <brain/learning.h>
+#include <brain/notifications.h>
 #include <brain/store.h>
 
 using namespace brain;
@@ -436,6 +438,25 @@ class Window : public QObject
     {
         auto p = store.proposals();
         return p ? p->size() : 0;
+    }
+    Q_INVOKABLE QVariantMap notifications()
+    {
+        Notifications n(db);
+        return {{"enabled", n.enabled()}, {"previews", n.previews()}};
+    }
+    Q_INVOKABLE bool setNotifications(QString key, bool on)
+    {
+        if (key != "enabled" && key != "previews")
+            return false;
+        Notifications n(db);
+        auto result = key == "enabled" ? n.setEnabled(on) : n.setPreviews(on);
+        if (!result) {
+            fail(result.message());
+            return false;
+        }
+        if (key == "enabled" && on)
+            requestNotificationPermission();
+        return true;
     }
     Q_INVOKABLE QVariantList providerOptions() const
     {
@@ -964,4 +985,6 @@ class Window : public QObject
     void modelChanged();
     void searchFailed();
     void ranked(QVariantList rows);
+    // A notification was clicked. The suggestion may have been decided since.
+    void openSuggestion(QString id);
 };

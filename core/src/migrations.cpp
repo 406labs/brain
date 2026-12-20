@@ -233,6 +233,11 @@ CREATE TRIGGER document_remove AFTER DELETE ON documents BEGIN
   DELETE FROM document_text WHERE rowid=old.id;
 END;
 )sql"},
+        {6, R"sql(
+-- Desktop notifications announce only suggestions that arrive after this point.
+INSERT OR IGNORE INTO settings(key, value)
+SELECT 'notify/cursor', CAST(max(rowid) AS TEXT) FROM proposals HAVING count(*) > 0;
+)sql"},
     };
     return list;
 }

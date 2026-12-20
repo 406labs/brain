@@ -515,6 +515,15 @@ ApplicationWindow {
         dialog.open();
     }
     function navigate(index) { openPage(index, "") }
+    // From a notification: the suggestions in Activity, with the notified group selected.
+    function showSuggestion(id) {
+        guard(function () {
+            editing = false;
+            openPage(1, "");
+            reviewMode = 1;
+            refresh(id);
+        });
+    }
     function openPage(index, compareKey) {
         guard(function () {
             delay.stop()
@@ -743,6 +752,13 @@ ApplicationWindow {
         function onNotice(message) {
             toastText.text = message;
             toast.open();
+        }
+        function onOpenSuggestion(id) {
+            if (win.visibility === Window.Minimized || win.visibility === Window.Hidden)
+                win.showNormal();
+            win.raise();
+            win.requestActivate();
+            showSuggestion(id);
         }
         function onActivity(text, running) {
             busy = running;
