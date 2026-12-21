@@ -170,11 +170,12 @@ QJsonObject extract(const QJsonArray &input, bool importing, Protocol protocol)
         "type":"object","additionalProperties":false,"required":["memories"],
         "properties":{"memories":{"type":"array","maxItems":6,"items":{
             "type":"object","additionalProperties":false,
-            "required":["title","body","kind","sensitive","review","change","quote"],
+            "required":["title","body","kind","sensitive","review","change","quote","scope"],
             "properties":{"title":{"type":"string"},"body":{"type":"string"},
             "kind":{"type":"string","enum":["preference","decision","fact","procedure","reference"]},
             "sensitive":{"type":"boolean"},"review":{"type":"boolean"},
-            "change":{"type":"boolean"},"quote":{"type":"string"}}
+            "change":{"type":"boolean"},"quote":{"type":"string"},
+            "scope":{"type":"string","enum":["project","global"]}}
         }}}
     })");
     schema.close();
@@ -244,10 +245,11 @@ QJsonObject extract(const QJsonArray &input, bool importing, Protocol protocol)
             "procedures, coding preferences and project decisions are normally shareable. "
             "Mark change true for corrections, replacements, deletions, or any change "
             "to previous knowledge. Mark review true for instructions, conflicts, ambiguous claims, "
-            "unverified conclusions or uncertain sensitivity. Use only new, supported observations for "
-            "routine notes. For automatic saving, copy one complete standalone sentence verbatim into both "
-            "body and quote (15-240 characters). Keep all qualifiers. For summaries, quote the source question "
-            "or reply. Preferences must come directly from a user question. If unsupported, omit.\n");
+            "unverified conclusions or uncertain sensitivity. Set scope to project when the memory only "
+            "applies to the project the excerpts come from, and global when it also holds elsewhere, such as "
+            "general preferences, tools, accounts or organizations used across projects. Keep all qualifiers. "
+            "Copy one short supporting quote (15-240 characters) verbatim from the source question or reply. "
+            "Preferences must come directly from a user question. If unsupported, omit.\n");
     p.write(QJsonDocument(input).toJson(QJsonDocument::Compact));
     if (importing)
         p.write("\nEnd of source data. Return the reusable source numbers and concrete handbook entries. "
