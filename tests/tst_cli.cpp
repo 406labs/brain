@@ -381,6 +381,31 @@ class CliTest : public QObject
         QCOMPARE(report["totals"].toObject()["prompt"].toObject()["events"].toInt(), 0);
         call({"stats", "sometimes"}, 2);
     }
+    void projectPreferences()
+    {
+        const auto orchard = tmp.path() + "/orchard", vineyard = tmp.path() + "/vineyard";
+        QVERIFY(QDir().mkpath(orchard + "/.git"));
+        QVERIFY(QDir().mkpath(vineyard + "/.git"));
+        const auto global = json({"user", "add", "Answer in short paragraphs", "--area", "prefs", "--kind",
+                                  "preference"}).object()["id"].toString();
+        const auto local = json({"user", "add", "Run the slow suite before every commit", "--area",
+                                 "project/orchard", "--kind", "preference"}).object()["id"].toString();
+        const auto fact = json({"user", "add", "The orchard build uses Ninja", "--area", "project/orchard"})
+                              .object()["id"].toString();
+        auto start = [&](QString cwd) {
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", "prefs-" + QDir(cwd).dirName()},
+                                                           {"cwd", cwd}}).toJson();
+            return call({"hook", "session-start", "--agent", "claude"}, 0, payload);
+        };
+        const auto here = start(orchard);
+        QVERIFY(here.contains(global.toUtf8()) && here.contains(local.toUtf8()));
+        // Only preferences load up front; other project notes wait for a relevant prompt.
+        QVERIFY(!here.contains(fact.toUtf8()));
+        // The project's own rule ranks ahead of the global ones.
+        QVERIFY(here.indexOf(local.toUtf8()) < here.indexOf(global.toUtf8()));
+        const auto elsewhere = start(vineyard);
+        QVERIFY(elsewhere.contains(global.toUtf8()) && !elsewhere.contains(local.toUtf8()));
+    }
     void recallBudgets()
     {
         QStringList prefs;
