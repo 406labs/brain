@@ -129,6 +129,41 @@ class WindowTest : public QObject
         QCOMPARE(title->property("text").toString(), "titl");
     }
 #endif
+    void closeShortcut()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        // Set after loading, which resets it: closing the last window must not end the test run.
+        QGuiApplication::setQuitOnLastWindowClosed(false);
+        const QKeySequence close(QKeySequence::Close);
+        QVERIFY(!close.isEmpty());
+
+        QTest::keySequence(root, close);
+        QTRY_VERIFY(!root->isVisible());
+
+        // With a note open, it asks first and closes only after discarding.
+        root->show();
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        QVERIFY(QMetaObject::invokeMethod(root, "note"));
+        QVERIFY(root->property("editing").toBool());
+        QTest::keySequence(root, close);
+        QTRY_VERIFY(visualItem(root, "acceptConfirmation"));
+        auto discard = visualItem(root, "acceptConfirmation");
+        QTRY_VERIFY(discard->isVisible() && discard->isEnabled());
+        QVERIFY(root->isVisible());
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          discard->mapToScene(discard->boundingRect().center()).toPoint());
+        QTRY_VERIFY(!root->isVisible());
+        QVERIFY(!root->property("editing").toBool());
+    }
     void fileComposer()
     {
         TestStore f;

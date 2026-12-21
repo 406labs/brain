@@ -805,6 +805,13 @@ ApplicationWindow {
         onActivated: if (editing && canSave && !fileText.visible)
             perform(inbox ? "accept" : "save")
     }
+    // A Qt Quick window has no menu bar, so nothing gives it Cmd+W for free.
+    // close() runs onClosing, which still asks before discarding edits.
+    Shortcut {
+        enabled: !dialog.visible
+        sequences: [StandardKey.Close]
+        onActivated: win.close()
+    }
     onClosing: function (close) {
         if (editing) {
             close.accepted = false;
