@@ -22,5 +22,6 @@ docs/    plan.md, spike/, architecture notes
 - Data folder: `QStandardPaths::AppDataLocation` ("Brain"); cache folder: `QStandardPaths::CacheLocation`. Both are overridable with `BRAIN_DATA_DIR` and `BRAIN_CACHE_DIR`. Tests always set these to a temporary directory and never touch the real folders.
 - Never read or write the user's real Claude or Codex configuration, or the real Brain data folder, from tests.
 - Every behaviour change comes with a test. Tests must pass before you report done.
+- For a requested macOS app install, use `cmake --build build --target install-brain` after testing. Use the main checkout after a merge. The target refreshes Launch Services and checks the icon macOS returns. For a generic launcher icon alone, run `cmake --build build --target refresh-brain-icon`.
 - Comments explain why, not what. Keep them short.
 - Do not commit; the coordinating session commits after review. Do not push.

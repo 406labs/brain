@@ -180,4 +180,10 @@ The provider registry in `core/src/provider.cpp` defines identifiers, hook and s
 
 The macOS development bundle at `build/app/Brain.app` uses the installed Qt libraries. The standalone CLI is `build/cli/brain`. Keep the helper beside it. Use the same executable location for install and uninstall. Set both `BRAIN_DATA_DIR` and `BRAIN_CACHE_DIR` to isolate a profile. Override `CODEX_HOME` and `CLAUDE_CONFIG_DIR` before testing integrations.
 
+### Installing the macOS app
+
+After testing, run `cmake --build build --target install-brain` from the checkout you want to install. The target ad-hoc signs the app and both bundled tools, replaces `~/Applications/Brain.app` without keeping a backup, and reopens Brain only if it was running. It leaves agent hooks and library data alone.
+
+The installer refreshes Brain’s Launch Services registration and compares the icon returned by macOS with the bundled artwork. A mismatch fails the command even if the app was already replaced. To retry the check or repair a generic launcher icon without reinstalling, run `cmake --build build --target refresh-brain-icon`.
+
 See [the design](docs/plan.md), [core specification](docs/phase-1-spec.md), and [local verification](docs/verification.md). MCP, phone support, automatic transcript capture, sync, and distributable packages remain outside this MVP.

@@ -52,6 +52,13 @@ qt_add_resources(tst_window test_ui PREFIX "/" BASE "../app" FILES "../app/Main.
 set_property(TEST tst_window APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
 
 if(APPLE)
+    add_executable(tst_macinstall tst_macinstall.mm)
+    set_target_properties(tst_macinstall PROPERTIES OBJCXX_STANDARD 17)
+    target_compile_options(tst_macinstall PRIVATE -fobjc-arc)
+    target_link_libraries(tst_macinstall PRIVATE brain-macinstall brain-core Qt6::Test)
+    add_dependencies(tst_macinstall brain-bundle)
+    add_test(NAME tst_macinstall COMMAND tst_macinstall "$<TARGET_BUNDLE_DIR:brain-window>")
+    set_tests_properties(tst_macinstall PROPERTIES TIMEOUT 60)
     add_test(NAME bundle_smoke COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/bundle.sh"
              "$<TARGET_BUNDLE_DIR:brain-window>")
     set_tests_properties(bundle_smoke PROPERTIES TIMEOUT 60)
