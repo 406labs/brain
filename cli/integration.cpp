@@ -340,19 +340,39 @@ int hook(QString op, QString agent)
     if (updateTopic)
         addContext(learner, payload, state, r);
     QList<SearchResult> results;
-    if (start && scope->allows("prefs")) {
-        MemoryFilter filter;
-        filter.status = MemoryStatus::Active;
-        filter.areaPrefix = "prefs";
-        filter.withoutDocuments = true;
+    // Session start carries global preferences from `prefs` plus the preferences saved in the
+    // project areas this folder can see, so a project's own rules stay with that project.
+    QStringList preferenceAreas;
+    if (start) {
+        if (scope->allows("prefs"))
+            preferenceAreas << "prefs";
+        for (const auto &allowed : scope->allowedAreas)
+            if (allowed.startsWith("project/"))
+                preferenceAreas << allowed;
+    }
+    if (!preferenceAreas.isEmpty()) {
         const auto project = scope->folder.repoName.isEmpty() ? QDir(scope->folder.path).dirName()
                                                                : scope->folder.repoName;
         const auto projectWord = wordPattern(project), agentWord = wordPattern(agent);
-        auto prefs = Store(db).list(filter);
-        if (!prefs)
-            return 0;
+        QList<Memory> prefs;
+        QSet<QString> seen;
+        for (const auto &areaName : preferenceAreas) {
+            MemoryFilter filter;
+            filter.status = MemoryStatus::Active;
+            filter.areaPrefix = areaName;
+            filter.withoutDocuments = true;
+            auto listed = Store(db).list(filter);
+            if (!listed)
+                return 0;
+            for (auto &m : *listed)
+                // Project areas also hold facts and decisions; those wait for a relevant prompt.
+                if ((areaName == "prefs" || m.kind == Kind::Preference) && !seen.contains(m.id)) {
+                    seen.insert(m.id);
+                    prefs << m;
+                }
+        }
         auto now = formatTime(QDateTime::currentDateTimeUtc());
-        for (auto &m : *prefs) {
+        for (auto &m : prefs) {
             if (m.sensitivity != Sensitivity::Normal || !scope->allows(m.area) ||
                 m.validFrom.value_or("") > now || m.validUntil.value_or("Z") < now)
                 continue;

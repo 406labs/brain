@@ -135,7 +135,7 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
 **Settings → Controls** stores a global pause and independent per-agent choices for Recall, Learn and Auto-save. A global pause silences hooks and suspends queued work. With Recall off, hooks emit nothing and skip lookup. Prompt and Stop still capture excerpts when Learn is on. Auto-save off routes new suggestions to Activity. Toggling these settings after setup leaves installed hooks in place.
 
 - **SessionStart → `brain hook session-start`:**
-  - ranked preferences, each with a short excerpt, up to a configurable budget (default 1,200 bytes), and a short note about background learning or manual search,
+  - ranked preferences (everything under `prefs`, plus `preference` notes in the project areas the folder can see), each with a short excerpt, up to a configurable budget (default 1,200 bytes), and a short note about background learning or manual search,
   - when the session start comes from a compaction (Claude passes `source: "compact"`; Codex equivalent to be checked), it also resets the session's injection state.
 - **UserPromptSubmit → `brain hook prompt`:**
   1. keyword search runs first, from the database opened read-only,

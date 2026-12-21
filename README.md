@@ -60,7 +60,7 @@ Project qualifiers in a prompt narrow recall just as they narrow app and CLI sea
 
 When local embeddings are available, Brain checks for agreement with the prompt before injecting weak keyword matches. A close paraphrase can qualify if it ranks first in both keyword and semantic search. Exact identifiers and distinctive project titles can also support a match.
 
-At session start, Brain ranks eligible notes under `prefs` by mentions of the current project and agent, then by preference type, user confirmation and recency. It fits the top entries into the 600-byte opening message. Each prompt can recall up to five saved memories within 1,200 bytes, with a 9,000-byte total until compaction. Brain skips revisions already shown.
+At session start, Brain ranks eligible notes under `prefs`, plus preferences saved under the current project's `project/<repo>` area, by mentions of the current project and agent, then by preference type, user confirmation and recency. It fits the top entries into the 600-byte opening message. To keep a preference to one project, move it there with `brain user update ID --area project/<repo>`. Each prompt can recall up to five saved memories within 1,200 bytes, with a 9,000-byte total until compaction. Brain skips revisions already shown.
 
 For short follow-ups like “go” or “yes, do that”, Brain can use the previous completed exchange as local search terms. This requires learning to be on, a matching provider, session and folder, and a queued reply from the last ten minutes. Brain uses up to 300 characters each from the question and reply. Only matching saved memories go into the hook response. This adds no provider calls and stores no conversation text in the session cache. Without a usable exchange, Brain searches the prompt alone.
 
@@ -127,7 +127,7 @@ For older imports, `brain privacy classify --dry-run` previews changes to unmodi
 
 ### Recall statistics
 
-**Settings → Recall stats** shows how recall is used: prompts checked and how many found a memory, the memories recalled most for prompts, those added at session start, direct lookups, and memories automatic recall can reach but has never used. Preferences load at the start of every session in every folder, so they are listed separately from prompt matches.
+**Settings → Recall stats** shows how recall is used: prompts checked and how many found a memory, the memories recalled most for prompts, those added at session start, direct lookups, and memories automatic recall can reach but has never used. Preferences under `prefs` load at the start of every session in every folder, and project preferences in their own project, so they are listed separately from prompt matches.
 
 Brain keeps counts only: memory IDs, agent names, triggers and dates, never prompts or excerpts. Hooks append events to a small queue in the cache folder, and the window or `brain stats` adds them to the library. `brain stats --days 7 --json` prints the report, which names only Normal memories. `brain stats off` stops counting and deletes the counts. `brain stats reset` clears them.
 
