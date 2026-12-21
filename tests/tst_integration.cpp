@@ -1,4 +1,5 @@
 #include "../cli/integration.h"
+#include "../cli/guidance.h"
 #include "learner.h"
 #include "testsupport.h"
 #include <brain/documents.h>
@@ -24,6 +25,70 @@ class IntegrationTest : public QObject
     }
 
 private slots:
+    void promptIntents()
+    {
+        using guidance::Intent;
+        const QList<QPair<QString, Intent>> cases{
+            {"remember it in the brain", Intent::Save},
+            {"Remember that releases are cut on Fridays.", Intent::Save},
+            {"ok. Please remember we use tabs here", Intent::Save},
+            {"can you remember that?", Intent::Save},
+            {"put this into my brain", Intent::Save},
+            {"guárdalo en el cerebro", Intent::Save},
+            {"recuerda que usamos pnpm", Intent::Save},
+            {"remember to open PRs as drafts", Intent::Save},
+            {"remember how we fixed the login bug?", Intent::Recall},
+            {"do you remember the token format?", Intent::Recall},
+            {"search the brain for the deploy steps", Intent::Recall},
+            {"what do we have in the brain about releases?", Intent::Recall},
+            {"¿recuerdas cómo arreglamos esto?", Intent::Recall},
+            {"recuerda cómo lo arreglamos", Intent::Recall},
+            {"flag an issue urgent priority for this", Intent::Write},
+            {"open a draft PR", Intent::Write},
+            {"create the pull request and link it", Intent::Write},
+            {"gh pr create", Intent::Write},
+            {"crea un issue para esto", Intent::Write},
+            {"add a test to the brain repo", Intent::None},
+            {"fix the brain hook timeout", Intent::None},
+            {"make sure there is no issue with the build", Intent::None},
+            {"there's an issue with the login", Intent::None},
+            {"fix the issue in parser.ts", Intent::None},
+            {"refactor the parser to stream input", Intent::None},
+            {"/compact remember it in the brain", Intent::None},
+        };
+        for (const auto &[prompt, intent] : cases)
+            QVERIFY2(guidance::classify(prompt).intent == intent, qPrintable(prompt));
+        QCOMPARE(guidance::classify("flag an issue urgent priority").noun, QString("issue"));
+        QCOMPARE(guidance::classify("open a pull request").noun, QString("PR"));
+        QVERIFY(guidance::classify("file a ticket").words.contains("issues"));
+    }
+    void agentBrief()
+    {
+        const auto learning = guidance::brief("brain", "project/player", true, 1200);
+        for (const auto &part : {"separate from your built-in memory", "brain search", "brain add",
+                                 "--area project/player", "brain supersede", "inbox", "learns"})
+            QVERIFY2(learning.contains(part), part);
+        QVERIFY(!learning.contains("Run `brain` as"));
+        QVERIFY(guidance::brief("brain", {}, false, 1200).contains("project/NAME"));
+        QVERIFY(guidance::brief("brain", {}, false, 1200).contains("Save lasting decisions"));
+        // A path that is not on PATH is spelled out once.
+        QVERIFY(guidance::brief("'/Apps/My Brain/brain-cli'", {}, true, 1200).contains("Run `brain` as '/Apps/My Brain/brain-cli'."));
+        // Smaller budgets get the compact form, never an overflow.
+        QVERIFY(guidance::brief("brain", "project/player", true, 800).contains("Brain is the user's memory app"));
+        for (int limit : {300, 400, 600, 800}) {
+            const auto text = guidance::brief("brain", "project/player", true, limit);
+            QVERIFY(!text.isEmpty());
+            QVERIFY(text.contains("brain add"));
+            QVERIFY(text.toUtf8().size() + 10 <= limit);
+        }
+        QVERIFY(guidance::brief("brain", {}, true, 100).isEmpty());
+        QCOMPARE(guidance::projectArea("player"), QString("project/player"));
+        QVERIFY(guidance::projectArea({}).isEmpty());
+        const auto save = guidance::cueText(guidance::classify("remember it in the brain"), "brain", "project/player");
+        QVERIFY(save.contains("brain add") && save.contains("--area project/player") && save.contains("not your built-in memory"));
+        QVERIFY(guidance::cueText(guidance::classify("open a PR"), "brain", {}).contains("brain search \"PR\""));
+        QVERIFY(guidance::cueText(guidance::classify("refactor this"), "brain", {}).isEmpty());
+    }
     void sharedSchedulerPlist()
     {
         const auto plist = QString::fromUtf8(schedulerPlist("/Apps/R&D/Brain.app/Contents/MacOS/brain-cli"));

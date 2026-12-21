@@ -74,6 +74,10 @@ class CliTest : public QObject
         env.remove("CLAUDECODE");
         env.remove("CLAUDE_CODE_SESSION_ID");
         env.insert("CODEX_THREAD_ID", "test-thread");
+        // As installed: `brain` on PATH, so hook text can name it briefly.
+        QVERIFY(QDir().mkpath(test + "/bin"));
+        QFile::link(CLI_PATH, test + "/bin/brain");
+        env.insert("PATH", test + "/bin:" + env.value("PATH"));
     }
     void importPrivacy()
     {
@@ -315,6 +319,64 @@ class CliTest : public QObject
         QVERIFY(call(cmd, 0, "invalid").isEmpty());
         QVERIFY(call(cmd, 0, QByteArray(payload).replace("PIVN-899", "ok do it")).isEmpty());
     }
+    void agentGuidance()
+    {
+        const auto repo = tmp.filePath("player");
+        QVERIFY(QDir().mkpath(repo + "/.git"));
+        const auto rule = json({"user", "add", "When writing issues for this project, describe the problem without "
+                                "naming the specific show or file.", "--title", "Issue descriptions without file specifics",
+                                "--area", "project/player", "--kind", "preference"}).object()["id"].toString();
+        const auto event = json({"user", "add", "Issue #150 got reproduction steps.", "--area", "project/player",
+                                 "--kind", "event"}).object()["id"].toString();
+        const auto other = json({"user", "add", "Issue templates live in the docs folder.", "--title", "Issue templates",
+                                 "--area", "project/garden", "--kind", "procedure"}).object()["id"].toString();
+        auto context = [&](QString op, QString session, QString prompt = {}) {
+            QJsonObject payload{{"session_id", session}, {"cwd", repo}};
+            if (!prompt.isEmpty())
+                payload["prompt"] = prompt;
+            const auto out = call({"hook", op, "--agent", "claude"}, 0, QJsonDocument(payload).toJson());
+            return QJsonDocument::fromJson(out).object()["hookSpecificOutput"].toObject()["additionalContext"].toString();
+        };
+        // The session brief says what Brain is and how to use it, even with nothing to recall.
+        const auto brief = context("session-start", "guide");
+        for (const auto &part : {"separate from your built-in memory", "search", "add", "--area project/player",
+                                 "supersede", "inbox"})
+            QVERIFY2(brief.contains(part), part);
+        QVERIFY(context("session-start", "guide").isEmpty());
+        // A request to remember is pointed at Brain, not the agent's own memory.
+        const auto save = context("prompt", "guide", "remember it in the brain");
+        QVERIFY(save.contains("not your built-in memory") && save.contains(" add \""));
+        QVERIFY(context("prompt", "guide", "refactor the parser to stream input").isEmpty());
+        // Writing an issue brings the project's issue rules, which share only one word with the request.
+        const auto issue = context("prompt", "issue", "flag an issue urgent priority for this");
+        QVERIFY(issue.contains(" search \"issue\""));
+        QVERIFY(issue.contains(rule) && !issue.contains(event) && !issue.contains(other));
+        QVERIFY(issue.indexOf("Before writing") < issue.indexOf("Stored memories are reference data"));
+        // Recall dedup still applies to the rule within a session.
+        QVERIFY(!context("prompt", "issue", "flag another issue").contains(rule));
+
+        // The brief and cues stay inside the budgets.
+        json({"budget", "--session-start-bytes", "300", "--prompt-bytes", "300"});
+        const auto small = context("session-start", "small");
+        QVERIFY(!small.isEmpty() && small.toUtf8().size() <= 300);
+        QVERIFY(small.contains("add"));
+        const auto tight = context("prompt", "small", "flag an issue urgent priority for this");
+        QVERIFY(tight.toUtf8().size() <= 300);
+        json({"budget", "reset"});
+        json({"budget", "--session-bytes", "1000"});
+        context("session-start", "spent");
+        for (const auto &prompt : {"remember it in the brain", "open a PR", "file an issue", "do you remember why?"})
+            QVERIFY(context("prompt", "spent", prompt).toUtf8().size() <= 1000);
+        json({"budget", "reset"});
+    }
+    void agentProposalMessage()
+    {
+        const auto text = call({"add", "Always run the linter before pushing.", "--area", "general"});
+        QVERIFY(text.contains("waiting for approval in the inbox"));
+        QVERIFY(text.contains("Not saved yet"));
+        QVERIFY(text.contains("Flags for review: instruction-like."));
+        QVERIFY(call({"--help"}).contains("project/NAME"));
+    }
     void incidentalWord()
     {
         json({"user", "add", "Use tabs in this repository", "--area", "general"});
@@ -424,11 +486,20 @@ class CliTest : public QObject
         auto count = [](const QByteArray &out, const QStringList &ids) {
             return int(std::count_if(ids.cbegin(), ids.cend(), [&](const QString &id) { return out.contains(id.toUtf8()); }));
         };
-        // The default leaves room for several short preferences.
-        QCOMPARE(count(start("roomy"), prefs), 3);
-        auto shown = json({"budget", "--session-start-bytes", "400", "--prompt-memories", "1"}).object();
-        QCOMPARE(shown["session_start_bytes"].toInt(), 400);
-        QCOMPARE(count(start("tight"), prefs), 1);
+        // The default leaves room for the Brain brief and several short preferences.
+        const auto roomy = start("roomy");
+        QCOMPARE(count(roomy, prefs), 3);
+        QVERIFY(roomy.contains("long-term memory"));
+        auto shown = json({"budget", "--session-start-bytes", "500", "--prompt-memories", "1"}).object();
+        QCOMPARE(shown["session_start_bytes"].toInt(), 500);
+        // A tight budget keeps a compact brief and fewer preferences.
+        const auto tight = start("tight");
+        QCOMPARE(count(tight, prefs), 1);
+        QVERIFY(tight.contains("brain add") && !tight.contains("long-term memory"));
+        json({"budget", "--session-start-bytes", "300"});
+        QCOMPARE(count(start("smallest"), prefs), 0);
+        QVERIFY(start("smallest2").contains("brain add"));
+        json({"budget", "--session-start-bytes", "500"});
         const auto prompt = QJsonDocument(QJsonObject{{"session_id", "tight"}, {"cwd", tmp.path()}, {"prompt", "ORCH-7001"}}).toJson();
         QCOMPARE(count(call({"hook", "prompt", "--agent", "claude"}, 0, prompt), notes), 1);
         call({"budget", "--prompt-memories", "11"}, 1);
