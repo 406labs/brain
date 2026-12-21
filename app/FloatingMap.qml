@@ -9,6 +9,7 @@ Window {
     id: pip
     required property var host
     readonly property var live: host.live
+    // The screen corner it sits nearest. Its resize grip faces away from it.
     property string corner: "top-right"
     property int side: 240
     objectName: "floatingMap"
@@ -29,12 +30,12 @@ Window {
     property real yaw: 0
     property real pitch: 0
 
-    function place() {
-        const point = brain.cornerPosition(pip, corner)
-        x = point.x
-        y = point.y
+    function moveTo(point) {
+        const reachable = brain.keepReachable(pip, point.x, point.y)
+        x = reachable.x
+        y = reachable.y
     }
-    function save() { brain.saveFloatingMap(true, corner, side) }
+    function save() { brain.saveFloatingMap(true, side, Qt.point(x, y)) }
     function populate() {
         surface.markCollections(host.library.filter(m => m.fileCount).map(m => m.id))
         surface.populate(clusters, host.activeModel, flat)
@@ -51,9 +52,10 @@ Window {
 
     Component.onCompleted: {
         const saved = brain.floatingMap()
-        corner = saved.corner
         side = saved.size
-        place()
+        // A screen it was left on may be gone, so it comes back within reach.
+        moveTo(saved.position || brain.cornerPosition(pip, saved.corner))
+        corner = brain.nearestCorner(pip)
         visible = true
         brain.floatEverywhere(pip)
     }
@@ -83,11 +85,6 @@ Window {
         NumberAnimation { id: horizontal; target: pip; property: "yaw"; duration: 520; easing.type: Easing.InOutCubic }
         NumberAnimation { id: vertical; target: pip; property: "pitch"; duration: 520; easing.type: Easing.InOutCubic }
     }
-    ParallelAnimation {
-        id: snap
-        NumberAnimation { id: snapX; target: pip; property: "x"; duration: 160; easing.type: Easing.OutCubic }
-        NumberAnimation { id: snapY; target: pip; property: "y"; duration: 160; easing.type: Easing.OutCubic }
-    }
 
     Item {
         id: frame
@@ -107,41 +104,45 @@ Window {
             Component.onCompleted: { pip.populate(); pip.light() }
             onLayoutChanged: Qt.callLater(pip.reveal)
         }
+        // A quick click opens the full map. Holding picks it up instead, so a
+        // press that becomes a drag never opens anything, however slowly it starts.
         MouseArea {
             id: mouse
+            objectName: "floatingDrag"
             anchors.fill: parent
-            cursorShape: moved ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+            pressAndHoldInterval: 350
+            cursorShape: moved || held ? Qt.ClosedHandCursor : Qt.PointingHandCursor
             property point origin
             property point start
             property bool moved: false
-            onPressed: event => {
-                const point = mapToGlobal(event.x, event.y)
-                origin = Qt.point(point.x, point.y)
+            property bool held: false
+            // The cursor, not the event: once the window moves, Qt Quick repeats the
+            // last local position, which no longer matches where the pointer is.
+            onPressed: {
+                origin = brain.cursorPosition()
                 start = Qt.point(pip.x, pip.y)
                 moved = false
-                snap.stop()
+                held = false
             }
-            onPositionChanged: event => {
-                const point = mapToGlobal(event.x, event.y)
+            onPressAndHold: held = true
+            onPositionChanged: {
+                if (!pressed) return
+                const point = brain.cursorPosition()
                 const dx = point.x - origin.x, dy = point.y - origin.y
-                if (Math.abs(dx) + Math.abs(dy) > 4) moved = true
-                if (!moved) return
-                pip.x = start.x + dx
-                pip.y = start.y + dy
+                if (!moved && Math.hypot(dx, dy) < Qt.styleHints.startDragDistance) return
+                moved = true
+                pip.moveTo(Qt.point(start.x + dx, start.y + dy))
             }
             onReleased: {
-                if (!moved) {
-                    pip.host.showMap()
-                    return
+                if (!moved && !held) pip.host.showMap()
+                if (moved) {
+                    pip.corner = brain.nearestCorner(pip)
+                    pip.save()
                 }
                 moved = false
-                pip.corner = brain.nearestCorner(pip)
-                const target = brain.cornerPosition(pip, pip.corner)
-                snapX.to = target.x
-                snapY.to = target.y
-                snap.restart()
-                pip.save()
+                held = false
             }
+            onCanceled: { moved = false; held = false }
         }
         // Only when there is something to say, on a pill that reads on any wallpaper.
         Rectangle {
@@ -214,7 +215,7 @@ Window {
             }
         }
         // Resizes from the corner that faces the middle of the screen, so the
-        // snapped corner stays put.
+        // corner nearest the screen's edge stays put.
         MouseArea {
             id: grip
             objectName: "floatingResize"
@@ -225,12 +226,15 @@ Window {
             cursorShape: (pip.corner === "top-right" || pip.corner === "bottom-left") ? Qt.SizeBDiagCursor : Qt.SizeFDiagCursor
             property point origin
             property point last
+            property point anchor
             property int start
             onPressed: event => {
                 const point = mapToGlobal(event.x, event.y)
                 origin = Qt.point(point.x, point.y)
                 last = mapToItem(null, event.x, event.y)
                 start = pip.side
+                anchor = Qt.point(pip.corner.endsWith("right") ? pip.x + pip.width : pip.x,
+                                  pip.corner.startsWith("bottom") ? pip.y + pip.height : pip.y)
             }
             onPositionChanged: event => {
                 if (!pressed) return
@@ -243,7 +247,8 @@ Window {
                 const outward = Math.max((point.x - origin.x) * (pip.corner.endsWith("right") ? -1 : 1),
                                          (point.y - origin.y) * (pip.corner.startsWith("top") ? 1 : -1))
                 pip.side = Math.max(180, Math.min(420, start + outward))
-                pip.place()
+                pip.x = pip.corner.endsWith("right") ? anchor.x - pip.side : anchor.x
+                pip.y = pip.corner.startsWith("bottom") ? anchor.y - pip.side : anchor.y
             }
             onReleased: pip.save()
             Canvas {

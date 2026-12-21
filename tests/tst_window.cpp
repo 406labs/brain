@@ -1,6 +1,7 @@
 #include "testsupport.h"
 #include "window.h"
 #include <QCryptographicHash>
+#include <QCursor>
 #include <QSignalSpy>
 #include <QScopeGuard>
 #include <QPalette>
@@ -867,14 +868,30 @@ class WindowTest : public QObject
         QCOMPARE(desktop::cornerPosition("bottom-left", QSize(240, 240), screen), QPoint(16, 644));
         QCOMPARE(desktop::cornerPosition("middle", QSize(240, 240), screen), QPoint(1184, 41));
 
+        // Anywhere, even mostly past an edge, while a grab-sized piece stays on a screen.
+        const QSize size(240, 240);
+        const QList<QRect> one{screen};
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(600, 300), size), one), QPoint(600, 300));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(-192, 300), size), one), QPoint(-192, 300));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(1392, 852), size), one), QPoint(1392, 852));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(-5000, 300), size), one), QPoint(-192, 300));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(5000, 5000), size), one), QPoint(1392, 852));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(600, -5000), size), one), QPoint(600, -167));
+        // Across a second screen it moves freely, and a lost one brings it back to the nearest.
+        const QList<QRect> two{screen, QRect(1440, 0, 1920, 1080)};
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(1300, 500), size), two), QPoint(1300, 500));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(3000, 900), size), two), QPoint(3000, 900));
+        QCOMPARE(desktop::keepReachable(QRect(QPoint(9000, 500), size), two), QPoint(3312, 500));
+
         TestStore f;
         Window w;
         QVERIFY(w.open());
         QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", false}, {"corner", "top-right"}, {"size", 240}}));
-        QVERIFY(w.saveFloatingMap(true, "bottom-left", 300));
-        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", true}, {"corner", "bottom-left"}, {"size", 300}}));
-        QVERIFY(w.saveFloatingMap(false, "middle", 9000));
-        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", false}, {"corner", "top-right"}, {"size", 420}}));
+        QVERIFY(w.saveFloatingMap(true, 300, QPointF(-120, 455)));
+        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", true}, {"corner", "top-right"}, {"size", 300}, {"position", QPoint(-120, 455)}}));
+        // Turning it off or on keeps where it was left.
+        QVERIFY(w.saveFloatingMap(false, 9000));
+        QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", false}, {"corner", "top-right"}, {"size", 420}, {"position", QPoint(-120, 455)}}));
     }
     void floatingMap()
     {
@@ -976,32 +993,70 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(mainMap, "switchView", Q_ARG(QVariant, QVariant(false))));
         QTRY_VERIFY(!pip->property("flat").toBool());
 
-        // Dragging snaps to the nearest corner and remembers it.
-        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
-        QTest::mouseMove(pip, QPoint(-280, 420));
-        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, QPoint(-280, 420));
-        QCOMPARE(pip->property("corner").toString(), "bottom-left");
-        QTRY_COMPARE(pip->position(), desktop::cornerPosition("bottom-left", pip->size(), available()));
-        QCOMPARE(w.floatingMap()["corner"].toString(), "bottom-left");
-
-        // The grip faces the middle of the screen and keeps the snapped corner in place.
-        auto grip = pip->findChild<QQuickItem *>("floatingResize");
-        QVERIFY(grip);
-        const auto handle = grip->mapToScene(grip->boundingRect().center()).toPoint();
-        QTest::mouseMove(pip, handle);
-        QTRY_VERIFY(grip->isVisible());
-        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, handle);
-        QTest::mouseMove(pip, handle + QPoint(60, -60));
-        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, handle + QPoint(60, -60));
-        QCOMPARE(pip->width(), 300);
-        QCOMPARE(pip->position(), desktop::cornerPosition("bottom-left", QSize(300, 300), available()));
-        QCOMPARE(w.floatingMap()["size"].toInt(), 300);
-
-        // Brain keeps running with the main window closed. A click brings the full map back.
+        // Brain keeps running with the main window closed.
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
         root->close();
         QTRY_VERIFY(!root->isVisible());
         QVERIFY(pip->isVisible());
+
+        // Holding picks it up: letting go without moving opens nothing.
+        auto drag = pip->findChild<QQuickItem *>("floatingDrag");
+        QVERIFY(drag);
+        // The drag follows the real cursor, which the offscreen platform only moves when told.
+        const auto pointer = [&](QPoint local) { QCursor::setPos(pip->mapToGlobal(local)); };
+        pointer(QPoint(120, 120));
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+        QTRY_VERIFY(drag->property("held").toBool());
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+        QTest::qWait(50);
+        QVERIFY(!root->isVisible());
+
+        // It stays where it is dropped, opens nothing, and remembers the spot.
+        const auto start = pip->position();
+        pointer(QPoint(120, 120));
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+        pointer(QPoint(120 - 300, 120 + 200));
+        QTest::mouseMove(pip, QPoint(120 - 300, 120 + 200));
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120 - 300, 120 + 200));
+        QCOMPARE(pip->position(), start + QPoint(-300, 200));
+        QCOMPARE(pip->property("corner").toString(), desktop::nearestCorner(pip->geometry(), available()));
+        QCOMPARE(w.floatingMap()["position"].toPoint(), pip->position());
+        QTest::qWait(50);
+        QVERIFY(!root->isVisible());
+
+        // Mostly past the left edge is fine, as long as some of it stays on screen to grab.
+        pointer(QPoint(120, 120));
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+        pointer(QPoint(120 - 5000, 120));
+        QTest::mouseMove(pip, QPoint(120 - 5000, 120));
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120 - 5000, 120));
+        QCOMPARE(pip->x(), available().left() + 48 - pip->width());
+        QCOMPARE(pip->y(), start.y() + 200);
+        const auto nearest = pip->property("corner").toString();
+        QVERIFY(nearest.endsWith("left"));
+        QCOMPARE(w.floatingMap()["position"].toPoint(), pip->position());
+
+        // The grip faces the middle of the screen and keeps the outer corner in place.
+        auto grip = pip->findChild<QQuickItem *>("floatingResize");
+        QVERIFY(grip);
+        const bool top = nearest.startsWith("top");
+        const auto outer = [&] { return top ? pip->geometry().topLeft() : pip->geometry().bottomLeft(); };
+        const auto kept = outer();
+        const auto handle = grip->mapToScene(grip->boundingRect().center()).toPoint();
+        QVERIFY(QRect(QPoint(pip->width() / 2, top ? pip->height() / 2 : 0), pip->size() / 2).contains(handle));
+        const auto outward = handle + QPoint(60, top ? 60 : -60);
+        QTest::mouseMove(pip, handle);
+        QTRY_VERIFY(grip->isVisible());
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, handle);
+        QTest::mouseMove(pip, outward);
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, outward);
+        QCOMPARE(pip->width(), 300);
+        QCOMPARE(outer(), kept);
+        QCOMPARE(w.floatingMap()["size"].toInt(), 300);
+        QCOMPARE(w.floatingMap()["position"].toPoint(), pip->position());
+        const auto dropped = pip->position();
+
+        // A quick click brings the full map back.
         QTest::mouseClick(pip, Qt::LeftButton, Qt::NoModifier, QPoint(150, 150));
         QTRY_VERIFY(root->isVisible());
         QCOMPARE(root->property("page").toInt(), 0);
@@ -1018,6 +1073,17 @@ class WindowTest : public QObject
         QCOMPARE(w.floatingMap()["size"].toInt(), 300);
         QVERIFY(QGuiApplication::quitOnLastWindowClosed());
         QVERIFY(root->isVisible());
+
+        // Opened again, it comes back where it was left.
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, toggle->mapToScene(toggle->boundingRect().center()).toPoint());
+        QTRY_VERIFY(root->property("floatingMap").value<QObject *>());
+        pip = qobject_cast<QQuickWindow *>(root->property("floatingMap").value<QObject *>());
+        QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
+        QCOMPARE(pip->position(), dropped);
+        QCOMPARE(pip->width(), 300);
+        QCOMPARE(pip->property("corner").toString(), nearest);
+        QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(false))));
+        QTRY_VERIFY(!root->property("floatingMap").value<QObject *>());
     }
     void maintenanceFromDetail()
     {
