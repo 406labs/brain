@@ -24,6 +24,15 @@ class IntegrationTest : public QObject
     }
 
 private slots:
+    void sharedSchedulerPlist()
+    {
+        const auto plist = QString::fromUtf8(schedulerPlist("/Apps/R&D/Brain.app/Contents/MacOS/brain-cli"));
+        QVERIFY(plist.contains("<key>Label</key><string>local.brain.learning</string>"));
+        QVERIFY(plist.contains("<string>/Apps/R&amp;D/Brain.app/Contents/MacOS/brain-cli</string>"
+                               "<string>learning</string><string>run</string><string>--all</string></array>"));
+        QVERIFY(!plist.contains("--agent"));
+        QVERIFY(!legacySchedulers.contains(learningScheduler));
+    }
     void schedulerRecovery()
     {
         TestEnv env;

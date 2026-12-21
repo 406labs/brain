@@ -174,7 +174,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-The provider registry in `core/src/provider.cpp` defines identifiers, hook and session metadata, import formats, usage meters, settings keys and scheduler labels. Adding a provider that uses a new CLI protocol also requires a runtime adapter. The learning tables accept new provider IDs without a schema change.
+The provider registry in `core/src/provider.cpp` defines identifiers, hook and session metadata, import formats, usage meters, settings keys and lock files. One launchd job, `local.brain.learning`, runs `brain learning run --all`, which starts a learning run for each agent with learning on. Adding a provider that uses a new CLI protocol also requires a runtime adapter. The learning tables accept new provider IDs without a schema change.
 
 The macOS development bundle at `build/app/Brain.app` uses the installed Qt libraries. The standalone CLI is `build/cli/brain`. Keep the helper beside it. Use the same executable location for install and uninstall. Set both `BRAIN_DATA_DIR` and `BRAIN_CACHE_DIR` to isolate a profile. Override `CODEX_HOME` and `CLAUDE_CONFIG_DIR` before testing integrations.
 

@@ -50,6 +50,13 @@ class CliTest : public QObject
         QCOMPARE(f.write(data), data.size());
     }
   private slots:
+    void learningRunAll()
+    {
+        // With no agent learning, the shared job starts no runs.
+        QVERIFY(json({"learning", "run", "--all"}).object().isEmpty());
+        call({"learning", "run", "--all", "--agent", "claude"}, 2);
+        call({"learning", "status", "--all"}, 2);
+    }
     void init()
     {
         QVERIFY(tmp.isValid());
@@ -439,7 +446,7 @@ class CliTest : public QObject
             if (agent == "claude") {
                 auto plan = json({"learning", "enable", "--agent", "claude", "--dry-run"}).object();
                 QCOMPARE(plan["add"].toObject().keys(), QStringList{"Stop"});
-                QVERIFY(plan["scheduler"].toString().contains("local.brain.learning.claude"));
+                QVERIFY(plan["scheduler"].toString().startsWith("local.brain.learning "));
                 QVERIFY(!json({"learning","status","--agent","claude"}).object()["enabled"].toBool());
                 QVERIFY(f.open(QIODevice::ReadOnly));
                 QVERIFY(!f.readAll().contains("Stop"));

@@ -8,7 +8,10 @@
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QProcess>
 #include <QTextStream>
+#include <memory>
+#include <vector>
 #include <brain/backup.h>
 #include <brain/exporter.h>
 #include <brain/imports.h>
@@ -52,7 +55,7 @@ const QMap<QString, QString> usage{
                "BATCH (--dry-run | --preview ID)"},
     {"install", "--agent " + choices + " [--dry-run]"},
     {"uninstall", "--agent " + choices + " [--dry-run]"},
-    {"learning", "[--agent " + choices + "] status|enable|pause|resume|disable|run|check|auto|routine|review|auto-on|recall-on|recall-off "
+    {"learning", "[--agent " + choices + "] status|enable|pause|resume|disable|run [--all]|check|auto|routine|review|auto-on|recall-on|recall-off "
                  "[--dry-run] | limits [--weekly-runs N|off] [--daily "
                  "N|off] [--weekly PERCENT|off] [--reserve PERCENT|off]"},
     {"notifications", "status|on|off|previews-on|previews-off (previews show suggestion text)"},
@@ -380,7 +383,9 @@ QJsonValue run(QString cmd, Args &a)
         require(spec != nullptr);
         a.allow(op == "limits"   ? QStringList{"agent", "daily", "weekly", "reserve", "weekly-runs"}
                 : op == "enable" ? QStringList{"dry-run", "agent"}
+                : op == "run"    ? QStringList{"all", "agent"}
                                  : QStringList{"agent"});
+        require(!a.has("all") || !a.has("agent"));
         Learning learning(db, agent);
         if (op == "limits") {
             Object changes;
@@ -399,7 +404,7 @@ QJsonValue run(QString cmd, Args &a)
         } else if (op == "enable") {
             auto plan = take(configureHooks(agent, true, true, true));
             if (a.has("dry-run")) {
-                plan["scheduler"] = spec->schedulerLabel + " runs every minute at login";
+                plan["scheduler"] = learningScheduler + " runs every minute at login for each agent with learning on";
                 plan["notice"] = "After 10 idle minutes, send short prompt and reply excerpts to " +
                                  spec->name + " using your allowance.";
                 return plan;
@@ -414,13 +419,41 @@ QJsonValue run(QString cmd, Args &a)
                                "auto-on", "recall-on", "recall-off"}.contains(op)) {
             check(learning.configure(op));
             if (op == "disable")
-                check(scheduleLearning(false, agent));
+                check(scheduleLearning(false, agent, {}, [&] {
+                    for (const auto &p : providers())
+                        if (Learning(db, p.id).scheduled())
+                            return true;
+                    return false;
+                }));
         } else if (op == "check") {
             auto quota = extractorFor(*spec).quota();
             if (!spec->percentages())
                 return Object{{"signed_in", !quota.blocked}};
             return Object{
                 {"weekly_available", quota.used >= 0 && quota.reset > QDateTime::currentSecsSinceEpoch()}};
+        } else if (op == "run" && a.has("all")) {
+            // One child per agent, so a slow provider call doesn't delay the others.
+            std::vector<std::unique_ptr<QProcess>> runs;
+            for (const auto &p : providers()) {
+                if (!Learning(db, p.id).enabled())
+                    continue;
+                auto &run = runs.emplace_back(std::make_unique<QProcess>());
+                run->setProcessChannelMode(QProcess::ForwardedChannels);
+                run->setObjectName(p.id);
+                run->start(QCoreApplication::applicationFilePath(), {"learning", "run", "--agent", p.id});
+            }
+            QStringList failed;
+            for (auto &run : runs) {
+                if (!run->waitForFinished(10 * 60 * 1000)) {
+                    run->kill();
+                    run->waitForFinished(2000);
+                }
+                if (run->exitStatus() != QProcess::NormalExit || run->exitCode() != 0)
+                    failed << run->objectName();
+            }
+            if (!failed.isEmpty())
+                throw Outcome::error("Learning failed for " + failed.join(", "));
+            return Object{};
         } else if (op == "run") {
             auto now = QDateTime::currentSecsSinceEpoch();
             const auto saved = learning.status(now)["saved"].toInt();

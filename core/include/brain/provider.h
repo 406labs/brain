@@ -13,7 +13,7 @@ struct Provider {
     UsageMeter meter;
     Protocol protocol;
     QString homeEnv, configFile, sessionEnv, markerEnv, turnField;
-    QString settingPrefix, schedulerLabel, lockSuffix, setupHint, trustHint;
+    QString settingPrefix, lockSuffix, setupHint, trustHint;
     bool installStop, checkSubscription, canRefine;
     QString home() const;
     bool percentages() const { return meter == UsageMeter::WeeklyPercentage; }
@@ -24,4 +24,8 @@ const Provider *providerFor(const QString &id);
 QStringList providerIds();
 QString detectedAgent();
 inline const QString defaultAgent = QStringLiteral("codex");
+// One launchd job runs learning for every agent, so Login Items shows one entry.
+// It keeps the label the Codex job had; older builds also installed the legacy ones.
+inline const QString learningScheduler = QStringLiteral("local.brain.learning");
+inline const QStringList legacySchedulers{QStringLiteral("local.brain.learning.claude")};
 } // namespace brain

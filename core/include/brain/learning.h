@@ -41,6 +41,8 @@ class Learning
     // Per-agent choice. Global pause takes precedence without changing it.
     bool recallConfigured();
     bool enabled();
+    // On or paused: this agent still needs the learning scheduler.
+    bool scheduled();
     // A positive value enables that limit. Zero switches it off and preserves its last value.
     Outcome setLimits(const QJsonObject &changes);
     static bool internalPrompt(const QString &text);
