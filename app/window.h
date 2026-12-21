@@ -6,6 +6,7 @@
 #include "recall.h"
 #include "notifier.h"
 #include <QClipboard>
+#include <QCursor>
 #include <QDateTime>
 #include <QDir>
 #include <QGuiApplication>
@@ -183,16 +184,31 @@ class Window : public QObject
             const auto value = store.setting(key, fallback);
             return value ? *value : fallback;
         };
+        // Where it was dropped. Until it has been moved, or from an older version
+        // that only kept a corner, it starts in that corner.
         const auto corner = read("floating_map_corner", "top-right");
-        return {{"enabled", read("floating_map", "off") == "on"},
-                {"corner", desktop::corners().contains(corner) ? corner : QString("top-right")},
-                {"size", qBound(floatingMin, read("floating_map_size", "240").toInt(), floatingMax)}};
+        QVariantMap map{{"enabled", read("floating_map", "off") == "on"},
+                        {"corner", desktop::corners().contains(corner) ? corner : QString("top-right")},
+                        {"size", qBound(floatingMin, read("floating_map_size", "240").toInt(), floatingMax)}};
+        const auto position = read("floating_map_position", "").split(',');
+        bool x = false, y = false;
+        if (position.size() == 2) {
+            const QPoint point(position[0].toInt(&x), position[1].toInt(&y));
+            if (x && y)
+                map.insert("position", point);
+        }
+        return map;
     }
-    Q_INVOKABLE bool saveFloatingMap(bool enabled, const QString &corner, int size)
+    // Leaves the saved position alone when none is given.
+    Q_INVOKABLE bool saveFloatingMap(bool enabled, int size, const QVariant &position = {})
     {
-        for (const auto &[key, value] : {std::pair{"floating_map", QString(enabled ? "on" : "off")},
-                                         std::pair{"floating_map_corner", desktop::corners().contains(corner) ? corner : QString("top-right")},
-                                         std::pair{"floating_map_size", QString::number(qBound(floatingMin, size, floatingMax))}}) {
+        QList<std::pair<QString, QString>> values{{"floating_map", enabled ? "on" : "off"},
+                                                  {"floating_map_size", QString::number(qBound(floatingMin, size, floatingMax))}};
+        if (position.canConvert<QPointF>()) {
+            const auto point = position.toPointF().toPoint();
+            values.append({"floating_map_position", QString("%1,%2").arg(point.x()).arg(point.y())});
+        }
+        for (const auto &[key, value] : values) {
             const auto saved = store.setSetting(key, value);
             if (!saved) {
                 fail(saved.message());
@@ -212,6 +228,14 @@ class Window : public QObject
     Q_INVOKABLE QPoint cornerPosition(QQuickWindow *window, const QString &corner) const
     {
         return desktop::cornerPosition(corner, window->size(), availableFor(window));
+    }
+    Q_INVOKABLE QPoint cursorPosition() const { return QCursor::pos(); }
+    Q_INVOKABLE QPoint keepReachable(QQuickWindow *window, int x, int y) const
+    {
+        QList<QRect> screens;
+        for (auto screen : QGuiApplication::screens())
+            screens << screen->availableGeometry();
+        return desktop::keepReachable(QRect(QPoint(x, y), window->size()), screens);
     }
     Q_INVOKABLE int visualLineStart(QQuickTextDocument *editor, int position) const
     {

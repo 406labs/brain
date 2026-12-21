@@ -1,5 +1,7 @@
 #pragma once
+#include <QList>
 #include <QRect>
+#include <algorithm>
 #include <QString>
 #include <QStringList>
 
@@ -29,6 +31,30 @@ inline QPoint cornerPosition(QString corner, const QSize &size, const QRect &ava
     const int x = corner.endsWith("right") ? available.right() + 1 - margin - size.width() : available.left() + margin;
     const int y = corner.startsWith("bottom") ? available.bottom() + 1 - margin - size.height() : available.top() + margin;
     return {x, y};
+}
+
+// Where a window may sit: anywhere, even mostly off screen, as long as a
+// grab-sized piece stays on some screen so it can be dragged back.
+inline QPoint keepReachable(const QRect &window, const QList<QRect> &screens, int grab = 48)
+{
+    if (screens.isEmpty())
+        return window.topLeft();
+    const int w = qMin(grab, window.width()), h = qMin(grab, window.height());
+    for (const auto &screen : screens) {
+        const auto shared = window.intersected(screen);
+        if (shared.width() >= w && shared.height() >= h)
+            return window.topLeft();
+    }
+    const auto centre = window.center();
+    auto distance = [&](const QRect &screen) {
+        const int dx = qMax(qMax(screen.left() - centre.x(), 0), centre.x() - screen.right());
+        const int dy = qMax(qMax(screen.top() - centre.y(), 0), centre.y() - screen.bottom());
+        return qint64(dx) * dx + qint64(dy) * dy;
+    };
+    const auto nearest = *std::min_element(screens.begin(), screens.end(),
+                                           [&](const QRect &a, const QRect &b) { return distance(a) < distance(b); });
+    return {qBound(nearest.left() + w - window.width(), window.x(), nearest.right() + 1 - w),
+            qBound(nearest.top() + h - window.height(), window.y(), nearest.bottom() + 1 - h)};
 }
 
 #ifdef Q_OS_MACOS

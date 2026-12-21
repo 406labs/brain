@@ -55,7 +55,7 @@ ApplicationWindow {
     readonly property bool mapFlat: memoryMap.flat
     function setFloating(on) {
         const place = brain.floatingMap()
-        if (!brain.saveFloatingMap(on, place.corner, place.size)) return
+        if (!brain.saveFloatingMap(on, place.size)) return
         floating = on
         // Closing the floating map while this window is hidden closes Brain, as closing its last window would.
         if (!on && !visible) Qt.quit()
