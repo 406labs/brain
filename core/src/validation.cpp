@@ -1,4 +1,6 @@
 #include "validation_p.h"
+#include "searchterms_p.h"
+#include <QRegularExpression>
 
 #include "brain/area.h"
 #include "brain/clock.h"
@@ -98,6 +100,24 @@ QString deriveTitle(const QString &body)
     if (space >= cut.size() - 20 && space > 0)
         cut.truncate(space);
     return cut.trimmed() + QChar(0x2026);
+}
+
+QString agentHeading(const QString &derived)
+{
+    if (!derived.endsWith(QChar(0x2026))) return derived;
+
+    // Use an intact opening clause if the first line was cut mid-sentence.
+    static const QRegularExpression boundary(
+        R"([,;:.]\s|\s(?:that|so that|because|which|para que|porque)\s)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression lead(R"(^(?:when(?=\s+\w+ing\b)|for the|para el|para la)\s+)",
+                                         QRegularExpression::CaseInsensitiveOption);
+    const auto end = derived.indexOf(boundary);
+    if (end < 0) return derived;
+    auto subject = derived.left(end).trimmed().remove(lead);
+    if (detail::significantTerms(subject).size() < 2) return derived;
+    subject[0] = subject.at(0).toUpper();
+    return subject;
 }
 
 QString cleanBody(const QString &raw)

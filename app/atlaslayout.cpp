@@ -18,8 +18,10 @@ struct Attraction {
 };
 }
 
-int arrangeByMeaning(QList<MapPin> &pins, const QHash<QString, std::vector<float>> &vectors)
+int arrangeByMeaning(QList<MapPin> &pins, const QHash<QString, std::vector<float>> &vectors,
+                     QHash<QString, QStringList> *neighbors)
 {
+    if (neighbors) neighbors->clear();
     const int n = pins.size();
     QList<QList<Neighbor>> nearest(n);
     QList<int> indexed;
@@ -48,6 +50,13 @@ int arrangeByMeaning(QList<MapPin> &pins, const QHash<QString, std::vector<float
         // for one model doesn't pull all the memories together.
         const auto &row = nearest.at(i);
         const float baseline = row[row.size()/2].similarity;
+        if (neighbors) {
+            auto &top = (*neighbors)[pins[i].id];
+            for (const auto &candidate : row.mid(0,4)) {
+                if (candidate.similarity <= 0 || (row.size() > 4 && candidate.similarity <= baseline)) break;
+                top << pins[candidate.index].id;
+            }
+        }
         for (int k = 0; k < std::min<int>(10, row.size()); ++k) {
             const auto [j, similarity] = row[k];
             const float strength = similarity - baseline;
@@ -92,8 +101,7 @@ int arrangeByMeaning(QList<MapPin> &pins, const QHash<QString, std::vector<float
         if (!moved) break;
     }
 
-    // Keep a sparse forest of short, high-similarity connections. Topic
-    // colors remain independent of these links, including across projects.
+    // These springs keep related pins close in 2D even without enough evidence for a line.
     for (auto &pin : pins) pin.parent = -1;
     for (int i : indexed) {
         const auto &row = nearest.at(i);

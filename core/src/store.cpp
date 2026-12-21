@@ -413,7 +413,7 @@ public:
 
     // ---- changes, all called inside a transaction with normalised fields
 
-    static Result<QString> titleFor(const MemoryFields &fields)
+    static Result<QString> titleFor(const MemoryFields &fields, bool agent = false)
     {
         if (fields.title)
             return *fields.title;
@@ -422,7 +422,7 @@ public:
             title = fields.body.value_or(QString()).simplified().left(limits::DerivedTitleMax);
         if (title.isEmpty())
             return invalid(QStringLiteral("the text is empty"));
-        return title;
+        return agent ? validation::agentHeading(title) : title;
     }
 
     // What `current` would look like with the patch applied. Changes nothing in the database.
@@ -968,7 +968,7 @@ Result<Proposal> Store::propose(const ProposalRequest &request, const Actor &by)
 
     switch (action) {
     case ProposalAction::Add: {
-        const Result<QString> title = Private::titleFor(fields);
+        const Result<QString> title = Private::titleFor(fields, by.kind == ActorKind::Agent);
         if (!title)
             return title.outcome();
         fields.title = *title;
@@ -1008,7 +1008,7 @@ Result<Proposal> Store::propose(const ProposalRequest &request, const Actor &by)
         break;
     }
     case ProposalAction::Supersede: {
-        const Result<QString> title = Private::titleFor(fields);
+        const Result<QString> title = Private::titleFor(fields, by.kind == ActorKind::Agent);
         if (!title)
             return title.outcome();
         fields.title = *title;

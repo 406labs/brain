@@ -111,8 +111,8 @@ QString brief(const QString &command, const QString &area, bool learning, int li
     full += QStringLiteral("\n- Before writing an issue, PR or commit, or relying on project conventions: brain search "
                            "\"TOPIC\". brain get ID shows a full note.") +
             QStringLiteral("\n- When the user says remember, save or \"the brain\": brain add \"TEXT\" --area ") + areaHint +
-            QStringLiteral(" --kind preference|fact|decision|procedure. Never your own memory files for this. Replace a "
-                           "note: brain supersede ID \"TEXT\".") +
+            QStringLiteral(" --title \"Short title\" --kind preference|fact|decision|procedure. Never your own memory files for this. Replace a "
+                           "note: brain supersede ID \"TEXT\" --title \"Short title\".") +
             QStringLiteral("\n- Saves wait in Brain's inbox until the user approves them. Say so.") +
             (learning ? QStringLiteral("\n- Brain also learns from sessions in the background, so don't offer to save "
                                        "notes unasked.")
@@ -123,7 +123,7 @@ QString brief(const QString &command, const QString &area, bool learning, int li
         return full;
     QString compact = QStringLiteral("Brain is the user's memory app, separate from your built-in memory: brain search "
                                      "\"TOPIC\" before issues, PRs or project conventions; brain add \"TEXT\" --area "
-                                     "AREA when they ask you to remember something. See brain --help.");
+                                     "AREA --title \"Short title\" when asked to remember. See brain --help.");
     if (command != QLatin1String("brain"))
         compact += " Run `brain` as " + command + ".";
     return compact.toUtf8().size() + 10 <= limit ? compact : QString();
@@ -164,8 +164,8 @@ QString cueText(const Cue &cue, const QString &command, const QString &area)
     case Intent::Save:
         return "The user means Brain, their memory app, not your built-in memory. Save it with " + command +
                " add \"TEXT\" --area " + (area.isEmpty() ? QStringLiteral("prefs|general|project/NAME") : area) +
-               " --kind preference|fact|decision|procedure, or replace a note with " + command +
-               " supersede ID \"TEXT\". It waits in Brain's inbox for their approval.";
+               " --title \"Short title\" --kind preference|fact|decision|procedure, or replace a note with " + command +
+               " supersede ID \"TEXT\" --title \"Short title\". It waits in Brain's inbox for their approval.";
     case Intent::Recall:
         return "The user may mean something stored in Brain, their memory app. Check with " + command +
                " search \"TOPIC\" before answering.";

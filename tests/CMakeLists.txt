@@ -17,6 +17,7 @@ function(brain_add_test name)
 endfunction()
 
 brain_add_test(tst_foundation)
+brain_add_test(tst_maplinks)
 brain_add_test(tst_secretfilter)
 brain_add_test(tst_store)
 brain_add_test(tst_proposals)

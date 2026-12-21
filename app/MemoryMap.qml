@@ -27,6 +27,25 @@ Rectangle {
         if (firstMatch) settle.restart()
     }
     property string hoverId: ""
+    property var hoverEdge: ({})
+    onHoverEdgeChanged: if (surface) surface.highlightEdge(hoverEdge.a || "", hoverEdge.b || "")
+    function inspect(x, y) {
+        hoverId = turn.running ? "" : surface.hit(x,y)
+        hoverEdge = hoverId || turn.running ? ({}) : surface.edgeAt(x,y)
+    }
+    function pinName(note, neighbor) {
+        if (!note) return ""
+        if (collection) return neighbor ? note.title : note.path
+        if (neighbor && note.sensitivity !== "normal")
+            return note.fileCount ? "Protected collection" : "Protected memory"
+        const title = note.fileCount && note.sensitivity === "sealed" && host.hideSealedFolders
+            ? "Sealed collection" : note.title
+        return title + (note.fileCount ? " · " + note.fileCount + (note.fileCount === 1 ? " file" : " files") : "")
+    }
+    function reason(link, a, b) {
+        if (link.reason) return link.reason
+        return a.folder && a.folder === b.folder ? "Same folder" : "Shared filename or document terms"
+    }
     // Document maps never show agent access.
     readonly property var liveIds: collection ? [] : host.live.ids
     function onAccess() {
@@ -86,6 +105,7 @@ Rectangle {
         else surface.orient(yaw,pitch,zoom)
     }
     function populate() {
+        hoverEdge = ({})
         const names = {}
         // The clusters binding can update before the items binding on a library refresh.
         const rows = collection ? collection.entries : host.library
@@ -118,6 +138,7 @@ Rectangle {
         horizontal.to = aim.x
         vertical.to = aim.y
         hoverId = ""
+        hoverEdge = ({})
         turn.start()
     }
     ParallelAnimation {
@@ -135,7 +156,7 @@ Rectangle {
         interval: 350
         onTriggered: if (!map.liveIds.length) map.reveal(map.firstMatch)
     }
-    onVisibleChanged: if (!visible) { hoverId = ""; turn.stop(); settle.stop(); topicPicker.close() }
+    onVisibleChanged: if (!visible) { hoverId = ""; hoverEdge = ({}); turn.stop(); settle.stop(); topicPicker.close() }
     onOverflowChanged: if (!overflow && topicPicker) topicPicker.close()
     onClustersChanged: if (surface) populate()
     onLightsChanged: highlight()
@@ -207,8 +228,9 @@ Rectangle {
                     return surface.semanticCount ? summary + " · Placed by meaning" : summary
                 }
                 if (!host.library.length) return "Your memories will appear here"
-                if (!surface.semanticCount) return "Grouped by topic"
-                return surface.semanticCount < surface.pinCount ? "By meaning and topic" : "By meaning · Color shows topic"
+                const placement = !surface.semanticCount ? "Grouped by topic" :
+                    surface.semanticCount < surface.pinCount ? "By meaning and topic" : "By meaning · Color shows topic"
+                return placement + (surface.connectionCount && map.width > 610 ? " · Hover a line to see why" : "")
             }
         }
     }
@@ -275,10 +297,12 @@ Rectangle {
         Accessible.name: map.collection ? "Map of files in this collection" :
                          (map.flat ? "2D" : "3D") + " map of saved memories. Choose Browse or search to open the list."
         Component.onCompleted: { map.populate(); map.highlight() }
-        onWidthChanged: if (map.flat) map.hoverId = ""
-        onHeightChanged: if (map.flat) map.hoverId = ""
+        onWidthChanged: { map.hoverEdge = ({}); if (map.flat) map.hoverId = "" }
+        onHeightChanged: { map.hoverEdge = ({}); if (map.flat) map.hoverId = "" }
         onLayoutChanged: {
-            if (map.flat) map.hoverId = ""
+            map.hoverEdge = ({})
+            if (map.flat && semanticCount) map.hoverId = ""
+            tip.refresh()
             if (!semanticCount) return
             if (map.liveIds.length) map.reveal(map.liveIds[0])
             else if (map.firstMatch) settle.restart()
@@ -294,6 +318,7 @@ Rectangle {
             property bool moved: false
             onPressed: event => {
                 map.takeControl()
+                map.hoverEdge = ({})
                 origin = Qt.point(event.x,event.y)
                 azimuth = map.flat ? map.pan.x : map.yaw
                 elevation = map.flat ? map.pan.y : map.pitch
@@ -302,7 +327,7 @@ Rectangle {
             }
             onPositionChanged: event => {
                 if (!pressed) {
-                    map.hoverId = turn.running ? "" : surface.hit(event.x,event.y)
+                    map.inspect(event.x,event.y)
                     return
                 }
                 const dx = event.x-origin.x, dy = event.y-origin.y
@@ -314,7 +339,7 @@ Rectangle {
                     map.pitch = Math.max(-2.05,Math.min(1.09,elevation+dy*.009))
                 }
             }
-            onExited: map.hoverId = ""
+            onExited: { map.hoverId = ""; map.hoverEdge = ({}) }
             onReleased: event => {
                 if (moved) return
                 let key = surface.hit(event.x,event.y)
@@ -327,34 +352,62 @@ Rectangle {
             }
             onWheel: event => {
                 map.adjust(event.angleDelta.y/900, event.x, event.y)
-                if (map.flat) map.hoverId = surface.hit(event.x,event.y)
+                map.inspect(event.x,event.y)
             }
         }
         Rectangle {
+            id: tip
             readonly property var note: map.items.find(n => n.id===map.hoverId)
+            readonly property var first: map.hoverEdge.a && map.items.find(n => n.id===map.hoverEdge.a)
+            readonly property var second: map.hoverEdge.b && map.items.find(n => n.id===map.hoverEdge.b)
+            property var links: []
+            function refresh() { links = note && !map.collection ? surface.connections(note.id) : [] }
+            onNoteChanged: refresh()
+            readonly property string explanation: {
+                if (first && second) return map.reason(map.hoverEdge,first,second)
+                if (!note) return ""
+                return links.map(link => {
+                    const other = map.items.find(n => n.id===link.id)
+                    if (!other) return ""
+                    const name = map.pinName(other,true)
+                    return (name.length > 35 ? name.slice(0,34) + "…" : name) + "  —  " + link.reason
+                }).join("\n")
+            }
             readonly property string topicTitle: map.hoverId.startsWith("group:") ? map.hoverId.slice(6) : ""
             objectName: "mapTooltip"
-            visible: (!!note || !!topicTitle) && map.visible
+            visible: (!!note || !!topicTitle || !!(first && second)) && map.visible
             color: host.ink
             radius: 7
             readonly property point flatTip: map.flat && note ? surface.tooltipPosition(map.hoverId,width,height) : Qt.point(0,0)
             x: map.flat && note ? flatTip.x : Math.max(6,Math.min(surface.width-width-6,mouse.mouseX-width/2))
             readonly property real clearance: topicTitle ? 64 : 15
-            y: map.flat && note ? flatTip.y : mouse.mouseY < surface.topInset+height+clearance ? mouse.mouseY+clearance : mouse.mouseY-height-clearance
-            width: Math.min(390, surface.width-12, hoverTitle.implicitWidth+24)
-            height: Math.max(34, hoverTitle.contentHeight+16)
+            y: map.flat && note ? flatTip.y : Math.max(6, Math.min(surface.height-height-6,
+                mouse.mouseY < surface.topInset+height+clearance ? mouse.mouseY+clearance : mouse.mouseY-height-clearance))
+            width: Math.min(390, surface.width-12, Math.max(hoverTitle.implicitWidth,details.implicitWidth)+24)
+            height: Math.max(34, hoverTitle.contentHeight+16+(explanation ? details.contentHeight+6 : 0))
             Label {
                 id: hoverTitle
                 objectName: "mapTooltipText"
-                anchors.centerIn: parent
+                x: 12; y: 8
                 width: parent.width-24
-                text: parent.topicTitle || parent.note?.path ||
-                      (parent.note?.fileCount && parent.note.sensitivity === "sealed" && host.hideSealedFolders
-                       ? "Sealed collection" : parent.note?.title || "") +
-                      (parent.note?.fileCount ? " · " + parent.note.fileCount + (parent.note.fileCount === 1 ? " file" : " files") : "")
+                text: tip.topicTitle || (tip.first && tip.second
+                      ? map.pinName(tip.first,true) + "  ↔  " + map.pinName(tip.second,true)
+                      : map.pinName(tip.note,false))
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
                 color: host.paper; font.pixelSize: 13
+                font.weight: tip.explanation ? Font.DemiBold : Font.Normal
+            }
+            Label {
+                id: details
+                objectName: "mapConnectionReason"
+                x: 12; y: hoverTitle.y + hoverTitle.contentHeight + 6
+                width: parent.width-24
+                text: tip.explanation
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: host.paper; opacity: .88; font.pixelSize: 12
+                lineHeight: 1.18
             }
         }
     }

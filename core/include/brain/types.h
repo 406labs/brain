@@ -101,6 +101,9 @@ struct Memory
     QString updatedAt;
     std::optional<QString> supersedesId;
 
+    // Old agent saves may only have a clipped preview for a title.
+    QString activityTitle() const;
+
     // Keys are the column names. This is also the revision snapshot format.
     QJsonObject toJson() const;
     static Result<Memory> fromJson(const QJsonObject &json);

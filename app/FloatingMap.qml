@@ -12,6 +12,7 @@ Window {
     // The screen corner it sits nearest. Its resize grip faces away from it.
     property string corner: "top-right"
     property int side: 240
+    property QtObject placement: pip
     objectName: "floatingMap"
     title: "Brain map"
     // No frame, background or shadow: just the map over the desktop.
@@ -32,10 +33,10 @@ Window {
 
     function moveTo(point) {
         const reachable = brain.keepReachable(pip, point.x, point.y)
-        x = reachable.x
-        y = reachable.y
+        placement.x = reachable.x
+        placement.y = reachable.y
     }
-    function save() { brain.saveFloatingMap(true, side, Qt.point(x, y)) }
+    function save() { brain.saveFloatingMap(true, side, Qt.point(placement.x, placement.y)) }
     function populate() {
         surface.markCollections(host.library.filter(m => m.fileCount).map(m => m.id))
         surface.populate(clusters, host.activeModel, flat)
@@ -55,9 +56,9 @@ Window {
         side = saved.size
         // A screen it was left on may be gone, so it comes back within reach.
         moveTo(saved.position || brain.cornerPosition(pip, saved.corner))
-        corner = brain.nearestCorner(pip)
+        corner = brain.nearestCorner(placement)
+        placement = brain.floatEverywhere(pip)
         visible = true
-        brain.floatEverywhere(pip)
     }
     onClustersChanged: populate()
     onFlatChanged: {
@@ -120,7 +121,7 @@ Window {
             // last local position, which no longer matches where the pointer is.
             onPressed: {
                 origin = brain.cursorPosition()
-                start = Qt.point(pip.x, pip.y)
+                start = Qt.point(placement.x, placement.y)
                 moved = false
                 held = false
             }
@@ -136,7 +137,7 @@ Window {
             onReleased: {
                 if (!moved && !held) pip.host.showMap()
                 if (moved) {
-                    pip.corner = brain.nearestCorner(pip)
+                    pip.corner = brain.nearestCorner(placement)
                     pip.save()
                 }
                 moved = false
@@ -233,8 +234,8 @@ Window {
                 origin = Qt.point(point.x, point.y)
                 last = mapToItem(null, event.x, event.y)
                 start = pip.side
-                anchor = Qt.point(pip.corner.endsWith("right") ? pip.x + pip.width : pip.x,
-                                  pip.corner.startsWith("bottom") ? pip.y + pip.height : pip.y)
+                anchor = Qt.point(pip.corner.endsWith("right") ? placement.x + pip.width : placement.x,
+                                  pip.corner.startsWith("bottom") ? placement.y + pip.height : placement.y)
             }
             onPositionChanged: event => {
                 if (!pressed) return
@@ -247,8 +248,8 @@ Window {
                 const outward = Math.max((point.x - origin.x) * (pip.corner.endsWith("right") ? -1 : 1),
                                          (point.y - origin.y) * (pip.corner.startsWith("top") ? 1 : -1))
                 pip.side = Math.max(180, Math.min(420, start + outward))
-                pip.x = pip.corner.endsWith("right") ? anchor.x - pip.side : anchor.x
-                pip.y = pip.corner.startsWith("bottom") ? anchor.y - pip.side : anchor.y
+                placement.x = pip.corner.endsWith("right") ? anchor.x - pip.side : anchor.x
+                placement.y = pip.corner.startsWith("bottom") ? anchor.y - pip.side : anchor.y
             }
             onReleased: pip.save()
             Canvas {

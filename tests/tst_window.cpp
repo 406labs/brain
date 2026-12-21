@@ -892,6 +892,53 @@ class WindowTest : public QObject
         QVERIFY(w.saveFloatingMap(false, 9000));
         QCOMPARE(w.floatingMap(), (QVariantMap{{"enabled", false}, {"corner", "top-right"}, {"size", 420}, {"position", QPoint(-120, 455)}}));
     }
+    void floatingMapFocus()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const auto cursor = QCursor::pos();
+        auto restore = qScopeGuard([cursor] {
+            QCursor::setPos(cursor);
+            QGuiApplication::setQuitOnLastWindowClosed(true);
+        });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        QVERIFY(root->setProperty("floating", true));
+        auto pip = qobject_cast<QQuickWindow *>(root->property("floatingMap").value<QObject *>());
+        QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
+        auto frame = qobject_cast<QWindow *>(pip->property("placement").value<QObject *>());
+        QVERIFY(frame);
+        if (QGuiApplication::platformName() == "cocoa") {
+            QVERIFY(frame != pip);
+            QCOMPARE(pip->parent(), frame);
+        }
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        QWindow foreground;
+        foreground.show();
+        foreground.requestActivate();
+        QTRY_COMPARE(QGuiApplication::focusWindow(), &foreground);
+        const auto start = frame->position();
+        const QPoint center(120, 120), delta(-40, 30);
+        QCursor::setPos(pip->mapToGlobal(center));
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, center);
+        QCursor::setPos(pip->mapToGlobal(center + delta));
+        QTest::mouseMove(pip, center + delta);
+        QTRY_COMPARE(frame->position(), start + delta);
+        QCOMPARE(QGuiApplication::focusWindow(), &foreground);
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, center);
+        QTRY_COMPARE(w.floatingMap()["position"].toPoint(), start + delta);
+        QVERIFY(root->isVisible());
+        QCOMPARE(root->property("page").toInt(), 3);
+        QCOMPARE(QGuiApplication::focusWindow(), &foreground);
+        QTest::mouseClick(pip, Qt::LeftButton, Qt::NoModifier, center);
+        QTRY_COMPARE(QGuiApplication::focusWindow(), root);
+        QCOMPARE(root->property("page").toInt(), 0);
+    }
     void floatingMap()
     {
         TestStore f;
@@ -1427,6 +1474,52 @@ class WindowTest : public QObject
         checkCount("gh cli usage in player", 2);
         for (const auto &row : root->property("filtered").toList())
             QVERIFY(row.toMap()["area"] != "project/reader");
+    }
+
+    void mapConnectionHover()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto forum = f.store->create(draft("Media holder forum for TV shows.", "project/library"),theUser());
+        auto topics = f.store->create(draft("Media holder topic list.", "project/downloads"),theUser());
+        VERIFY_OK(forum);
+        VERIFY_OK(topics);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto surface = root->findChild<Cortex *>("cortex");
+        auto map = visualItem(root,"memoryMap");
+        auto reason = visualItem(root,"mapConnectionReason");
+        auto title = visualItem(root,"mapTooltipText");
+        QVERIFY(surface && map && reason && title);
+        for (bool flat : {true,false}) {
+            QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(flat))));
+            QTRY_COMPARE(surface->connectionCount(),1);
+            const auto a = surface->position(forum->id), b = surface->position(topics->id);
+            const auto from = surface->connections(forum->id);
+            QCOMPARE(from.size(),1);
+            QCOMPARE(from.first().toMap()["id"].toString(),topics->id);
+            QTest::mouseMove(root,surface->mapToScene(a).toPoint());
+            QTRY_VERIFY(reason->isVisible() && reason->property("text").toString().contains("holder"));
+            // The bend follows the order of the two topics on the map.
+            const auto delta = a-b;
+            const auto bend = QPointF(-delta.y(),delta.x())*(flat ? .04 : .09);
+            auto mid = (a+b)*.5 + bend;
+            if (surface->edgeAt(mid.x(),mid.y()).isEmpty()) mid = (a+b)*.5 - bend;
+            const auto hit = surface->edgeAt(mid.x(),mid.y());
+            QVERIFY(!hit.isEmpty());
+            QTest::mouseMove(root,surface->mapToScene(mid).toPoint());
+            QTRY_VERIFY(title->property("text").toString().contains("↔"));
+            QCOMPARE(reason->property("text").toString(),hit["reason"].toString());
+            surface->setTopicLabels(false);
+            QVERIFY(surface->connections(forum->id).isEmpty());
+            QVERIFY(surface->edgeAt(mid.x(),mid.y()).isEmpty());
+            surface->setTopicLabels(true);
+        }
     }
 
     void semanticAtlas()
@@ -2358,6 +2451,39 @@ class WindowTest : public QObject
         QCOMPARE(root->property("page").toInt(), 2);
     }
 
+    void savedActivityTitles()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const auto actor = Actor::forAgent("codex", "title-session");
+        auto request = addRequest("For the memory graph, keep independent subjects separate unless there is evidence for a link.", "project/brain");
+        // Reproduce the clipped title stored by older learning workers.
+        request.fields.title = QStringLiteral("For the memory graph, keep independent subjects separate unless there is…");
+        auto proposal = f.store->propose(request, actor);
+        VERIFY_OK(proposal);
+        auto saved = f.store->accept(proposal->id, theUser());
+        VERIFY_OK(saved);
+        auto rows = w.review(true);
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows.first().toMap()["groupTitle"].toString(), "Memory graph");
+        QCOMPARE(rows.first().toMap()["title"].toString(), "Memory graph");
+        auto original = f.store->get(saved->memory.id);
+        VERIFY_OK(original);
+        QCOMPARE(original->rev, 1);
+        QCOMPARE(original->title, *request.fields.title);
+        MemoryFields edit;
+        edit.title = "Relationships on the map";
+        VERIFY_OK(f.store->update(original->id, original->rev, edit, theUser()));
+        QCOMPARE(w.review(true).first().toMap()["groupTitle"].toString(), *edit.title);
+
+        auto manual = addRequest("When refreshing the desktop build, replace the installed bundle and restart it if it was open.", "project/player");
+        auto suggested = f.store->propose(manual, actor);
+        VERIFY_OK(suggested);
+        QCOMPARE(*suggested->fields.title, "Refreshing the desktop build");
+        QCOMPARE(suggested->fields.body, manual.fields.body);
+    }
+
     void confirmationAndUndo()
     {
         TestStore f;
@@ -2380,6 +2506,8 @@ class WindowTest : public QObject
         VERIFY_OK(worker.process(provider,800));
         auto saved=w.review(true);
         QCOMPARE(saved.size(),1);
+        QCOMPARE(saved.first().toMap()["title"].toString(), "Reference shelf");
+        QCOMPARE(saved.first().toMap()["groupTitle"].toString(), "Reference shelf");
         QVERIFY(saved.first().toMap()["autoSaved"].toBool());
         QVERIFY(saved.first().toMap()["canUndoSave"].toBool());
         const auto savedId=saved.first().toMap()["id"].toString();

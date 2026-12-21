@@ -11,6 +11,7 @@ int length(const QString &text);
 // The first non-empty line of the body without Markdown heading or list markers, cut to
 // limits::DerivedTitleMax characters.
 QString deriveTitle(const QString &body);
+QString agentHeading(const QString &derived);
 
 // Unix line endings, no control characters, no surrounding blank space.
 QString cleanBody(const QString &raw);

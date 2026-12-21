@@ -53,7 +53,7 @@ class Window : public QObject
     bool watching = false;
     QTimer statsTimer;
     static constexpr int floatingMin = 180, floatingMax = 420;
-    static QRect availableFor(QQuickWindow *window)
+    static QRect availableFor(QWindow *window)
     {
         auto screen = QGuiApplication::screenAt(window->geometry().center());
         if (!screen) screen = window->screen();
@@ -219,9 +219,14 @@ class Window : public QObject
     }
     // While the floating map is open, closing the main window only hides it.
     Q_INVOKABLE void keepRunning(bool keep) { QGuiApplication::setQuitOnLastWindowClosed(!keep); }
-    Q_INVOKABLE void floatEverywhere(QQuickWindow *window) { desktop::floatEverywhere(window); }
+    Q_INVOKABLE QWindow *floatEverywhere(QQuickWindow *window)
+    {
+        auto frame = desktop::floatEverywhere(window);
+        if (frame != window) QQmlEngine::setObjectOwnership(frame, QQmlEngine::CppOwnership);
+        return frame;
+    }
     Q_INVOKABLE void showInDock(bool shown) { desktop::showInDock(shown); }
-    Q_INVOKABLE QString nearestCorner(QQuickWindow *window) const
+    Q_INVOKABLE QString nearestCorner(QWindow *window) const
     {
         return desktop::nearestCorner(window->geometry(), availableFor(window));
     }
@@ -714,6 +719,11 @@ class Window : public QObject
                 if (!note || note->status != MemoryStatus::Active)
                     continue;
                 m = note->toJson().toVariantMap();
+                if (p.origin == Origin::Agent) {
+                    // The accepted title may have been edited since the proposal.
+                    title = note->activityTitle();
+                    m["title"] = title;
+                }
                 // A corrected area takes precedence over the original checkout in Activity.
                 if (note->area.startsWith("project/") && (folderGroup || batch.startsWith("learn_")))
                     project = memoryProject(note->area, agent, QDir::fromNativeSeparators(note->sourceRef.value_or("")), importFolders);

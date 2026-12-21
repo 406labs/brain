@@ -68,6 +68,7 @@ private slots:
         for (const auto &part : {"separate from your built-in memory", "brain search", "brain add",
                                  "--area project/player", "brain supersede", "inbox", "learns"})
             QVERIFY2(learning.contains(part), part);
+        QCOMPARE(learning.count("--title"), 2);
         QVERIFY(!learning.contains("Run `brain` as"));
         QVERIFY(guidance::brief("brain", {}, false, 1200).contains("project/NAME"));
         QVERIFY(guidance::brief("brain", {}, false, 1200).contains("Save lasting decisions"));
@@ -78,13 +79,14 @@ private slots:
         for (int limit : {300, 400, 600, 800}) {
             const auto text = guidance::brief("brain", "project/player", true, limit);
             QVERIFY(!text.isEmpty());
-            QVERIFY(text.contains("brain add"));
+            QVERIFY(text.contains("brain add") && text.contains("--title"));
             QVERIFY(text.toUtf8().size() + 10 <= limit);
         }
         QVERIFY(guidance::brief("brain", {}, true, 100).isEmpty());
         QCOMPARE(guidance::projectArea("player"), QString("project/player"));
         QVERIFY(guidance::projectArea({}).isEmpty());
         const auto save = guidance::cueText(guidance::classify("remember it in the brain"), "brain", "project/player");
+        QCOMPARE(save.count("--title"), 2);
         QVERIFY(save.contains("brain add") && save.contains("--area project/player") && save.contains("not your built-in memory"));
         QVERIFY(guidance::cueText(guidance::classify("open a PR"), "brain", {}).contains("brain search \"PR\""));
         QVERIFY(guidance::cueText(guidance::classify("refactor this"), "brain", {}).isEmpty());

@@ -1,4 +1,5 @@
 #include "brain/types.h"
+#include "validation_p.h"
 
 #include <QJsonArray>
 #include <QJsonValue>
@@ -188,6 +189,14 @@ QString Actor::label() const
 }
 
 // ---- Memory ----------------------------------------------------------------------------------
+
+QString Memory::activityTitle() const
+{
+    if (origin == Origin::Agent && provenance == Provenance::AgentAsserted &&
+        title.endsWith(QChar(0x2026)) && title == validation::deriveTitle(body))
+        return validation::agentHeading(title);
+    return title;
+}
 
 QJsonObject Memory::toJson() const
 {

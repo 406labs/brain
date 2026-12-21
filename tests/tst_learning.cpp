@@ -736,6 +736,33 @@ class LearningTest : public QObject
             QCOMPARE(excerpts, 2);
         }
     }
+    void learnedTitles()
+    {
+        for (const auto &agent : {QString("codex"), QString("claude")}) {
+            for (const auto &policy : {QString("auto"), QString("routine")}) {
+                TestStore f;
+                Learning learner(f.db, agent);
+                VERIFY_OK(learner.configure("enable"));
+                VERIFY_OK(learner.configure(policy));
+                auto turn = payload();
+                turn[providerFor(agent)->turnField] = "first";
+                turn["prompt"] = compactPreference;
+                pair(learner, turn);
+                auto item = note(compactPreference);
+                item["title"] = "Compact tables";
+                Extractor provider{[] { return Allowance{12, 100000}; }, [&](QJsonArray) {
+                    return QJsonObject{{"memories", QJsonArray{item}}};
+                }, agent};
+                VERIFY_OK(learner.process(provider, 800));
+                auto saved = f.store->list();
+                VERIFY_OK(saved);
+                QCOMPARE(saved->size(), 1);
+                QCOMPARE(saved->first().title, "Compact tables");
+                QCOMPARE(saved->first().body, compactPreference);
+            }
+        }
+    }
+
     void preferenceBoundaries()
     {
         TestStore f;

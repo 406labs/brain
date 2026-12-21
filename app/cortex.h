@@ -1,5 +1,6 @@
 #pragma once
 #include "atlaslayout.h"
+#include <brain/maplinks.h>
 #include <QThreadPool>
 #include <algorithm>
 #include <QImage>
@@ -14,6 +15,7 @@ class Cortex : public QQuickPaintedItem
     Q_OBJECT
     Q_PROPERTY(bool dark READ dark WRITE setDark NOTIFY darkChanged)
     Q_PROPERTY(int semanticCount READ semanticCount NOTIFY layoutChanged)
+    Q_PROPERTY(int connectionCount READ connectionCount NOTIFY layoutChanged)
     Q_PROPERTY(int pinCount READ pinCount NOTIFY layoutChanged)
     // Bands covered by the floating heading and controls. The map still
     // paints under them, but fits and centres itself in the area between.
@@ -31,12 +33,14 @@ class Cortex : public QQuickPaintedItem
     };
     QVariantList previous;
     QList<MapPin> pins;
+    QList<brain::MapLink> edges;
+    QPainterPath edgePath(const brain::MapLink &edge) const;
     QList<Group> groups;
     QVariantMap titles;
     QSet<QString> matches, live, chosen;
     QSet<QString> collections;
     QColor eventColor;
-    QString hovered;
+    QString hovered, edgeStart, edgeEnd;
     bool searching = false, flat = false;
     QPointF pan;
     float yaw = 0, pitch = 0, zoom = 1;
@@ -80,6 +84,7 @@ public:
     void setTopInset(qreal value) { setInset(top, value); }
     void setBottomInset(qreal value) { setInset(bottom, value); }
     int semanticCount() const { return placed; }
+    int connectionCount() const { return edges.size(); }
     int pinCount() const { return pins.size(); }
     QVector3D location(const QString &id) const;
     struct TitleLabel {
@@ -88,6 +93,14 @@ public:
     };
     const QList<TitleLabel> &titleLabels() const { return labels; }
     QSet<QString> neighborhood(const QString &id) const;
+    Q_INVOKABLE void highlightEdge(const QString &a, const QString &b) {
+        if (a == edgeStart && b == edgeEnd) return;
+        edgeStart = a;
+        edgeEnd = b;
+        update();
+    }
+    Q_INVOKABLE QVariantList connections(const QString &id) const;
+    Q_INVOKABLE QVariantMap edgeAt(double x, double y) const;
     Q_INVOKABLE QPointF tooltipPosition(const QString &id, qreal w, qreal h) const;
     Q_INVOKABLE QPointF facing(const QString &id) const;
     Q_INVOKABLE bool behind(const QString &id) const;

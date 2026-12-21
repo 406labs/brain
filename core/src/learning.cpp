@@ -1,4 +1,5 @@
 #include "internal_p.h"
+#include "searchterms_p.h"
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -746,7 +747,10 @@ Outcome Learning::process(Extractor provider, qint64 now)
             // text and overlaps with saved notes are held below by the proposal's flags.
             const bool routine = policy == "routine" && supported && *kind != Kind::Event;
             const bool candidate = !sensitive && (routine || (policy == "auto" && direct && !reviewed));
-            if (candidate)
+            // An auto-saved title reaches recall without a human checking it.
+            // Keep a subject from the note, never an independent provider claim.
+            if (candidate && !detail::containsWord(body.simplified().toCaseFolded(),
+                                                   title.simplified().toCaseFolded()))
                 p.fields.title.reset();
             if (uncertain)
                 p.reason = "Could not verify the original Git project";
