@@ -30,7 +30,7 @@ brain_add_test(tst_notifications)
 brain_add_test(tst_stats)
 brain_add_test(tst_learning brain-runtime)
 brain_add_test(tst_integration brain-runtime)
-target_sources(tst_integration PRIVATE ../cli/integration.cpp)
+target_sources(tst_integration PRIVATE ../cli/integration.cpp ../cli/guidance.cpp)
 target_compile_definitions(tst_learning PRIVATE CLI_PATH="$<TARGET_FILE:brain>")
 add_dependencies(tst_learning brain)
 

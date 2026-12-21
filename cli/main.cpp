@@ -348,7 +348,9 @@ QJsonValue change(QString op, Args &a, Store &s, Scopes &scopes)
     return Object{{"id", proposal.id},
                   {"flags", flags},
                   {"status", "pending"},
-                  {"message", "waiting for approval in the inbox"}};
+                  // Agents relay this. They must not report the note as saved.
+                  {"message", "waiting for approval in the inbox. Not saved yet: the user accepts it in Brain's "
+                              "Activity."}};
 }
 
 QJsonValue run(QString cmd, Args &a)
@@ -609,9 +611,11 @@ QJsonValue run(QString cmd, Args &a)
 }
 QString line(const Object &o)
 {
-    if (o.contains("message"))
-        return o["id"].toString() + " " + o["message"].toString() + " " +
-               o["flags"].toVariant().toStringList().join(", ");
+    if (o.contains("message")) {
+        const auto flags = o["flags"].toVariant().toStringList();
+        return o["id"].toString() + " " + o["message"].toString() +
+               (flags.isEmpty() ? QString() : " Flags for review: " + flags.join(", ") + ".");
+    }
     if (o.contains("title"))
         return o["id"].toString() + "  " + o["area"].toString() + "  " + o["title"].toString() + "\n" +
                o.value(o.contains("snippet") ? "snippet" : "body").toString();
@@ -638,7 +642,10 @@ int main(int argc, char **argv)
         for (auto it = usage.begin(); it != usage.end(); ++it)
             if (cmd.startsWith('-') || cmd == it.key())
                 out << "  brain " << it.key() << " " << it.value() << '\n';
-        out << "Agent changes await inbox approval. Use --agent NAME and --session ID for attribution.\n";
+        out << "AREA: prefs (the user's habits everywhere), general, or project/NAME (one project).\n"
+               "K: fact|preference|decision|procedure|person|event|reference.\n"
+               "Agent changes await inbox approval. Claude Code and Codex sessions are attributed automatically;\n"
+               "otherwise use --agent NAME and --session ID.\n";
         return 0;
     }
     try {

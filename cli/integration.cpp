@@ -1,4 +1,5 @@
 #include "integration.h"
+#include "guidance.h"
 #include "models.h"
 #include "recall.h"
 #include <QCoreApplication>
@@ -81,6 +82,53 @@ void addContext(Learning &learner, const QJsonObject &payload, QJsonObject &stat
                                                QDateTime::currentSecsSinceEpoch());
     if (!context.isEmpty())
         r.query += " " + context;
+}
+
+// Rules for the issue or PR the agent is about to write. Their wording rarely
+// shares enough with a request like "flag an issue" to pass the recall gate.
+Result<QList<SearchResult>> conventions(Database &db, const ScopeDecision &scope, const QString &area,
+                                        const QStringList &words)
+{
+    QList<QRegularExpression> patterns;
+    for (const auto &w : words)
+        patterns << wordPattern(w);
+    QList<SearchResult> found;
+    const auto now = formatTime(QDateTime::currentDateTimeUtc());
+    for (const auto &prefix : QStringList{area, "prefs"}) {
+        if (prefix.isEmpty() || !scope.allows(prefix))
+            continue;
+        MemoryFilter filter;
+        filter.status = MemoryStatus::Active;
+        filter.areaPrefix = prefix;
+        filter.withoutDocuments = true;
+        auto notes = Store(db).list(filter);
+        if (!notes)
+            return notes.outcome();
+        for (const auto &m : *notes) {
+            if (m.sensitivity != Sensitivity::Normal || !scope.allows(m.area) ||
+                !(m.kind == Kind::Preference || m.kind == Kind::Procedure || m.kind == Kind::Decision) ||
+                m.validFrom.value_or("") > now || m.validUntil.value_or("Z") < now)
+                continue;
+            const auto label = m.title + " " + m.keywords;
+            if (std::none_of(patterns.cbegin(), patterns.cend(),
+                             [&](const auto &p) { return p.match(label).hasMatch(); }))
+                continue;
+            SearchResult x;
+            x.id = m.id;
+            x.rev = m.rev;
+            x.provenance = m.provenance;
+            x.area = m.area;
+            x.title = m.title;
+            x.snippet = m.body.left(200);
+            x.score = (prefix == area ? 2 : 0) + (m.provenance == Provenance::UserConfirmed ? 1 : 0);
+            x.updatedAt = m.lastConfirmedAt.value_or(m.updatedAt);
+            found << x;
+        }
+    }
+    std::stable_sort(found.begin(), found.end(), [](const auto &a, const auto &b) {
+        return a.score == b.score ? a.updatedAt > b.updatedAt : a.score > b.score;
+    });
+    return found.mid(0, 3);
 }
 
 const QStringList events{"SessionStart", "UserPromptSubmit"};
@@ -324,13 +372,21 @@ int hook(QString op, QString agent)
     if (previous.open(QIODevice::ReadOnly))
         state = QJsonDocument::fromJson(previous.readAll()).object();
     previous.close();
+    const int used = state["bytes"].toInt();
+    const auto allowance = RecallBudget::load(db);
+    const int limit = qMin(start ? allowance.sessionStartBytes : allowance.promptBytes, allowance.sessionBytes - used);
+    const auto area = guidance::projectArea(scope->folder.repoName.isEmpty() ? QString() : scope->folder.projectPath());
+    const auto command = guidance::command();
     QString text;
     if (start && !state.contains("brief")) {
-        text = learning ? "Brain reviews durable knowledge in the background. Do not ask to save notes."
-                        : "Memory CLI " + QCoreApplication::applicationFilePath() +
-                              ". Use search QUERY to look up saved memories.";
+        // Without this, agents treat recalled notes as passive context and use their own memory instead.
+        text = guidance::brief(command, area, learning, limit);
         state["brief"] = true;
     }
+    const auto cue = start ? guidance::Cue{} : guidance::classify(payload["prompt"].toString().trimmed());
+    if (const auto line = guidance::cueText(cue, command, area);
+        !line.isEmpty() && line.toUtf8().size() + 10 <= limit)
+        text = line;
     SearchRequest r;
     r.scope = *scope;
     r.mode = SearchMode::Injection;
@@ -396,16 +452,22 @@ int hook(QString op, QString agent)
             return a.score == b.score ? a.updatedAt > b.updatedAt : a.score > b.score;
         });
     } else if (!r.query.isEmpty()) {
+        if (cue.intent == guidance::Intent::Write) {
+            auto rules = conventions(db, *scope, area, cue.words);
+            if (!rules)
+                return 0;
+            results = *rules;
+        }
         auto found = hybrid(db, r, qMin(155, int(budget.remainingTime())));
         if (!found)
             return 0;
-        results = *found;
+        for (const auto &hit : *found)
+            if (std::none_of(results.cbegin(), results.cend(), [&](const auto &x) { return x.id == hit.id; }))
+                results << hit;
     }
     QStringList emitted;
     QList<SearchResult> selected;
-    const int used = state["bytes"].toInt();
-    const auto allowance = RecallBudget::load(db);
-    int limit = qMin(start ? allowance.sessionStartBytes : allowance.promptBytes, allowance.sessionBytes - used), n = 0;
+    int n = 0;
     const int most = start ? 8 : allowance.promptMemories;
     for (const auto &m : results) {
         if (state.value(m.id).toInt() == m.rev)
