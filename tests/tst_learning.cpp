@@ -63,6 +63,23 @@ class LearningTest : public QObject
         return {};
     }
   private slots:
+    void schedulerNeed()
+    {
+        TestStore f;
+        Learning codex(f.db), claude(f.db, "claude");
+        QVERIFY(!codex.scheduled() && !claude.scheduled());
+        VERIFY_OK(f.store->setSetting("claude/learning", "on"));
+        QVERIFY(claude.scheduled() && !codex.scheduled());
+        // A paused agent resumes without setup, so it keeps the shared job.
+        VERIFY_OK(claude.configure("pause"));
+        QVERIFY(claude.scheduled() && !claude.enabled());
+        VERIFY_OK(claude.configure("resume"));
+        VERIFY_OK(Learning::setBrainPaused(f.db, true));
+        QVERIFY(claude.scheduled() && !claude.enabled());
+        VERIFY_OK(Learning::setBrainPaused(f.db, false));
+        VERIFY_OK(claude.configure("disable"));
+        QVERIFY(!claude.scheduled());
+    }
     void automationControls()
     {
         for (const auto &spec : providers()) {

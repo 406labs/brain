@@ -372,7 +372,22 @@ Outcome installScheduler(const QString &path, const QByteArray &bytes, bool load
     return result;
 }
 
-Outcome scheduleLearning(bool enabled, QString agent, const FinishSetup &finish)
+QByteArray schedulerPlist(const QString &cli)
+{
+    return QString(R"(<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>%2</string>
+<key>ProgramArguments</key><array><string>%1</string><string>learning</string><string>run</string><string>--all</string></array>
+<key>StartInterval</key><integer>60</integer>
+<key>RunAtLoad</key><true/>
+<key>ProcessType</key><string>Background</string>
+</dict></plist>)")
+        .arg(cli.toHtmlEscaped(), learningScheduler)
+        .toUtf8();
+}
+
+Outcome scheduleLearning(bool enabled, QString agent, const FinishSetup &finish,
+                         const std::function<bool()> &stillNeeded)
 {
 #ifdef Q_OS_MACOS
     if (qEnvironmentVariableIsSet("BRAIN_DATA_DIR"))
@@ -380,10 +395,10 @@ Outcome scheduleLearning(bool enabled, QString agent, const FinishSetup &finish)
     const auto spec = providerFor(agent);
     if (!spec)
         return Outcome::error("Unknown provider");
-    const auto label = spec->schedulerLabel;
     auto domain = QString("gui/%1").arg(getuid());
     QString folder = QDir::homePath() + "/Library/LaunchAgents";
-    auto path = folder + "/" + label + ".plist";
+    auto plist = [&](const QString &label) { return folder + "/" + label + ".plist"; };
+    const auto path = plist(learningScheduler);
     if (!QDir().mkpath(folder))
         return Outcome::error("Cannot create the LaunchAgents folder");
     QLockFile lock(path + ".brain-lock");
@@ -399,41 +414,51 @@ Outcome scheduleLearning(bool enabled, QString agent, const FinishSetup &finish)
             return -1;
         return p.exitCode();
     };
-    const auto status = command({"print", domain + "/" + label});
     // launchctl returns ESRCH or a missing-service error for an unregistered job.
-    if (status != 0 && status != ESRCH && status != 113)
+    auto loadedState = [&](const QString &label) {
+        const auto status = command({"print", domain + "/" + label});
+        return status == 0 ? 1 : status == ESRCH || status == 113 ? 0 : -1;
+    };
+    auto remove = [&](const QString &label) {
+        const auto state = loadedState(label);
+        if (state < 0)
+            return Outcome::error("Could not check the Brain scheduler. Check Login Items.");
+        if (state && command({"bootout", domain + "/" + label}) != 0)
+            return Outcome::error("Could not unload the Brain scheduler");
+        if (QFile::exists(plist(label)) && !QFile::remove(plist(label)))
+            return Outcome::error("Could not remove the Brain scheduler");
+        return Outcome::success();
+    };
+    // Older builds ran a separate job per agent; the shared job replaces them.
+    auto retireLegacy = [&] {
+        for (const auto &label : legacySchedulers)
+            if (QFileInfo(plist(label)).isSymLink() || !remove(label))
+                return Outcome::error("Could not remove an old Brain scheduler. Check Login Items.");
+        return Outcome::success();
+    };
+    if (!enabled && !(stillNeeded && stillNeeded())) {
+        const auto removed = remove(learningScheduler);
+        return removed ? retireLegacy() : removed;
+    }
+    if (enabled && executable(spec->protocol).isEmpty())
+        return Outcome::error("Install the " + spec->name + " CLI and sign in first.");
+    const auto state = loadedState(learningScheduler);
+    if (state < 0)
         return Outcome::error("Could not check the Brain scheduler. Check Login Items.");
-    const bool loaded = status == 0;
     auto setLoaded = [&](bool start) {
         return start ? command({"bootstrap", domain, path}) == 0
-                     : command({"bootout", domain + "/" + label}) == 0;
+                     : command({"bootout", domain + "/" + learningScheduler}) == 0;
     };
-    if (!enabled) {
-        if (loaded && !setLoaded(false))
-            return Outcome::error("Could not unload the Brain scheduler");
-        if (QFile::exists(path) && !QFile::remove(path))
-            return Outcome::error("Could not remove the Brain scheduler");
-        return {};
-    }
-    if (executable(spec->protocol).isEmpty())
-        return Outcome::error("Install the " + spec->name + " CLI and sign in first.");
-    auto cli = QCoreApplication::applicationFilePath();
-    auto bytes = QString(R"(<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>Label</key><string>%2</string>
-<key>ProgramArguments</key><array><string>%1</string><string>learning</string><string>run</string><string>--agent</string><string>%3</string></array>
-<key>StartInterval</key><integer>60</integer>
-<key>RunAtLoad</key><true/>
-<key>ProcessType</key><string>Background</string>
-</dict></plist>)")
-                     .arg(cli.toHtmlEscaped(), label, agent)
-                     .toUtf8();
-    return installScheduler(path, bytes, loaded, setLoaded, finish);
+    // Another agent still uses the job: refresh it so it covers that agent too.
+    const auto bytes = schedulerPlist(QCoreApplication::applicationFilePath());
+    const auto installed = installScheduler(path, bytes, state == 1, setLoaded, enabled ? finish : FinishSetup{});
+    return installed ? retireLegacy() : installed;
 #else
     Q_UNUSED(finish)
     Q_UNUSED(enabled)
     Q_UNUSED(agent)
-    return Outcome::error("Schedule brain learning run with your system scheduler.");
+    Q_UNUSED(stillNeeded)
+    return Outcome::error("Schedule brain learning run --all with your system scheduler.");
 #endif
 }
 } // namespace brain

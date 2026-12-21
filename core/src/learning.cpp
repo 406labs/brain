@@ -211,6 +211,13 @@ bool Learning::enabled()
     return s && *s == "on";
 }
 
+bool Learning::scheduled()
+{
+    if (!spec) return false;
+    auto s = store.setting(key("learning"));
+    return s && (*s == "on" || *s == "paused");
+}
+
 Outcome Learning::setLimits(const QJsonObject &changes)
 {
     if (!spec) return Outcome::error("Unknown provider");

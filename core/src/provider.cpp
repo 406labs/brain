@@ -5,15 +5,15 @@ namespace brain
 {
 const QList<Provider> &providers()
 {
-    // Preserve deployed settings, locks and scheduler identities on upgrades.
+    // Preserve deployed settings and locks on upgrades.
     static const QList<Provider> entries{
         {"codex", "Codex", ImportFormat::TaskSections, UsageMeter::WeeklyPercentage, Protocol::CodexExec,
          "CODEX_HOME", "hooks.json", "CODEX_THREAD_ID", "", "turn_id",
-         "", "local.brain.learning", ".learning.lock", "Review the new Stop hook in Codex with /hooks.",
+         "", ".learning.lock", "Review the new Stop hook in Codex with /hooks.",
          "Review and trust Brain's hooks in Codex with /hooks.", true, false, true},
         {"claude", "Claude", ImportFormat::ProjectFiles, UsageMeter::RunCount, Protocol::ClaudePrint,
          "CLAUDE_CONFIG_DIR", "settings.json", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "prompt_id",
-         "claude/", "local.brain.learning.claude", ".learning.claude.lock",
+         "claude/", ".learning.claude.lock",
          "Start a fresh Claude Code session to use the new hook.", "", false, true, true}
     };
     return entries;
