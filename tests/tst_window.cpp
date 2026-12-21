@@ -71,7 +71,6 @@ class WindowTest : public QObject
     static void openSuggestions(QObject *root)
     {
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        QVERIFY(root->property("savedView").toBool());
         root->setProperty("reviewMode", 1);
         QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant("")),
                                           Q_ARG(QVariant, QVariant(false))));
@@ -1854,8 +1853,14 @@ class WindowTest : public QObject
         QCOMPARE(root->property("filtered").toList().size(), 6);
         emit w.ranked(rows);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        QVERIFY(root->property("savedView").toBool());
+        // A waiting suggestion opens Activity on Suggestions rather than Saved.
+        QCOMPARE(root->property("reviewMode").toInt(), 1);
+        QCOMPARE(root->property("suggestionCount").toInt(), 1);
+        root->setProperty("reviewMode", 0);
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant("")),
+                                          Q_ARG(QVariant, QVariant(false))));
         QVERIFY(root->property("dataRows").toList().isEmpty());
+        QCOMPARE(root->property("suggestionCount").toInt(), 1);
         openSuggestions(root);
         QCOMPARE(root->property("current").toMap()["id"].toString(), pending->id);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(0))));
@@ -2435,6 +2440,14 @@ class WindowTest : public QObject
         };
         QCOMPARE(root->property("page").toInt(),0);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        // Waiting suggestions open first, with their count on the tab and the Activity button.
+        QCOMPARE(root->property("reviewMode").toInt(), 1);
+        QTRY_VERIFY(find("activityCount-Suggestions"));
+        QVERIFY(find("activityButtonCount"));
+        QVERIFY(!find("activity-Sources"));
+        capture("tabs");
+        click("activity-Saved");
+        QCOMPARE(root->property("reviewMode").toInt(), 0);
         QTRY_VERIFY(find("undoAutoSave"));
         capture("saved");
         click("activity-Suggestions");
@@ -2761,7 +2774,7 @@ class WindowTest : public QObject
         QVERIFY(!find("versionText0"));
         QCOMPARE(w.pending(), 1);
         QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Active);
-        click("activity-Compare");
+        click("activity-Overlaps");
         QTRY_VERIFY(find("versionText0") && find("versionText1"));
         QVERIFY(find("comparisonReason"));
         QCOMPARE(find("comparisonReason")->property("text").toString(), "“eight” vs “nine”");
@@ -2774,7 +2787,7 @@ class WindowTest : public QObject
         click("activity-Saved");
         QCOMPARE(w.pending(), 1);
         QCOMPARE(w.comparisons().size(), 1);
-        click("activity-Compare");
+        click("activity-Overlaps");
         const auto dir=qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
         for(int i=0;i<2;++i){
             if(i)root->resize(root->minimumSize());

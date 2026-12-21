@@ -825,7 +825,7 @@ Item {
                         Disclosure {
                             objectName: "saving-" + source.key
                             text: "Auto-save"
-                            detail: source.policy === "routine" ? "Routine notes" : source.policy === "auto" ? "Preferences only" : "Off"
+                            detail: source.policy === "routine" ? "Most notes" : source.policy === "auto" ? "Preferences only" : "Off"
                             Accessible.name: source.modelData.name + " auto-save"
                             expanded: source.expanded
                             onClicked: {
@@ -854,14 +854,14 @@ Item {
                                 objectName: "saveRoutine-" + source.key
                                 agentId: source.key
                                 policy: "routine"
-                                text: "Routine notes"
-                                explanation: "Also save clear facts and decisions supported by the conversation."
+                                text: "Most notes"
+                                explanation: "Save anything the conversation supports, including changes to what Brain knew."
                             }
                             CopyText {
                                 Layout.topMargin: 6
                                 Layout.bottomMargin: 10
                                 font.pixelSize: 13
-                                text: "Sensitive notes, warnings and changes stay in Suggestions. Undo automatic saves in Activity → Saved."
+                                text: "Sensitive notes, instruction-like notes and overlaps with saved notes stay in Suggestions. Undo automatic saves in Activity → Saved."
                             }
                         }
                         ActionButton {

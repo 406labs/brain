@@ -711,10 +711,10 @@ class LearningTest : public QObject
             direct["title"] = "A made-up title about computers";
             direct["quote"] = claim;
             auto invented = direct;
-            invented["body"] = "I prefer spaces in every project.";
+            invented["body"] = invented["quote"] = "I prefer spaces in every project.";
             auto wrong = direct;
             wrong["kind"] = "fact";
-            wrong["body"] = "The library opens on Tuesdays.";
+            wrong["body"] = wrong["quote"] = "The library opens on Tuesdays.";
             auto fragment = wrong;
             fragment["body"] = fragment["quote"] = "prefer tabs in this project.";
             int calls = 0, excerpts = 0;
@@ -933,6 +933,11 @@ class LearningTest : public QObject
         auto extra = valid;
         extra["unexpected"] = true;
         QTest::newRow("mixed with extra note field") << QJsonArray{valid, extra};
+        auto scoped = valid;
+        scoped["scope"] = "everywhere";
+        QTest::newRow("unknown scope") << QJsonArray{scoped};
+        scoped["scope"] = true;
+        QTest::newRow("mistyped scope") << QJsonArray{scoped};
         for (auto it = valid.begin(); it != valid.end(); ++it) {
             auto item = valid;
             item.remove(it.key());
@@ -1084,31 +1089,29 @@ class LearningTest : public QObject
         QVERIFY(scopes.decide(root)->allows("project/orchard"));
         QVERIFY(!scopes.decide(root + "/src")->allows("project/orchard"));
     }
-    void wrappedClaim_data()
+    void quotedEvidence_data()
     {
         QTest::addColumn<QString>("field");
-        QTest::addColumn<QString>("source");
+        QTest::addColumn<QString>("body");
         QTest::addColumn<QString>("quote");
         QTest::addColumn<bool>("save");
 
-        const QString claim = "The build supports Linux";
-        const QString qualified = claim + "\nonly in the emulator, never on real devices.";
-        const QString sentence = claim + ".";
+        const QString claim = "The build supports Linux in the emulator.";
         for (bool reply : {false, true}) {
             const QString field = reply ? "last_assistant_message" : "prompt";
             const char *side = reply ? "reply" : "prompt";
-            QTest::addRow("%s-trailing-qualification", side) << field << qualified << claim << false;
-            QTest::addRow("%s-complete-wrapped", side) << field << qualified << qualified << true;
-            QTest::addRow("%s-leading-qualification", side)
-                << field << "Only in the emulator:\r\n" + sentence << sentence << false;
-            QTest::addRow("%s-standalone", side)
-                << field << "Build complete.\n" + sentence + "\nTests passed." << sentence << true;
+            QTest::addRow("%s-verbatim", side) << field << claim << claim << true;
+            // Most notes accepts a summary as long as its quote is real.
+            QTest::addRow("%s-summary", side) << field << "Linux builds run in the emulator." << claim << true;
+            QTest::addRow("%s-invented-quote", side)
+                << field << claim << "The build supports Linux on devices." << false;
+            QTest::addRow("%s-short-quote", side) << field << claim << "Linux" << false;
         }
     }
-    void wrappedClaim()
+    void quotedEvidence()
     {
         QFETCH(QString, field);
-        QFETCH(QString, source);
+        QFETCH(QString, body);
         QFETCH(QString, quote);
         QFETCH(bool, save);
         TestStore f;
@@ -1116,48 +1119,67 @@ class LearningTest : public QObject
         VERIFY_OK(l.configure("enable"));
         VERIFY_OK(l.configure("routine"));
         auto turn = payload();
-        turn[field] = source;
+        turn["prompt"] = "What changed in the build?";
+        turn[field] = "Build complete. The build supports Linux in the emulator. Tests passed.";
         pair(l, turn);
-        auto fact = note(quote);
+        auto fact = note(body);
         fact["kind"] = "fact";
-        fact["change"] = false;
         fact["quote"] = quote;
+        // The extractor's own doubt no longer holds a supported note back.
+        fact["review"] = true;
+        fact["change"] = true;
         Extractor provider{[] { return Allowance{12, 100000}; },
                            [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{fact}}}; }};
         VERIFY_OK(l.process(provider, 800));
         const auto report = l.status(800);
         QCOMPARE(report["saved"].toInt(), save ? 1 : 0);
         QCOMPARE(report["pending"].toInt(), save ? 0 : 1);
-        if (save) {
-            const auto saved = f.store->list();
-            VERIFY_OK(saved);
-            QCOMPARE(saved->size(), 1);
-            QCOMPARE(saved->first().body, quote);
-        }
+        if (save)
+            QCOMPARE(f.store->list()->first().body, body);
+        else
+            QCOMPARE(f.store->proposals()->first().reason, "Check the source before saving");
     }
-    void truncatedClaim()
+    void learnedScope_data()
     {
-        for (bool reply : {false, true}) {
-            TestStore f;
-            Learning l(f.db);
-            VERIFY_OK(l.configure("enable"));
-            VERIFY_OK(l.configure("routine"));
-            const QString quote = "The build supports Linux";
-            const int cap = reply ? 2000 : 1500;
-            auto turn = payload();
-            turn[reply ? "last_assistant_message" : "prompt"] =
-                QString(cap - quote.size() - 2, 'x') + ". " + quote + " only in a test fixture.";
-            pair(l, turn);
-            auto fact = note(quote);
-            fact["kind"] = "fact";
-            fact["change"] = false;
-            fact["quote"] = quote;
-            Extractor provider{[] { return Allowance{12, 100000}; },
-                               [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{fact}}}; }};
-            VERIFY_OK(l.process(provider, 800));
-            QCOMPARE(l.status(800)["saved"].toInt(), 0);
-            QCOMPARE(l.status(800)["pending"].toInt(), 1);
-        }
+        QTest::addColumn<QString>("folder");
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("scope");
+        QTest::addColumn<QString>("area");
+        QTest::newRow("project fact") << "orchard" << "fact" << "project" << "project/orchard";
+        QTest::newRow("unscoped fact") << "orchard" << "fact" << "" << "project/orchard";
+        QTest::newRow("global fact") << "orchard" << "fact" << "global" << "general";
+        QTest::newRow("global preference") << "orchard" << "preference" << "global" << "prefs";
+        QTest::newRow("project preference") << "orchard" << "preference" << "project" << "project/orchard";
+        QTest::newRow("outside a project") << "" << "fact" << "project" << "general";
+    }
+    void learnedScope()
+    {
+        QFETCH(QString, folder);
+        QFETCH(QString, kind);
+        QFETCH(QString, scope);
+        QFETCH(QString, area);
+        TestStore f;
+        Learning l(f.db);
+        VERIFY_OK(l.configure("enable"));
+        VERIFY_OK(l.configure("routine"));
+        auto turn = payload();
+        // A relative folder is how a session outside any project arrives.
+        turn["cwd"] = folder.isEmpty() ? QString("relative") : f.env.root() + "/" + folder;
+        if (!folder.isEmpty())
+            QVERIFY(QDir().mkpath(f.env.root() + "/" + folder + "/.git"));
+        turn["prompt"] = compactPreference;
+        pair(l, turn);
+        auto item = note(compactPreference);
+        item["kind"] = kind;
+        if (!scope.isEmpty())
+            item["scope"] = scope;
+        Extractor provider{[] { return Allowance{12, 100000}; },
+                           [&](QJsonArray) { return QJsonObject{{"memories", QJsonArray{item}}}; }};
+        VERIFY_OK(l.process(provider, 800));
+        auto saved = f.store->list();
+        VERIFY_OK(saved);
+        QCOMPARE(saved->size(), 1);
+        QCOMPARE(saved->first().area, area);
     }
     void rollbackWithFiles()
     {
@@ -1303,20 +1325,28 @@ class LearningTest : public QObject
                            }};
         VERIFY_OK(l.process(provider, 800));
         QCOMPARE(l.status(800)["save_policy"].toString(), "routine");
-        QCOMPARE(l.status(800)["saved"].toInt(), 1);
-        QCOMPARE(l.status(800)["pending"].toInt(), 5);
-        QCOMPARE(f.store->list()->first().body, quote);
+        // Changes and the extractor's own doubts are saved; Undo in Activity covers mistakes.
+        QCOMPARE(l.status(800)["saved"].toInt(), 3);
+        QCOMPARE(l.status(800)["pending"].toInt(), 3);
+        QStringList bodies;
+        const auto savedNotes = f.store->list();
+        VERIFY_OK(savedNotes);
+        for (const auto &m : *savedNotes)
+            bodies << m.body;
+        QVERIFY(bodies.contains(quote));
+        QVERIFY(bodies.contains(change["body"].toString()));
+        QVERIFY(bodies.contains(uncertain["body"].toString()));
         auto pending = f.store->proposals();
         QCOMPARE(pending->first().fields.sensitivity.value(), Sensitivity::Private);
         QVERIFY(pending->at(1).flags.contains("instruction-like"));
-        QVERIFY(!pending->at(2).reason.isEmpty());
-        // The batch becomes one notification; the auto-saved note is not announced.
+        QCOMPARE(pending->at(2).reason, "Check the source before saving");
+        // The batch becomes one notification; auto-saved notes are not announced.
         auto announced = Notifications(f.db).collect();
         VERIFY_OK(announced);
         QCOMPARE(announced->size(), 1);
-        QCOMPARE(announced->first().proposalIds.size(), 5);
+        QCOMPARE(announced->first().proposalIds.size(), 3);
         QVERIFY(announced->first().key.startsWith("learn_"));
-        QCOMPARE(announced->first().title, "5 new suggestions from Codex");
+        QCOMPARE(announced->first().title, "3 new suggestions from Codex");
         auto next = payload("two");
         next["prompt"] = "I prefer to keep a local copy of each index for the test suite.";
         pair(l, next, 1000);
@@ -1334,9 +1364,10 @@ class LearningTest : public QObject
         next["turn_id"] = "three";
         pair(l, next, 1010);
         VERIFY_OK(l.process(provider, 1800));
-        QCOMPARE(f.store->list()->size(), 2);
-        QCOMPARE(f.store->proposals()->size(), 7);
-        QVERIFY(!f.store->proposals()->at(5).flags.isEmpty());
+        QCOMPARE(f.store->list()->size(), 4);
+        QCOMPARE(f.store->proposals()->size(), 5);
+        QVERIFY(!f.store->proposals()->at(3).flags.isEmpty());
+        QCOMPARE(f.store->proposals()->at(4).reason, "Check the source before saving");
     }
     void missingQuotaPauseAndRetry()
     {

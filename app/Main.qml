@@ -248,6 +248,9 @@ ApplicationWindow {
     property var libraryHints: ({})
     readonly property var currentHint: page === 0 && detailOpen && !editing ? libraryHints[current.id] : null
     property int pending: 0
+    // Tab counts. Overlaps are counted on every Activity tab, unlike `comparisons`, which hides held notes.
+    property int suggestionCount: 0
+    property int overlapCount: 0
     property bool editing: false
     property bool fresh: false
     property bool busy: false
@@ -306,7 +309,19 @@ ApplicationWindow {
         const priority = p => (p.left.pending || p.right.pending ? 8 : 0)
                            + (p.kind === "conflict" ? 4 : p.kind === "duplicate" ? 2 : 0)
                            + (p.left.agent !== p.right.agent ? 1 : 0);
-        comparisons = brain.comparisons().sort((a, b) => priority(b) - priority(a));
+        const pairs = brain.comparisons().sort((a, b) => priority(b) - priority(a));
+        overlapCount = pairs.length;
+        // Saved notes share ids with pair members, so the Saved tab must not hide them.
+        comparisons = savedView ? [] : pairs;
+        return pairs;
+    }
+    // Where recall can use a note, in words rather than an area path.
+    function reach(area) {
+        if (!area) return "";
+        if (area === "prefs") return "All projects (preference)";
+        if (area === "general") return "All projects";
+        if (area.startsWith("project/")) return area.slice(8).split("/").map(caption).join(" / ") + " only";
+        return area.split("/").map(caption).join(" / ");
     }
     function editVersion(id) {
         const suggestion = brain.browse(true, "active", "").find(m => m.id === id);
@@ -520,9 +535,10 @@ ApplicationWindow {
         const oldIndex = groups.findIndex(g => g.key === groupKey);
         const notes = keepPlace ? anchor(reviewList, session.items, "id") : null;
         const sidebar = keepPlace ? anchor(groupList, groups, "key") : null;
-        if (inbox && !savedView) {
+        let pairs = [];
+        if (inbox) {
             pending = brain.pending();
-            loadComparisons();
+            pairs = loadComparisons();
         } else {
             comparisons = [];
         }
@@ -533,6 +549,14 @@ ApplicationWindow {
             if (!prefer) detailOpen = false
         }
         dataRows = page===0 && !query.text.trim() ? library : comparing ? [] : brain.browse(inbox, savedView ? "saved" : page === 2 ? status.currentText : "active", query.text.trim());
+        if (inbox) {
+            const held = new Set();
+            for (const p of pairs)
+                for (const n of [p.left, p.right])
+                    if (n.pending) held.add(n.id);
+            const rows = savedView || comparing || query.text.trim() ? brain.browse(true, "active", "") : dataRows;
+            suggestionCount = rows.filter(m => !m.fragment && !held.has(m.id)).length;
+        }
         searchApplied = page === 0 && !!query.text.trim()
         if (searchApplied) browseAll = false
         if (keepPlace && oldIndex >= 0 && groups.length && !groups.some(g => g.key === groupKey))
@@ -584,7 +608,8 @@ ApplicationWindow {
             dataRows = [];
             page = index;
             selectedKey = "";
-            reviewMode = compareKey ? 3 : 0;
+            // Suggestions first when any wait; otherwise show what was saved automatically.
+            reviewMode = compareKey ? 3 : index === 1 && brain.pending() > 0 ? 1 : 0;
             if (compareKey) {
                 crossOnly = false
                 comparisonKey = compareKey
@@ -835,9 +860,8 @@ ApplicationWindow {
         onTriggered: {
             readLearning();
             if ((page===0 || !visible) && !editing && !exportPicker.visible && !fileText.visible && brain.libraryChanged()) refresh(current.id)
-            if (!inbox || savedView || editing) return;
             let value = brain.pending();
-            if (value !== pending)
+            if (value !== pending && inbox && !savedView && !editing)
                 refresh(current.id, inbox);
             pending = value;
         }
@@ -1138,6 +1162,7 @@ ApplicationWindow {
         id: control
         required property string symbol
         property bool active: false
+        property int count: 0
         implicitWidth: 38
         implicitHeight: 38
         Accessible.name: text
@@ -1151,6 +1176,24 @@ ApplicationWindow {
         }
         contentItem: Item {
             Glyph { anchors.centerIn: parent; symbol: control.symbol; ink: control.active ? win.accent : win.ink }
+            Rectangle {
+                objectName: control.objectName + "Count"
+                visible: control.count > 0
+                x: parent.width / 2 + 2
+                y: -3
+                width: Math.max(16, countText.implicitWidth + 8)
+                height: 16
+                radius: 8
+                color: win.accent
+                Text {
+                    id: countText
+                    anchors.centerIn: parent
+                    text: control.count > 99 ? "99+" : control.count
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                    color: win.accentInk
+                }
+            }
         }
     }
     ColumnLayout {
@@ -1257,7 +1300,7 @@ ApplicationWindow {
                 Glyph { anchors.left: parent.left; anchors.leftMargin: 11; anchors.verticalCenter: parent.verticalCenter; symbol: "plus"; ink: win.accentInk; width: 18; height: 18 }
                 onClicked: note()
             }
-            IconButton { symbol: "activity"; text: "Activity"; active: inbox; objectName: "activityButton"; onClicked: navigate(inbox ? 0 : 1) }
+            IconButton { symbol: "activity"; text: pending ? "Activity, " + pending + " to review" : "Activity"; count: pending; active: inbox; objectName: "activityButton"; onClicked: navigate(inbox ? 0 : 1) }
             IconButton {
                 symbol: "settings"
                 text: "Settings"
@@ -1382,29 +1425,59 @@ ApplicationWindow {
                             spacing: 2
                             enabled: !editing
                             Repeater {
-                                model: ["Saved", "Suggestions", "Sources", "Compare"]
+                                // Import leftovers (mode 2) open from a link inside Suggestions.
+                                // Static, so count changes never recreate the buttons.
+                                model: [{name: "Suggestions", mode: 1}, {name: "Saved", mode: 0}, {name: "Overlaps", mode: 3}]
                                 Button {
-                                    required property int index
-                                    required property string modelData
+                                    id: tab
+                                    required property var modelData
+                                    readonly property int mode: modelData.mode
+                                    readonly property int count: mode === 1 ? suggestionCount : mode === 3 ? overlapCount : 0
+                                    readonly property bool selected: mode === reviewMode || (mode === 1 && reviewMode === 2)
                                     Layout.fillWidth: true
+                                    // Equal thirds of the panel, minus its margins and spacing.
+                                    Layout.preferredWidth: (memoryPanel.width - 28) / 3
                                     horizontalPadding: 5
                                     implicitHeight: 33
-                                    objectName: "activity-" + modelData
-                                    Accessible.name: modelData
-                                    contentItem: Txt {
-                                        text: parent.modelData
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                        font.pixelSize: 13
-                                        font.weight: parent.index === reviewMode ? Font.DemiBold : Font.Normal
-                                        color: parent.index === reviewMode ? accent : muted
+                                    objectName: "activity-" + modelData.name
+                                    Accessible.name: modelData.name + (count ? ", " + count : "")
+                                    contentItem: Row {
+                                        spacing: 6
+                                        Item { width: Math.max(0, (tab.availableWidth - label.implicitWidth - (badge.visible ? badge.width + 6 : 0)) / 2); height: 1 }
+                                        Txt {
+                                            id: label
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: tab.modelData.name
+                                            font.pixelSize: 13
+                                            font.weight: tab.selected ? Font.DemiBold : Font.Normal
+                                            color: tab.selected ? accent : muted
+                                        }
+                                        Rectangle {
+                                            id: badge
+                                            objectName: "activityCount-" + tab.modelData.name
+                                            visible: tab.count > 0
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: Math.max(18, number.implicitWidth + 10)
+                                            height: 18
+                                            radius: 9
+                                            color: tab.selected ? accent : win.hoverFill
+                                            Txt {
+                                                id: number
+                                                anchors.centerIn: parent
+                                                text: tab.count
+                                                font.pixelSize: 11
+                                                font.weight: Font.DemiBold
+                                                color: tab.selected ? win.accentInk : ink
+                                            }
+                                        }
                                     }
                                     background: Rectangle {
                                         radius: 6
-                                        color: parent.index === reviewMode ? win.selectedFill : parent.hovered ? win.hoverFill : "transparent"
-                                        border.color: parent.visualFocus ? accent : "transparent"
+                                        color: tab.selected ? win.selectedFill : tab.hovered ? win.hoverFill : "transparent"
+                                        border.color: tab.visualFocus ? accent : "transparent"
                                     }
                                     onClicked: {
+                                        const index = mode;
                                         if (index === 3) {
                                             filtersOpen = false;
                                             crossOnly = false;
@@ -1590,7 +1663,7 @@ ApplicationWindow {
                         }
                         Btn {
                             visible: inbox && reviewMode === 1 && sources > 0
-                            text: "View " + sources + " source entries"
+                            text: "Review " + sources + " leftover import " + (sources === 1 ? "entry" : "entries")
                             Layout.margins: 14
                             Layout.fillWidth: true
                             enabled: !editing
@@ -1745,11 +1818,11 @@ ApplicationWindow {
                             Layout.alignment: Qt.AlignHCenter
                             font.pixelSize: 22
                             font.weight: Font.DemiBold
-                            text: comparing ? (query.text ? "No matches" : "No pairs to compare") : inbox ? (query.text || filtersOpen ? "No matches" : savedView ? "No saved suggestions" : reviewMode === 2 ? "No source entries" : "No suggestions") : page === 2 ? "Nothing archived" : query.text || areaFilter.text ? "No matches" : "Your memory library"
+                            text: comparing ? (query.text ? "No matches" : "No overlapping notes") : inbox ? (query.text || filtersOpen ? "No matches" : savedView ? "No saved suggestions" : reviewMode === 2 ? "No leftover import entries" : "No suggestions") : page === 2 ? "Nothing archived" : query.text || areaFilter.text ? "No matches" : "Your memory library"
                         }
                         Hint {
                             Layout.alignment: Qt.AlignHCenter
-                            text: comparing ? "Brain checks saved notes and pending additions on this device." : inbox ? (reviewMode === 2 ? "Imported headings and references appear here." : savedView ? "Saved suggestions appear here and in Library." : "Suggestions stay out of agent recall unless you save them.") : page === 2 ? "Archived memories stay here." : "Save a decision, a preference or a useful detail."
+                            text: comparing ? "Notes that repeat or contradict each other show up here, so you can keep one or both." : inbox ? (reviewMode === 2 ? "Imported headings and references appear here." : savedView ? "Saved suggestions appear here and in Library." : "Suggestions stay out of agent recall unless you save them.") : page === 2 ? "Archived memories stay here." : "Save a decision, a preference or a useful detail."
                         }
                         Btn {
                             visible: page === 0 || (inbox && !comparing && !learningOn && !query.text)
@@ -1809,7 +1882,8 @@ ApplicationWindow {
                                     required property int index
                                     property bool expanded: false
                                     readonly property string preview: comparisonPreview.excerpts[index] || ""
-                                    Layout.preferredWidth: 1
+                                    // Equal thirds of the panel, minus its margins and spacing.
+                                    Layout.preferredWidth: (memoryPanel.width - 28) / 3
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
                                     spacing: 10
@@ -1910,7 +1984,7 @@ ApplicationWindow {
                             }
                         }
                         Txt {
-                            text: reviewMode === 2 ? "Imported headings, keywords and references. Dismiss any you don’t need." : savedView ? (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.") : "Agents can’t use suggestions unless you save them."
+                            text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need." : savedView ? (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.") : "Agents can’t use suggestions unless you save them."
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
                             color: muted
@@ -1945,7 +2019,7 @@ ApplicationWindow {
                                     }
                                     Hint {
                                         color: accent
-                                        text: (suggestion.m.autoSaved ? "Auto-saved  ·  " : suggestion.m.action && suggestion.m.action !== "add" ? caption(suggestion.m.action) + "  ·  " : "") + caption(suggestion.m.kind) + "  ·  " + caption(suggestion.m.sensitivity)
+                                        text: (suggestion.m.autoSaved ? "Auto-saved  ·  " : suggestion.m.action && suggestion.m.action !== "add" ? caption(suggestion.m.action) + "  ·  " : "") + caption(suggestion.m.kind) + "  ·  " + caption(suggestion.m.sensitivity) + (suggestion.m.area ? "  ·  " + reach(suggestion.m.area) : "")
                                     }
                                 }
                                 Txt {
@@ -2037,7 +2111,10 @@ ApplicationWindow {
                                     color: muted
                                     font.pixelSize: 13
                                     wrapMode: Text.Wrap
-                                    text: ["Area  " + suggestion.m.area, !savedView ? "Not available to agents." : suggestion.m.sensitivity === "private" ? "Private memories require an explicit lookup in a personal folder." : suggestion.m.sensitivity === "sealed" ? "Hidden from agents." : "Available to agents in allowed folders.", suggestion.m.source_session ? "Session  " + suggestion.m.source_session : "", suggestion.m.import_batch_id ? "Batch  " + suggestion.m.import_batch_id : "", suggestion.m.reason || "", suggestion.m.id].filter(x => x).join("\n")
+                                    objectName: "details-text-" + suggestion.m.id
+                                    // The banner above already says suggestions are invisible to agents.
+                                    text: ["Used in  " + reach(suggestion.m.area),
+                                           !savedView ? "" : suggestion.m.sensitivity === "private" ? "Private: agents see it only when they search for it in a personal folder." : suggestion.m.sensitivity === "sealed" ? "Hidden from agents." : "Agents can recall it there."].filter(x => x).join("\n")
                                 }
                                 Rule {}
                             }

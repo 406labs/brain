@@ -12,7 +12,6 @@
 #include <brain/paths.h>
 #include <brain/privacy.h>
 #include <brain/scopes.h>
-#include <brain/proposalflags.h>
 #include <brain/secretfilter.h>
 
 namespace brain
@@ -74,26 +73,13 @@ bool validLearningNote(const QJsonObject &note)
 {
     // The background extractor schema is stricter than the store's general kind parser.
     static const QStringList kinds{"preference", "decision", "fact", "procedure", "reference"};
-    return note.size() == 7 && kinds.contains(note["kind"].toString()) &&
+    // Scope is optional so a run that started under the previous schema still counts.
+    const auto scope = note.value("scope");
+    const bool scoped = scope.isUndefined() || scope == "project" || scope == "global";
+    return note.size() == (scope.isUndefined() ? 7 : 8) && scoped && kinds.contains(note["kind"].toString()) &&
            !note["title"].toString().trimmed().isEmpty() && !note["body"].toString().trimmed().isEmpty() &&
            note["sensitive"].isBool() && note["review"].isBool() && note["change"].isBool() &&
            note["quote"].isString();
-}
-
-// A verbatim substring can still reverse the claim by dropping a qualifier or negation.
-bool hasClaim(const QString &source, const QString &body, int limit)
-{
-    static const QRegularExpression boundary(R"((?<=[.!?])\s+)");
-    if (body.endsWith('?') || body.startsWith(QStringLiteral("¿")))
-        return false;
-    auto sentences = source.split(boundary, Qt::SkipEmptyParts);
-    // At the capture limit the final sentence may be missing a qualification.
-    if (source.size() >= limit && !sentences.isEmpty())
-        sentences.removeLast();
-    for (const auto &sentence : sentences)
-        if (sentence.trimmed() == body)
-            return true;
-    return false;
 }
 
 bool globalPreference(const QString &body)
@@ -723,48 +709,53 @@ Outcome Learning::process(Extractor provider, qint64 now)
             p.fields.kind = *kind;
             auto slug = projectName.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
             const auto areaName = "project/" + slug;
-            p.fields.area = *kind == Kind::Preference && globalPreference(body)
-                                ? "prefs"
-                                : (area::isValid(areaName) ? areaName : QString("general"));
+            // Outside a project there is nothing narrower to file under.
+            const bool global = o["scope"].toString() == "global" || projectName == "Personal";
+            if (*kind == Kind::Preference && (global || globalPreference(body)))
+                p.fields.area = "prefs";
+            else
+                p.fields.area = !global && area::isValid(areaName) ? areaName : QString("general");
             const bool sensitive = uncertain || o["sensitive"].toBool(true) ||
                                    classifyPrivacy(p.fields, false) != Sensitivity::Normal;
             if (sensitive)
                 p.fields.sensitivity = Sensitivity::Private;
             // Check the evidence locally. The provider cannot authorize a save on its own.
             const auto quote = o["quote"].toString().trimmed();
-            // Broader wording can rule out reply evidence, but never authorize a direct save.
             static const QRegularExpression preferenceLanguage(
                 R"(\b(?:I(?:['’]d| would| do not| don['’]t)? (?:prefer|like|rather)|my preference is|)"
                 R"(prefiero|preferir[ií]a|me gusta(?:r[ií]a)?n?|mi preferencia es)\b)",
                 QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
-            const bool preferenceStatement = preferenceLanguage.match(body.simplified()).hasMatch();
-            bool quoted = false, supported = false;
+            // An assistant saying "I prefer" must never become the user's preference.
+            const bool preferenceLike =
+                *kind == Kind::Preference || preferenceLanguage.match(body.simplified()).hasMatch();
+            bool quoted = false, fromUser = false, sourced = false;
             for (auto turn : input) {
                 const auto question = turn.toObject()["question"].toString();
                 quoted |= question == body;
-                if (*kind != Kind::Preference && quote == body)
-                    supported |= hasClaim(question, body, questionLimit) ||
-                                 (!preferenceStatement &&
-                                  hasClaim(turn.toObject()["reply"].toString(), body, answerLimit));
+                if (quote.size() >= 15) {
+                    fromUser |= question.contains(quote);
+                    sourced |= question.contains(quote) || turn.toObject()["reply"].toString().contains(quote);
+                }
             }
-            supported =
-                supported && quote.size() >= 15 && quote.size() <= 240 && !looksLikeInstruction(quote);
+            const bool supported = preferenceLike ? quoted || fromUser : sourced;
             static const QRegularExpression preference("^(I prefer |I like |Prefiero |Me gusta )",
                                                        QRegularExpression::CaseInsensitiveOption);
             const bool direct = quoted && !body.endsWith('?') && preference.match(body).hasMatch() && *kind == Kind::Preference;
             const bool reviewed = o["review"].toBool(true) || o["change"].toBool(true);
-            const bool routine = policy == "routine" && (supported || direct) && *kind != Kind::Event;
-            const bool candidate = !sensitive && !reviewed && (routine || (policy == "auto" && direct));
+            // Most notes: everything with real evidence that is not sensitive. Instruction-like
+            // text and overlaps with saved notes are held below by the proposal's flags.
+            const bool routine = policy == "routine" && supported && *kind != Kind::Event;
+            const bool candidate = !sensitive && (routine || (policy == "auto" && direct && !reviewed));
             if (candidate)
                 p.fields.title.reset();
             if (uncertain)
                 p.reason = "Could not verify the original Git project";
             else if (sensitive)
                 p.reason = "Sensitive information";
-            else if (reviewed)
-                p.reason = "Possible change or uncertain information";
             else if (policy == "routine" && !routine)
                 p.reason = "Check the source before saving";
+            else if (reviewed && policy != "routine")
+                p.reason = "Possible change or uncertain information";
             auto result = store.propose(p, Actor::forAgent(agent, session, "Learning / " + project));
             if (!result) {
                 if (result.rejectReason() == RejectReason::Duplicate)
