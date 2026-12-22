@@ -2,6 +2,7 @@
 #include "../cli/guidance.h"
 #include "learner.h"
 #include "testsupport.h"
+#include <brain/recallbudget.h>
 #include <brain/documents.h>
 #include <QFile>
 #include <QJsonDocument>
@@ -66,28 +67,39 @@ private slots:
     {
         const auto learning = guidance::brief("brain", "project/player", true, 1200);
         for (const auto &part : {"separate from your built-in memory", "brain search", "brain add",
-                                 "--area project/player", "brain supersede", "inbox", "learns"})
+                                 "--area project/player", "--kind", "--title", "commits", "Save when asked, don't offer"})
             QVERIFY2(learning.contains(part), part);
-        QCOMPARE(learning.count("--title"), 2);
-        QVERIFY(!learning.contains("Run `brain` as"));
-        QVERIFY(guidance::brief("brain", {}, false, 1200).contains("project/NAME"));
-        QVERIFY(guidance::brief("brain", {}, false, 1200).contains("Save lasting decisions"));
-        // A path that is not on PATH is spelled out once.
-        QVERIFY(guidance::brief("'/Apps/My Brain/brain-cli'", {}, true, 1200).contains("Run `brain` as '/Apps/My Brain/brain-cli'."));
-        // Smaller budgets get the compact form, never an overflow.
-        QVERIFY(guidance::brief("brain", "project/player", true, 800).contains("Brain is the user's memory app"));
-        for (int limit : {300, 400, 600, 800}) {
-            const auto text = guidance::brief("brain", "project/player", true, limit);
-            QVERIFY(!text.isEmpty());
-            QVERIFY(text.contains("brain add") && text.contains("--title"));
-            QVERIFY(text.toUtf8().size() + 10 <= limit);
-        }
+        QVERIFY(!learning.contains("`brain` is"));
+        const auto manual = guidance::brief("brain", {}, false, 1200);
+        QVERIFY(manual.contains("--area AREA") && manual.contains("Save lasting preferences and decisions"));
+        QVERIFY(!manual.contains("don't offer"));
+        // A path that is not on PATH is spelled out once, unless it is too long.
+        const QString installed = "/Users/someone/Applications/Brain.app/Contents/MacOS/brain-cli";
+        QVERIFY(guidance::brief(installed, "project/player", true, 1200).contains("`brain` is " + installed + "."));
+        QVERIFY(guidance::brief("/" + QString(400, 'x'), {}, true, 1200).contains("hook settings have brain's full path"));
+        // Text that changed with the budget would let a larger budget load fewer preferences.
+        const int least = RecallBudget::SessionStart.minimum, most = RecallBudget::SessionStart.maximum;
+        for (const auto &command : {QString("brain"), QString("'/Apps/My Brain/brain-cli'"), installed, "/" + QString(400, 'x')})
+            for (const auto &area : {QString(), QString("project/player"), "project/" + QString(60, 'p'), "project/" + QString(300, 'p')})
+                for (bool learns : {true, false}) {
+                    const auto smallest = guidance::brief(command, area, learns, least);
+                    QVERIFY(smallest.contains("brain search") && smallest.contains("brain add") && smallest.contains("--kind"));
+                    QVERIFY(smallest.contains(learns ? "don't offer" : "Save lasting preferences"));
+                    QVERIFY(smallest.toUtf8().size() + 10 <= least);
+                    const auto cue = guidance::cueText(guidance::classify("remember it in the brain"), command, area);
+                    QVERIFY(cue.contains(" add ") && cue.contains(" supersede ") && cue.contains("inbox"));
+                    QVERIFY(cue.toUtf8().size() + 10 <= RecallBudget::Prompt.minimum);
+                    for (int limit = least; limit <= most; ++limit)
+                        QCOMPARE(guidance::brief(command, area, learns, limit), smallest);
+                }
         QVERIFY(guidance::brief("brain", {}, true, 100).isEmpty());
         QCOMPARE(guidance::projectArea("player"), QString("project/player"));
         QVERIFY(guidance::projectArea({}).isEmpty());
         const auto save = guidance::cueText(guidance::classify("remember it in the brain"), "brain", "project/player");
         QCOMPARE(save.count("--title"), 2);
         QVERIFY(save.contains("brain add") && save.contains("--area project/player") && save.contains("not your built-in memory"));
+        // Only the save cue explains these; the session brief leaves them out.
+        QVERIFY(save.contains("brain supersede") && save.contains("inbox"));
         QVERIFY(guidance::cueText(guidance::classify("open a PR"), "brain", {}).contains("brain search \"PR\""));
         QVERIFY(guidance::cueText(guidance::classify("refactor this"), "brain", {}).isEmpty());
     }

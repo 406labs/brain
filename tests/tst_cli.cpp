@@ -339,8 +339,7 @@ class CliTest : public QObject
         };
         // The session brief says what Brain is and how to use it, even with nothing to recall.
         const auto brief = context("session-start", "guide");
-        for (const auto &part : {"separate from your built-in memory", "search", "add", "--area project/player",
-                                 "supersede", "inbox"})
+        for (const auto &part : {"separate from your built-in memory", "search", "add", "--area project/player"})
             QVERIFY2(brief.contains(part), part);
         QVERIFY(context("session-start", "guide").isEmpty());
         // A request to remember is pointed at Brain, not the agent's own memory.
@@ -362,6 +361,9 @@ class CliTest : public QObject
         QVERIFY(small.contains("add"));
         const auto tight = context("prompt", "small", "flag an issue urgent priority for this");
         QVERIFY(tight.toUtf8().size() <= 300);
+        const auto remember = context("prompt", "small", "remember it in the brain");
+        QVERIFY(remember.toUtf8().size() <= 300);
+        QVERIFY(remember.contains("brain add") && remember.contains("brain supersede") && remember.contains("inbox"));
         json({"budget", "reset"});
         json({"budget", "--session-bytes", "1000"});
         context("session-start", "spent");
@@ -473,7 +475,10 @@ class CliTest : public QObject
         QStringList prefs;
         for (const auto &rule : {"Use the GitHub CLI for every GitHub operation instead of the connector.",
                                  "Link every pull request and ticket with a short description of what it is.",
-                                 "Write commit messages in the imperative mood and keep the subject short."})
+                                 "Write commit messages in the imperative mood and keep the subject short.",
+                                 "Ask before posting anything to a shared channel or a public page.",
+                                 "Show dates with the month spelled out so days and months never mix.",
+                                 "Prefer small focused changes over broad rewrites of working code."})
             prefs << json({"user", "add", rule, "--area", "prefs", "--kind", "preference"}).object()["id"].toString();
         QStringList notes;
         for (int i = 0; i < 3; ++i)
@@ -486,16 +491,26 @@ class CliTest : public QObject
         auto count = [](const QByteArray &out, const QStringList &ids) {
             return int(std::count_if(ids.cbegin(), ids.cend(), [&](const QString &id) { return out.contains(id.toUtf8()); }));
         };
-        // The default leaves room for the Brain brief and several short preferences.
+        // The default leaves room for the Brain brief and most of the short preferences.
         const auto roomy = start("roomy");
-        QCOMPARE(count(roomy, prefs), 3);
-        QVERIFY(roomy.contains("long-term memory"));
+        const int byDefault = count(roomy, prefs);
+        QVERIFY2(byDefault >= 4, qPrintable(QString::number(byDefault)));
+        QVERIFY(roomy.contains("separate from your built-in memory"));
+        // Longer instructions once took over at 1,150 bytes, so raising the budget lost preferences.
+        int before = 0;
+        for (int bytes : {300, 500, 800, 1000, 1100, 1150, 1200, 1600, 2000}) {
+            json({"budget", "--session-start-bytes", QString::number(bytes)});
+            const int now = count(start("sweep" + QString::number(bytes)), prefs);
+            QVERIFY2(now >= before, qPrintable(QString("%1 bytes: %2 after %3").arg(bytes).arg(now).arg(before)));
+            before = now;
+        }
+        QCOMPARE(before, int(prefs.size()));
         auto shown = json({"budget", "--session-start-bytes", "500", "--prompt-memories", "1"}).object();
         QCOMPARE(shown["session_start_bytes"].toInt(), 500);
-        // A tight budget keeps a compact brief and fewer preferences.
+        // A tight budget keeps the brief and fewer preferences.
         const auto tight = start("tight");
         QCOMPARE(count(tight, prefs), 1);
-        QVERIFY(tight.contains("brain add") && !tight.contains("long-term memory"));
+        QVERIFY(tight.contains("brain add"));
         json({"budget", "--session-start-bytes", "300"});
         QCOMPARE(count(start("smallest"), prefs), 0);
         QVERIFY(start("smallest2").contains("brain add"));
@@ -505,6 +520,23 @@ class CliTest : public QObject
         call({"budget", "--prompt-memories", "11"}, 1);
         QCOMPARE(json({"budget", "reset"}).object()["prompt_memories"].toInt(), 5);
         call({"budget", "everything"}, 2);
+    }
+    void recallBudgetLongProjectName()
+    {
+        // The instructions name the project, so a long name must not push out a short preference.
+        const auto repo = tmp.filePath(QString(60, 'p'));
+        QVERIFY(QDir().mkpath(repo + "/.git"));
+        const auto brief = json({"user", "add", "Use gh", "--area", "prefs", "--kind", "preference"}).object()["id"].toString();
+        bool loaded = false;
+        for (int bytes : {300, 340, 355, 360, 380, 400, 440, 480}) {
+            json({"budget", "--session-start-bytes", QString::number(bytes)});
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", "long" + QString::number(bytes)}, {"cwd", repo}}).toJson();
+            const bool now = call({"hook", "session-start", "--agent", "claude"}, 0, payload).contains(brief.toUtf8());
+            QVERIFY2(now || !loaded, qPrintable(QString::number(bytes)));
+            loaded = now;
+        }
+        QVERIFY(loaded);
+        json({"budget", "reset"});
     }
     void silentRecall()
     {
