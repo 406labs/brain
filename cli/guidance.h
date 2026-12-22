@@ -16,7 +16,7 @@ struct Cue {
 QString command();
 // "project/<name>" for a project folder, else empty.
 QString projectArea(const QString &projectPath);
-// Session-start text. Fits in `limit` bytes or is empty.
+// Session-start text: the same for every allowed session-start budget, empty if it exceeds `limit`.
 QString brief(const QString &command, const QString &area, bool learning, int limit);
 Cue classify(const QString &prompt);
 QString cueText(const Cue &cue, const QString &command, const QString &area);

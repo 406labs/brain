@@ -4,6 +4,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <brain/area.h>
+#include <brain/recallbudget.h>
 
 namespace brain::guidance
 {
@@ -81,6 +82,17 @@ const QRegularExpression &writePattern()
                  R"(\bgh\s+(issue|pr)\s+create\b)");
     return re;
 }
+
+const QString anyArea = QStringLiteral("AREA");
+// Leaves room for the closing tag of recalled notes.
+bool fits(const QString &text, int bytes) { return text.toUtf8().size() + 10 <= bytes; }
+QString firstFitting(const QStringList &texts, int bytes)
+{
+    for (const auto &text : texts)
+        if (fits(text, bytes))
+            return text;
+    return {};
+}
 } // namespace
 
 QString command()
@@ -102,31 +114,21 @@ QString projectArea(const QString &projectPath)
 
 QString brief(const QString &command, const QString &area, bool learning, int limit)
 {
-    const auto areaHint = area.isEmpty() ? QStringLiteral("prefs|general|project/NAME")
-                                         : area + QStringLiteral(" (or prefs, general)");
-    QString full = QStringLiteral("Brain is the user's long-term memory app, shared by their agents and separate from "
-                                  "your built-in memory.");
-    if (command != QLatin1String("brain"))
-        full += "\nRun `brain` as " + command + ".";
-    full += QStringLiteral("\n- Before writing an issue, PR or commit, or relying on project conventions: brain search "
-                           "\"TOPIC\". brain get ID shows a full note.") +
-            QStringLiteral("\n- When the user says remember, save or \"the brain\": brain add \"TEXT\" --area ") + areaHint +
-            QStringLiteral(" --title \"Short title\" --kind preference|fact|decision|procedure. Never your own memory files for this. Replace a "
-                           "note: brain supersede ID \"TEXT\" --title \"Short title\".") +
-            QStringLiteral("\n- Saves wait in Brain's inbox until the user approves them. Say so.") +
-            (learning ? QStringLiteral("\n- Brain also learns from sessions in the background, so don't offer to save "
-                                       "notes unasked.")
-                      : QStringLiteral("\n- Save lasting decisions and preferences with brain add when they come up."));
-    // The full text must leave most of a small budget for preferences, so a
-    // larger budget never recalls fewer of them.
-    if ((full.toUtf8().size() + 10) * 5 <= limit * 3)
-        return full;
-    QString compact = QStringLiteral("Brain is the user's memory app, separate from your built-in memory: brain search "
-                                     "\"TOPIC\" before issues, PRs or project conventions; brain add \"TEXT\" --area "
-                                     "AREA --title \"Short title\" when asked to remember. See brain --help.");
-    if (command != QLatin1String("brain"))
-        compact += " Run `brain` as " + command + ".";
-    return compact.toUtf8().size() + 10 <= limit ? compact : QString();
+    // Sized for the smallest budget, not the current one: text that grew with the budget would
+    // take space from preferences, and a larger budget could load fewer of them.
+    const auto text = [&](const QString &where, const QString &path) {
+        return QStringLiteral("Brain is the user's memory, separate from your built-in memory: brain search TOPIC before "
+                              "issues, PRs, commits or conventions; brain add \"TEXT\" --area ") +
+               where + QStringLiteral(" --kind KIND --title \"TITLE\".") + path +
+               (learning ? QStringLiteral(" Save when asked, don't offer.")
+                         : QStringLiteral(" Save lasting preferences and decisions."));
+    };
+    const auto path = command == QLatin1String("brain") ? QString() : " `brain` is " + command + ".";
+    const auto out = firstFitting({text(area.isEmpty() ? anyArea : area, path), text(anyArea, path),
+                                   // A path too long to spell out still leaves the agent a way to find it.
+                                   text(anyArea, QStringLiteral(" Your hook settings have brain's full path."))},
+                                  RecallBudget::SessionStart.minimum);
+    return fits(out, limit) ? out : QString();
 }
 
 Cue classify(const QString &prompt)
@@ -161,11 +163,17 @@ Cue classify(const QString &prompt)
 QString cueText(const Cue &cue, const QString &command, const QString &area)
 {
     switch (cue.intent) {
-    case Intent::Save:
-        return "The user means Brain, their memory app, not your built-in memory. Save it with " + command +
-               " add \"TEXT\" --area " + (area.isEmpty() ? QStringLiteral("prefs|general|project/NAME") : area) +
-               " --title \"Short title\" --kind preference|fact|decision|procedure, or replace a note with " + command +
-               " supersede ID \"TEXT\" --title \"Short title\". It waits in Brain's inbox for their approval.";
+    case Intent::Save: {
+        const auto text = [](const QString &run, const QString &where) {
+            return "The user means Brain, their memory app, not your built-in memory: " + run + " add \"TEXT\" --area " +
+                   where + " --kind KIND --title \"TITLE\", or to replace a note, " + run +
+                   " supersede ID \"TEXT\" --title \"TITLE\". It waits in Brain's inbox for their approval.";
+        };
+        // The session brief explains `brain` when its path is too long to repeat here.
+        return firstFitting({text(command, area.isEmpty() ? anyArea : area), text(command, anyArea),
+                             text(QStringLiteral("brain"), anyArea)},
+                            RecallBudget::Prompt.minimum);
+    }
     case Intent::Recall:
         return "The user may mean something stored in Brain, their memory app. Check with " + command +
                " search \"TOPIC\" before answering.";
