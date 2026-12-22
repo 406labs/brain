@@ -120,6 +120,15 @@ struct SearchResult
 //
 // Works on a read-only or a read-write Database. Never throws; a query without usable terms
 // returns an empty list.
+// A prompt read the way keyword search reads it: its meaningful words (no stopwords, no one- or
+// two-digit numbers) and, apart, its identifiers such as PIVN-899 or #192.
+struct PromptTerms
+{
+    QStringList words;
+    QStringList identifiers;
+};
+PromptTerms promptTerms(const QString &text);
+
 class Search
 {
 public:

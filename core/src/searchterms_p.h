@@ -43,7 +43,15 @@ struct KeywordTerm
 {
     QString text;   // as typed; FTS5 folds it the same way it folded the index
     QString folded;
+    QStringList forms; // folded singular and plural forms, `folded` first; empty means just `folded`
 };
+
+// The folded forms a word may take in a note: "issues" -> issues, issue; "priority" -> priority,
+// priorities; "versión" -> version, versions, versiones. Forms that are stopwords are left out.
+QStringList wordForms(const QString &folded);
+
+// Whether any form of `term` is among `words`.
+bool hasForm(const QStringList &words, const KeywordTerm &term);
 
 // The distinct terms of a query, in order, at most `maxTerms`.
 QList<KeywordTerm> keywordTerms(const QString &query, bool dropStopwords, int maxTerms);

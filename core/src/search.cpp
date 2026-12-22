@@ -266,7 +266,7 @@ Outcome keywordRetriever(Database &db, const Filter &filter, const QList<detail:
             for (const auto &term : terms) {
                 if (term.folded == projectArea.mid(8))
                     continue;
-                if (title.contains(term.folded)) {
+                if (detail::hasForm(title, term)) {
                     ++c.titleMatches;
                     c.localTitle |= local && term.folded.size() >= 5;
                 } else if (local && term.folded == "development" && title.contains("dev"))
@@ -277,7 +277,7 @@ Outcome keywordRetriever(Database &db, const Filter &filter, const QList<detail:
             const auto tokens = detail::significantTerms(st.text(4) + ' ' + st.text(5) + ' ' + st.text(6));
             int matches = 0;
             for (const auto &term : terms) {
-                if (tokens.contains(term.folded))
+                if (detail::hasForm(tokens, term))
                     ++matches;
             }
             // BM25 approaches zero on small collections. A complete multiword
@@ -465,10 +465,15 @@ Result<QList<SearchResult>> Search::run(const SearchRequest &request)
 
     // Allow deliberate lookups such as "the who", but never let "to" alone match a topic.
     auto keywords = detail::keywordTerms(intent.subject, true, tuning.maxKeywordTerms);
+    // A reply such as "1" or "3 and 5" picks an option. It must not match "release 1.5.1".
+    if (automatic)
+        keywords.removeIf([](const detail::KeywordTerm &k) {
+            return k.folded.size() < 3 && std::all_of(k.folded.cbegin(), k.folded.cend(), [](QChar c) { return c.isDigit(); });
+        });
     auto addAlias = [&](const QString &word) {
         if (keywords.size() < tuning.maxKeywordTerms &&
             std::none_of(keywords.cbegin(), keywords.cend(), [&](const auto &k) { return k.folded == word; }))
-            keywords.append({word, word});
+            keywords.append({word, word, {}});
     };
     if (automatic) {
         // Pull requests are often written as PRs in saved engineering notes.
@@ -540,7 +545,7 @@ Result<QList<SearchResult>> Search::run(const SearchRequest &request)
     if (!intent.toolNames.isEmpty()) {
         QList<detail::KeywordTerm> phrases;
         for (const auto &name : intent.toolNames)
-            phrases.append({name, name});
+            phrases.append({name, name, {}});
         if (auto ok = restrictTerms(m_db, filter, phrases, false); !ok)
             return ok;
     }
@@ -548,8 +553,15 @@ Result<QList<SearchResult>> Search::run(const SearchRequest &request)
     // Short, plain lookups are refinements. Preserve aliases and literal
     // identifiers such as PIVN-899, which split into multiple FTS tokens.
     const bool plainLookup = intent.toolNames.isEmpty() || (intent.toolNames.size() == 1 && keywords.size() == 2);
+    // Words folded into another word's keyword ("caches" into "cache") still count as words of
+    // the lookup, so "cache caches encryption" is a complete two-keyword lookup.
+    QSet<QString> distinctWords;
+    for (const auto &token : detail::tokenize(intent.subject))
+        if (!detail::isStopword(token.folded))
+            distinctWords.insert(token.folded);
+    const qsizetype merged = std::max<qsizetype>(0, distinctWords.size() - keywords.size());
     if (plainLookup && keywords.size() >= 2 && keywords.size() <= 3
-        && intent.subject.simplified().split(' ').size() == keywords.size()
+        && intent.subject.simplified().split(' ').size() == keywords.size() + merged
         && std::all_of(keywords.cbegin(), keywords.cend(), [](const auto &k) { return k.text.size() > 1; })) {
         const bool needBoth = tuning.focused && intent.toolNames.size() == 1 && intent.toolNames.first().size() > 3;
         if (auto ok = restrictTerms(m_db, filter, keywords, true, !needBoth); !ok)
@@ -598,6 +610,9 @@ Result<QList<SearchResult>> Search::run(const SearchRequest &request)
             // Weak semantic neighbors used to slip through on a single
             // acronym or two incidental words buried in a long import.
             if (!anchored && !close && (c.cosine || (!c.bm25 && keywords.size() > 1)))
+                continue;
+            // One plain word ("skip", "cleanup") names a topic only when a note is about it.
+            if (keywords.size() == 1 && identifiers.isEmpty() && !c.exactRank && !c.titleMatches && !close)
                 continue;
         }
         const bool passes = titleEvidence || c.fullProjectMatch || c.exactRank > 0 || (c.bm25 && *c.bm25 >= bm25Threshold)
@@ -688,11 +703,11 @@ Result<QList<SearchResult>> Search::run(const SearchRequest &request)
         r.evidence.cosine = c.cosine;
         if (mode == SearchMode::Explicit && (c.bm25 || r.evidence.exact)) {
             const QString text = r.title + '\n' + st.text(10) + '\n' + st.text(3);
-            QSet<QString> words;
+            QStringList words;
             for (const auto &word : detail::tokenize(text))
-                words.insert(word.folded);
+                words << word.folded;
             for (const auto &term : keywords) {
-                if (words.contains(term.folded))
+                if (detail::hasForm(words, term))
                     r.evidence.matchedTerms << term.text;
             }
             if (r.evidence.exact) {
@@ -708,6 +723,24 @@ Result<QList<SearchResult>> Search::run(const SearchRequest &request)
         results << r;
     }
     return results;
+}
+
+PromptTerms promptTerms(const QString &text)
+{
+    PromptTerms out;
+    QSet<QString> insideIdentifiers;
+    for (const auto &id : detail::identifierTerms(text, false, 16)) {
+        out.identifiers << id.folded;
+        for (const auto &token : detail::tokenize(id.folded))
+            insideIdentifiers.insert(token.folded);
+    }
+    for (const auto &k : detail::keywordTerms(text, true, 64)) {
+        const bool smallNumber = k.folded.size() < 3 &&
+                                 std::all_of(k.folded.cbegin(), k.folded.cend(), [](QChar c) { return c.isDigit(); });
+        if (!smallNumber && !insideIdentifiers.contains(k.folded))
+            out.words << k.folded;
+    }
+    return out;
 }
 
 } // namespace brain
