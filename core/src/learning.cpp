@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QRegularExpression>
@@ -247,19 +248,131 @@ Outcome Learning::setLimits(const QJsonObject &changes)
     return tx.commit();
 }
 
+// The first line, without a trailing \r, where harnesses put their attribution.
+static QString firstLine(QStringView text)
+{
+    const auto end = text.indexOf(u'\n');
+    return text.left(qMin(end < 0 ? text.size() : end, qsizetype(4096))).trimmed().toString();
+}
+
 bool Learning::internalPrompt(const QString &text)
 {
     // Match harness envelopes only. Discussing a handoff in a real prompt is fine.
     const auto start = QStringView(text).trimmed();
+    static const QRegularExpression relayed(R"(^\[T3 Code: .*sent this message, not the user\.\]$)");
     return start.startsWith(u"Predict the human user's next message in their own words, under 20 words.") ||
            (start.startsWith(u"Context handoff (") && start.left(160).contains(u"Provider context handoff.")) ||
-           (start.startsWith(u"[T3 Code:") && start.left(512).contains(u"sent this message, not the user."));
+           (start.startsWith(u"[T3 Code:") && relayed.match(firstLine(start)).hasMatch());
 }
 
-static bool skipLearning(const QString &text)
+// Where the JSON array starting at `from` ends, matching brackets outside strings only, so a
+// quoted reply that mentions the closing tag cannot end the block early. -1 if it never ends or
+// a bracket closes the wrong kind.
+static qsizetype arrayEnd(const QString &text, qsizetype from)
 {
-    // A scheduled job can use existing context, but it is not a user statement.
-    return Learning::internalPrompt(text) || text.trimmed().startsWith("[T3 Code: scheduled task \"scheduled-task:");
+    QString open;
+    bool inString = false, escaped = false;
+    for (auto i = from; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (inString) {
+            if (escaped)
+                escaped = false;
+            else if (c == '\\')
+                escaped = true;
+            else if (c == '"')
+                inString = false;
+        } else if (c == '"') {
+            inString = true;
+        } else if (c == '[' || c == '{') {
+            open += c;
+        } else if (c == ']' || c == '}') {
+            if (open.isEmpty() || open.back() != (c == ']' ? '[' : '{'))
+                return -1;
+            open.chop(1);
+            if (open.isEmpty())
+                return c == ']' ? i : -1;
+        }
+    }
+    return -1;
+}
+
+Learning::Quoted Learning::splitQuotes(const QString &prompt)
+{
+    static const QString open = QStringLiteral("<assistant_citations>"), close = QStringLiteral("</assistant_citations>");
+    static const QRegularExpression marker(R"(\[assistant-quote-\d+\])");
+    const bool marked = marker.match(prompt).hasMatch();
+    if (!marked && !prompt.contains(open))
+        return {prompt, {}};
+    Quoted q;
+    QString own;
+    QStringList comments;
+    qsizetype pos = 0;
+    while (true) {
+        const auto start = prompt.indexOf(open, pos);
+        if (start < 0) {
+            own += prompt.mid(pos);
+            break;
+        }
+        own += prompt.mid(pos, start - pos);
+        // The array is the payload itself, after at most a plain-text preamble. A "[" inside a
+        // JSON string or object is not it.
+        const auto body = start + open.size();
+        const auto from = prompt.indexOf('[', body);
+        static const QRegularExpression structural(R"([{}\]"])");
+        const bool plainPreamble = from >= 0 && !structural.match(prompt.mid(body, from - body)).hasMatch();
+        const auto to = plainPreamble ? arrayEnd(prompt, from) : -1;
+        const auto end = to < 0 ? -1 : prompt.indexOf(close, to);
+        QJsonParseError error;
+        const auto doc = end < 0 ? QJsonDocument() : QJsonDocument::fromJson(prompt.mid(from, to - from + 1).toUtf8(), &error);
+        if (end < 0 || !prompt.mid(to + 1, end - to - 1).trimmed().isEmpty() || error.error != QJsonParseError::NoError ||
+            !doc.isArray()) {
+            // With quote markers, a block that does not parse takes the rest of the prompt with it:
+            // passing reply text on as the user's words is worse than losing a few of them. Without
+            // markers it is just a tag the user typed.
+            if (!marked)
+                own += prompt.mid(start);
+            break;
+        }
+        for (const auto &item : doc.array()) {
+            const auto citation = item.toObject()["citation"].toObject();
+            if (const auto text = citation["text"].toString().trimmed(); !text.isEmpty())
+                q.quotes << text;
+            if (const auto comment = citation["comment"].toString().trimmed(); !comment.isEmpty())
+                comments << comment;
+        }
+        pos = end + close.size();
+    }
+    own = own.remove(marker).trimmed();
+    if (!comments.isEmpty())
+        own = (own.isEmpty() ? QString() : own + '\n') + comments.join('\n');
+    q.own = own;
+    return q;
+}
+
+// A quoted earlier reply rides along with the user's words. Only the user's words are theirs.
+static QString ownWords(const QString &text)
+{
+    return Learning::splitQuotes(text).own;
+}
+
+bool Learning::notFromUser(const QString &text)
+{
+    // Automated or relayed text can still use recalled context, but it is not a user statement.
+    if (internalPrompt(text))
+        return true;
+    const auto s = QStringView(text).trimmed();
+    // T3 states in the first line when a message came from a tool, thread or schedule, in its own
+    // words. A task name may contain brackets, so the whole line counts.
+    const auto first = firstLine(s);
+    static const QRegularExpression attribution(
+        R"(^\[T3 Code: .*(?:sent this (?:message|prompt), not the user|not (?:from )?the user typing in this chat)\.?\]$)");
+    return s.startsWith(u"[T3 Code: scheduled task \"scheduled-task:") || attribution.match(first).hasMatch() ||
+           s.startsWith(u"<task-notification>") ||
+           (s.startsWith(u"Delegated task \"") && first.contains(u" in child thread ")) ||
+           s.startsWith(u"Continue where you left off. Your last turn was cut short") ||
+           (s.startsWith(u"Update on pull request #") && s.left(400).contains(u"which T3 Code is watching for you")) ||
+           s.startsWith(u"## Memory Writing Agent:") ||
+           (s.startsWith(u"[assistant-quote-") && ownWords(text).isEmpty());
 }
 
 QString Learning::turnId(const QJsonObject &payload) const
@@ -289,8 +402,10 @@ Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now)
     if (!enabled())
         return {};
     auto text = p[completed ? "last_assistant_message" : "prompt"].toString().trimmed();
-    if (!completed && skipLearning(text))
+    if (!completed && notFromUser(text))
         return {};
+    if (!completed)
+        text = ownWords(text);
     if (turn.isEmpty())
         return countEvents(db, key("capture/missing_id"), 1);
     const auto project = safeProject(p["cwd"].toString());
@@ -609,11 +724,12 @@ Outcome Learning::process(Extractor provider, qint64 now)
     BRAIN_TRY(cleanup.status());
     // Older builds queued synthetic requests. Exclude them before computing idle
     // time and before any excerpts can reach a provider.
-    auto legacy = db.prepare("SELECT id,substr(question,1,512) FROM learning_turns WHERE provider=?");
+    // The whole question: a quote block can push the user's own comment past any prefix.
+    auto legacy = db.prepare("SELECT id,question FROM learning_turns WHERE provider=?");
     legacy.bind(1, agent);
     QList<qint64> internal;
     while (legacy.next())
-        if (skipLearning(legacy.text(1)))
+        if (notFromUser(legacy.text(1)))
             internal.append(legacy.int64Value(0));
     BRAIN_TRY(legacy.outcome());
     for (auto id : internal) {
@@ -656,7 +772,8 @@ Outcome Learning::process(Extractor provider, qint64 now)
     QMap<qint64, QString> selected;
     int size = 0;
     while (rows.next()) {
-        auto prompt = rows.text(1), reply = rows.text(2);
+        // Older builds stored quote envelopes whole. The quoted reply is not the user's.
+        auto prompt = ownWords(rows.text(1)), reply = rows.text(2);
         if (size + prompt.size() + reply.size() > 14000)
             break;
         auto digest = QString::fromLatin1(
@@ -664,7 +781,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
                 .toHex());
         digest.prepend(spec->settingPrefix);
         auto known = db.prepare("SELECT 1 FROM learning_seen WHERE digest=?");
-        bool skip = known.bind(1, digest).next() || selected.values().contains(digest) ||
+        bool skip = prompt.isEmpty() || known.bind(1, digest).next() || selected.values().contains(digest) ||
                     !SecretFilter::check(prompt) || !SecretFilter::check(reply);
         BRAIN_TRY(known.outcome());
         selected.insert(rows.int64Value(0), digest);

@@ -1917,10 +1917,11 @@ class WindowTest : public QObject
             QStringList ids;
             for (const auto &row : rows)
                 ids << row.toMap()["id"].toString();
-            // Only the plural also matches the note that mentions the word.
-            QCOMPARE(ids.size(), query == "preferences" ? 3 : 2);
+            // Singular and plural both match the note that mentions the word; the abbreviation does not.
+            const bool word = query != "prefs";
+            QCOMPARE(ids.size(), word ? 3 : 2);
             QCOMPARE(QSet<QString>(ids.cbegin(), ids.cbegin() + 2), (QSet<QString>{cli->id, tone->id}));
-            if (query == "preferences")
+            if (word)
                 QCOMPARE(ids.last(), mention->id);
             QCOMPARE(rows.first().toMap()["matchLabel"].toString(), "In topic · Preferences");
         }

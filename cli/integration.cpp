@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QSet>
 #include <QRegularExpression>
 #include <algorithm>
 #include <brain/secretfilter.h>
@@ -48,6 +49,29 @@ QRegularExpression wordPattern(const QString &word)
                               R"((?![\p{L}\p{N}_]))", QRegularExpression::CaseInsensitiveOption);
 }
 
+bool isFollowUp(const QString &prompt);
+
+enum class Reply {
+    None,     // a request of its own
+    FollowUp, // a question that points back: "can you fix it?", "what about the tests?"
+    Short,    // too few words to stand alone: "1", "skip for now", "sorry `macos`", "same for #192"
+};
+
+Reply replyKind(const QString &prompt)
+{
+    if (prompt.isEmpty() || prompt.size() > 120 || prompt.startsWith('/') || prompt.contains('\n'))
+        return Reply::None;
+    const auto terms = promptTerms(prompt);
+    // A bare identifier ("#12", "PIVN-985", "src/that.h?") names a new topic, asked or not.
+    if (terms.words.isEmpty() && !terms.identifiers.isEmpty())
+        return Reply::None;
+    // Counting words works in any language and phrasing. A short question can still stand
+    // alone ("what time is it?"), so questions must point back to count as follow-ups.
+    if (!prompt.contains('?') && terms.words.size() <= 2)
+        return Reply::Short;
+    return isFollowUp(prompt) ? Reply::FollowUp : Reply::None;
+}
+
 bool isFollowUp(const QString &prompt)
 {
     if (prompt.isEmpty() || prompt.size() > 120 || prompt.startsWith('/') || prompt.contains('\n'))
@@ -66,22 +90,56 @@ bool isFollowUp(const QString &prompt)
 
 // Only a turn pointer and a folder fingerprint go into the session cache. The
 // excerpts stay in the existing local queue and expire with it.
-void addContext(Learning &learner, const QJsonObject &payload, QJsonObject &state, SearchRequest &r)
+bool addContext(Learning &learner, const QJsonObject &payload, QJsonObject &state, SearchRequest &r, Reply reply)
 {
     const auto previous = state.take("topic").toObject();
     const auto turn = learner.turnId(payload);
     if (turn.isEmpty() || r.query.isEmpty() || r.query.startsWith('/') ||
         !learner.enabled() || !SecretFilter::check(payload["prompt"].toString()))
-        return;
+        return false;
     const auto folder = QString::fromLatin1(QCryptographicHash::hash(
         r.scope.folder.original.toUtf8(), QCryptographicHash::Sha256).toHex());
     state["topic"] = QJsonObject{{"turn", turn}, {"folder", folder}};
-    if (previous["folder"] != folder || previous["turn"] == turn || !isFollowUp(r.query))
-        return;
+    if (previous["folder"] != folder || previous["turn"] == turn || reply == Reply::None)
+        return false;
     const auto context = learner.recallContext(payload["session_id"].toString(), previous["turn"].toString(),
                                                QDateTime::currentSecsSinceEpoch());
-    if (!context.isEmpty())
-        r.query += " " + context;
+    if (context.isEmpty())
+        return false;
+    r.query += " " + context;
+    return true;
+}
+
+struct NoteWords {
+    QStringList words; // every word and number, in order: "on" and "off" are different rules
+    bool negated = false;
+};
+
+NoteWords noteWords(const QString &text)
+{
+    static const QRegularExpression word(R"([\p{L}\p{N}]+)", QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression negation(
+        R"(\b(?:not|no|never|cannot|without|avoid|\w+n['’]t|nunca|jam[aá]s|tampoco|sin|evita\w*)\b)",
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    NoteWords out;
+    out.negated = negation.match(text).hasMatch();
+    for (auto it = word.globalMatch(text.toCaseFolded()); it.hasNext();)
+        out.words << it.next().captured();
+    return out;
+}
+
+// A note adds nothing when all of its words already appear, in the same order, in a note just
+// shown: "Do X" behind "Do X except on Fridays", never the other way round. Anything looser
+// merges rules that differ by one word or by direction (on/off, staging to production).
+bool restates(const NoteWords &candidate, const NoteWords &shown)
+{
+    if (candidate.negated != shown.negated || candidate.words.size() < 3)
+        return false;
+    qsizetype next = 0;
+    for (const auto &w : shown.words)
+        if (next < candidate.words.size() && candidate.words.at(next) == w)
+            ++next;
+    return next == candidate.words.size();
 }
 
 // Rules for the issue or PR the agent is about to write. Their wording rarely
@@ -383,7 +441,18 @@ int hook(QString op, QString agent)
         text = guidance::brief(command, area, learning, limit);
         state["brief"] = true;
     }
-    const auto cue = start ? guidance::Cue{} : guidance::classify(payload["prompt"].toString().trimmed());
+    const auto prompt = payload["prompt"].toString().trimmed();
+    const auto quoted = Learning::splitQuotes(prompt);
+    // Only the user's own words can ask to save or recall. A quoted reply may still show that an
+    // issue or PR is being written, which only brings the conventions for it.
+    guidance::Cue cue;
+    if (!start && !Learning::notFromUser(prompt)) {
+        cue = guidance::classify(quoted.own);
+        if (cue.intent == guidance::Intent::None && !quoted.quotes.isEmpty())
+            if (const auto writing = guidance::classify(quoted.quotes.join('\n'));
+                writing.intent == guidance::Intent::Write)
+                cue = writing;
+    }
     if (const auto line = guidance::cueText(cue, command, area);
         !line.isEmpty() && line.toUtf8().size() + 10 <= limit)
         text = line;
@@ -391,10 +460,16 @@ int hook(QString op, QString agent)
     r.scope = *scope;
     r.mode = SearchMode::Injection;
     r.limit = 20;
-    r.query = start ? "" : payload["prompt"].toString().trimmed().left(4000);
+    // Quoted replies are what the user is pointing at. Their JSON envelope is not.
+    r.query = start ? ""
+                    : (quoted.quotes.isEmpty() ? quoted.own : (quoted.own + '\n' + quoted.quotes.join('\n')).trimmed())
+                          .left(4000);
+    const auto reply = start || !quoted.quotes.isEmpty() ? Reply::None : replyKind(r.query);
     const bool updateTopic = !start && (learning || state.contains("topic"));
+    // Without the previous turn, a short reply is searched as it is. The search gate keeps "1" or
+    // "skip" from matching anything.
     if (updateTopic)
-        addContext(learner, payload, state, r);
+        (void)addContext(learner, payload, state, r, reply);
     QList<SearchResult> results;
     // Session start carries global preferences from `prefs` plus the preferences saved in the
     // project areas this folder can see, so a project's own rules stay with that project.
@@ -467,10 +542,17 @@ int hook(QString op, QString agent)
     }
     QStringList emitted;
     QList<SearchResult> selected;
+    QList<NoteWords> shown;
     int n = 0;
     const int most = start ? 8 : allowance.promptMemories;
     for (const auto &m : results) {
         if (state.value(m.id).toInt() == m.rev)
+            continue;
+        // Two notes saying the same thing under different IDs cost space and add nothing.
+        const auto words = noteWords(m.snippet == m.title ? m.title : m.title + ' ' + m.snippet);
+        // Only this injection skips it. The match is approximate, so a later prompt about it still
+        // gets the note itself.
+        if (std::any_of(shown.cbegin(), shown.cend(), [&](const auto &other) { return restates(words, other); }))
             continue;
         QString line = "\n[" + m.id + " · " + m.area + " · " + toText(m.provenance) + "] " + m.title.left(80);
         if (m.snippet != m.title)
@@ -484,6 +566,7 @@ int hook(QString op, QString agent)
         state[m.id] = m.rev;
         emitted << m.id;
         selected << m;
+        shown << words;
         if (++n == most)
             break;
     }

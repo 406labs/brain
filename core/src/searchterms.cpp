@@ -1,5 +1,6 @@
 #include "searchterms_p.h"
 
+#include <QHash>
 #include <QRegularExpression>
 #include <QSet>
 
@@ -317,31 +318,111 @@ SearchIntent searchIntent(const QString &query, bool allowImplicit)
 
 QList<KeywordTerm> keywordTerms(const QString &query, bool dropStopwords, int maxTerms)
 {
+    // "plans planes plane" is one keyword in any order: a word joins every keyword it shares a
+    // form with. Counted twice, one stored word would pass for two.
     QList<KeywordTerm> out;
-    QSet<QString> seen;
     const QList<Token> tokens = tokenize(query);
     for (const Token &token : tokens) {
-        if (out.size() >= maxTerms)
-            break;
         if (dropStopwords && isStopword(token.folded))
             continue;
-        if (seen.contains(token.folded))
-            continue;
-        seen.insert(token.folded);
-        out << KeywordTerm{query.mid(token.start, token.length), token.folded};
+        KeywordTerm term{query.mid(token.start, token.length), token.folded, wordForms(token.folded)};
+        qsizetype into = -1;
+        for (qsizetype i = 0; i < out.size();) {
+            const bool shared = std::any_of(term.forms.cbegin(), term.forms.cend(),
+                                            [&](const QString &f) { return out.at(i).forms.contains(f); });
+            if (!shared) {
+                ++i;
+                continue;
+            }
+            if (into < 0) {
+                into = i++;
+                continue;
+            }
+            for (const auto &f : out.at(i).forms)
+                if (!out[into].forms.contains(f))
+                    out[into].forms << f;
+            out.removeAt(i);
+        }
+        if (into >= 0) {
+            for (const auto &f : term.forms)
+                if (!out[into].forms.contains(f))
+                    out[into].forms << f;
+        } else if (out.size() < maxTerms) {
+            out << term;
+        }
     }
     return out;
+}
+
+QStringList wordForms(const QString &folded)
+{
+    QStringList out{folded};
+    // Only plain words. Codes such as v2 or PIVN-899 are matched as typed.
+    if (folded.size() < 3 || !std::all_of(folded.cbegin(), folded.cend(), [](QChar c) { return c.isLetter(); }))
+        return out;
+    // Words that end in s without being plurals of anything.
+    // "windows" in these notes is nearly always the platform, not more than one window.
+    static const QSet<QString> invariant{"news", "series", "species", "always", "perhaps", "sometimes", "whereas",
+                                         "towards", "besides", "canvas", "atlas", "chaos", "lens", "yes", "gas",
+                                         "windows"};
+    const auto add = [&](const QString &form) {
+        if (form.size() >= 3 && !out.contains(form) && !isStopword(form) && !invariant.contains(form))
+            out << form;
+    };
+    const auto vowel = [](QChar c) { return QStringLiteral("aeiou").contains(c); };
+    // English adds -es after these (boxes, branches). Spanish adds it after a consonant
+    // (versiones, papeles), but only longer stems: "files" is not a plural of "fil".
+    const auto takesEs = [&](const QString &stem) {
+        return stem.endsWith(QLatin1Char('s')) || stem.endsWith(QLatin1Char('x')) || stem.endsWith(QLatin1Char('z')) ||
+               stem.endsWith(QLatin1String("ch")) || stem.endsWith(QLatin1String("sh")) ||
+               (stem.size() >= 4 && QStringLiteral("nrldj").contains(stem.back()));
+    };
+    if (folded.endsWith(QLatin1Char('s'))) {
+        if (folded.endsWith(QLatin1String("ss")))
+            add(folded + QLatin1String("es"));
+        if (folded.endsWith(QLatin1String("ss")) || folded.endsWith(QLatin1String("us")) ||
+            folded.endsWith(QLatin1String("is")) || invariant.contains(folded))
+            return out;
+        add(folded.chopped(1));
+        if (folded.endsWith(QLatin1String("es")) && takesEs(folded.chopped(2)))
+            add(folded.chopped(2));
+        if (folded.endsWith(QLatin1String("ies")))
+            add(folded.chopped(3) + QLatin1Char('y'));
+    } else {
+        if (folded.endsWith(QLatin1Char('y')) && !vowel(folded.at(folded.size() - 2)))
+            add(folded.chopped(1) + QLatin1String("ies"));
+        else if (!folded.endsWith(QLatin1Char('x')) && !folded.endsWith(QLatin1Char('z')) &&
+                 !folded.endsWith(QLatin1String("ch")) && !folded.endsWith(QLatin1String("sh")))
+            add(folded + QLatin1Char('s'));
+        if (takesEs(folded))
+            add(folded + QLatin1String("es"));
+    }
+    return out;
+}
+
+bool hasForm(const QStringList &words, const KeywordTerm &term)
+{
+    if (term.forms.isEmpty())
+        return words.contains(term.folded);
+    return std::any_of(term.forms.cbegin(), term.forms.cend(), [&](const QString &f) { return words.contains(f); });
 }
 
 QString ftsQuery(const QList<KeywordTerm> &terms, bool requireAll)
 {
     QString out;
+    const auto quote = [](QString text) { return '"' + text.replace(QLatin1Char('"'), QLatin1String("\"\"")) + '"'; };
     for (const KeywordTerm &term : terms) {
-        QString quoted = term.text;
-        quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
         if (!out.isEmpty())
             out += requireAll ? QLatin1String(" AND ") : QLatin1String(" OR ");
-        out += QLatin1Char('"') + quoted + QLatin1Char('"');
+        if (term.forms.size() < 2) {
+            out += quote(term.text);
+            continue;
+        }
+        // Any form counts as the term: ("issues" OR "issue").
+        QStringList alternatives{quote(term.text)};
+        for (const auto &form : term.forms.mid(1))
+            alternatives << quote(form);
+        out += QLatin1Char('(') + alternatives.join(QLatin1String(" OR ")) + QLatin1Char(')');
     }
     return out;
 }
@@ -474,15 +555,19 @@ QString snippet(const QString &body, const QList<KeywordTerm> &terms, const QLis
         }
     }
     if (anchorStart < 0 && !terms.isEmpty()) {
-        QSet<QString> wanted;
-        for (const KeywordTerm &term : terms)
-            wanted.insert(term.folded);
+        // Each form leads back to the keyword it came from, so "issues" finds "issue".
+        QHash<QString, QString> wanted;
+        for (const KeywordTerm &term : terms) {
+            wanted.insert(term.folded, term.folded);
+            for (const auto &form : term.forms)
+                wanted.insert(form, term.folded);
+        }
 
         QList<Token> hits;
         const QList<Token> tokens = tokenize(plain);
         for (const Token &token : tokens) {
-            if (wanted.contains(token.folded))
-                hits << token;
+            if (const auto it = wanted.constFind(token.folded); it != wanted.constEnd())
+                hits << Token{token.start, token.length, *it};
         }
         const qsizetype span = maxChars * 3 / 4;
         int best = 0;
@@ -501,7 +586,7 @@ QString snippet(const QString &body, const QList<KeywordTerm> &terms, const QLis
                 anchorStart = hits.at(i).start;
                 anchorEnd = end;
             }
-            if (best == wanted.size())
+            if (best == terms.size())
                 break;
         }
     }
@@ -559,7 +644,7 @@ QString recallSnippet(const QString &body, const QList<KeywordTerm> &terms,
         const auto words = significantTerms(sentence);
         int score = 0;
         for (const auto &term : terms)
-            score += words.contains(term.folded);
+            score += hasForm(words, term);
         // Introductions often state the policy before a longer list of steps.
         if (bestScore == -1 && score >= 2 && sentence.size() <= maxChars)
             ++score;

@@ -87,6 +87,11 @@ private slots:
     void likeWildcardsAreLiteral();
     void diacritics_data();
     void diacritics();
+    void pluralForms_data();
+    void pluralForms();
+    void pluralFormsSkipStopwords();
+    void pluralFormsStayDistinct();
+    void pluralFormsInRecall();
     void stopwordOnlyQueries();
     void naturalLanguageLookup();
     void shortRefinements();
@@ -758,6 +763,107 @@ void SearchTest::diacritics()
         search.setTuning(tuning);
         QCOMPARE(idsOf(run(search, request(query, mode))), QStringList{wanted.id});
     }
+}
+
+void SearchTest::pluralForms_data()
+{
+    QTest::addColumn<QString>("stored");
+    QTest::addColumn<QString>("query");
+
+    QTest::newRow("issues finds issue") << QStringLiteral("Set the issue type with the API.") << QStringLiteral("issues");
+    QTest::newRow("issue finds issues") << QStringLiteral("Triage new issues every week.") << QStringLiteral("issue");
+    QTest::newRow("labels finds label") << QStringLiteral("Never create a priority label.") << QStringLiteral("labels");
+    QTest::newRow("priority finds priorities") << QStringLiteral("Assign priorities after triage.") << QStringLiteral("priority");
+    QTest::newRow("priorities finds priority") << QStringLiteral("Every bug gets a priority.") << QStringLiteral("priorities");
+    QTest::newRow("branch finds branches") << QStringLiteral("Delete merged branches.") << QStringLiteral("branch");
+    QTest::newRow("boxes finds box") << QStringLiteral("The spare box is in the attic.") << QStringLiteral("boxes");
+    QTest::newRow("notas finds nota") << QStringLiteral("Guarda la nota en el cajón.") << QStringLiteral("notas");
+    QTest::newRow("versiones finds versión") << QStringLiteral("La versión mínima es macOS 15.") << QStringLiteral("versiones");
+    QTest::newRow("papel finds papeles") << QStringLiteral("Los papeles del coche están en la guantera.") << QStringLiteral("papel");
+}
+
+void SearchTest::pluralForms()
+{
+    QFETCH(QString, stored);
+    QFETCH(QString, query);
+
+    const Memory wanted = add(stored);
+    add(QStringLiteral("Otra nota sin relación."));
+    for (const SearchMode mode : {SearchMode::Explicit, SearchMode::Injection}) {
+        Search search(t->db, t->clock);
+        SearchTuning tuning;
+        tuning.bm25Threshold = ModeValue{0.0, 0.0};
+        search.setTuning(tuning);
+        QVERIFY2(idsOf(run(search, request(query, mode))).contains(wanted.id), qPrintable(query));
+    }
+}
+
+void SearchTest::pluralFormsStayDistinct()
+{
+    addFiller(25);
+    const auto rule = add("This project keeps a long list of conventions for its tracker, its releases, its builds, its "
+                          "nightly jobs and its documentation, collected over several years of work. An issue must "
+                          "have a label before triage.", "general", "Tracker conventions");
+    const auto cache = add("The build tool keeps its cache in the home folder.", "general", "Build tool");
+    const auto fresh = add("Start each new repository from the template.", "general", "New repository setup");
+    Search search(t->db, t->clock);
+    auto tuning = search.tuning();
+    tuning.focused = true;
+    search.setTuning(tuning);
+    // The excerpt shows the sentence the plural forms matched.
+    const auto found = run(search, request("issues labels", SearchMode::Explicit));
+    QVERIFY(idsOf(found).contains(rule.id));
+    QVERIFY(found.first().snippet.contains("label before triage"));
+    // Two forms of one word are one keyword, so the one-word rule still asks for a note about it.
+    QVERIFY(!idsOf(run(search, request("cache", SearchMode::Injection))).contains(cache.id));
+    QVERIFY(!idsOf(run(search, request("cache caches", SearchMode::Injection))).contains(cache.id));
+    // "news" is not a plural of "new", in either direction, and "windows" is usually the platform.
+    QVERIFY(!idsOf(run(search, request("news", SearchMode::Injection))).contains(fresh.id));
+    const auto digest = add("Read the weekly digest on Mondays.", "general", "News digest");
+    const auto window = add("Remember where each window was.", "general", "Window positions");
+    for (const auto mode : {SearchMode::Explicit, SearchMode::Injection}) {
+        QVERIFY(!idsOf(run(search, request("new", mode))).contains(digest.id));
+        QVERIFY(!idsOf(run(search, request("windows", mode))).contains(window.id));
+    }
+    // Overlapping forms are one keyword whichever comes first.
+    const auto styles = add("Every widget inherits one base class from the theme module.", "general", "Theme module");
+    for (const auto &query : {"class classes", "classes class"})
+        QVERIFY2(!idsOf(run(search, request(query, SearchMode::Injection))).contains(styles.id), query);
+    // A word that bridges two others joins all three into one keyword, in any order.
+    const auto travel = add("The plan is in the folder.", "general", "Travel documents");
+    for (const auto &query : {"plans plane planes", "planes plane plans", "plans planes plane"})
+        QVERIFY2(!idsOf(run(search, request(query, SearchMode::Injection))).contains(travel.id), query);
+    const auto release = add("La version mínima depende del instalador.", "general", "Instalador");
+    QCOMPARE(idsOf(run(search, request("versions versiones", SearchMode::Injection))).contains(release.id),
+             idsOf(run(search, request("version", SearchMode::Injection))).contains(release.id));
+}
+
+void SearchTest::pluralFormsSkipStopwords()
+{
+    // "notes" less its ending is "not", which nearly every note contains.
+    add(QStringLiteral("It is not ready yet."));
+    const Memory notes = add(QStringLiteral("Meeting notes live in the shared folder."));
+    Search search(t->db, t->clock);
+    SearchTuning open;
+    open.bm25Threshold = ModeValue{0.0, 0.0};
+    search.setTuning(open);
+    QCOMPARE(idsOf(run(search, request(QStringLiteral("notes"), SearchMode::Injection))), QStringList{notes.id});
+}
+
+void SearchTest::pluralFormsInRecall()
+{
+    // A long prompt needs two of its words in a note. Here only "label" is written the same way.
+    addFiller(25);
+    const auto fields = add("In the org, issue type and Priority are org-level fields. Never create a priority label.",
+                            "project/player", "GitHub issue type and priority are org fields");
+    add("Window size is restored on launch.", "project/player", "Window settings");
+    Search search(t->db, t->clock);
+    auto tuning = search.tuning();
+    tuning.focused = true;
+    search.setTuning(tuning);
+    auto q = request("list me the issues to triage in this repo (triage label)", SearchMode::Injection);
+    q.scope.folder.repoName = "player";
+    QCOMPARE(idsOf(run(search, q)), QStringList{fields.id});
 }
 
 void SearchTest::stopwordOnlyQueries()
