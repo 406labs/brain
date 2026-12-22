@@ -29,6 +29,8 @@ Result<Reconciliation> reconcile(Database &db, const QString &focus = {},
 Result<QJsonObject> reconcileLibrary(Database &db, bool dry);
 // Only saved, unedited Normal notes with an explicit expiry or an identical survivor.
 Result<int> maintainLibrary(Database &db, const Clock &clock = SystemClock::instance());
-Outcome resolvePair(Database &db, const QString &key, const QString &choice);
+// choice is "both" or the id of the side to remove. "both" also saves each pending side; their
+// new memory ids go to saved. Pairs are advice: they never stop a suggestion from being saved.
+Outcome resolvePair(Database &db, const QString &key, const QString &choice, QStringList *saved = nullptr);
 Result<bool> duplicateBody(Database &db, const Proposal &incoming);
 } // namespace brain

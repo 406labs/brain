@@ -595,6 +595,11 @@ Result<Reconciliation> reconcile(Database &db, const QString &focus, const Memor
                     if (old.isEmpty() || old == "overlap" || why.kind == "conflict") {
                         hint["kind"] = why.kind;
                         hint["pair"] = key;
+                        // Only a saved note can be opened from the library.
+                        if (const Note &other = side == &a ? b : a; !other.pending())
+                            hint["other"] = other.id;
+                        else
+                            hint.remove("other");
                         report.hints[side->id] = hint;
                     }
                 }
@@ -661,7 +666,7 @@ Outcome removeSide(Store &store, const QJsonObject &side)
 }
 } // namespace
 
-Outcome resolvePair(Database &db, const QString &key, const QString &choice)
+Outcome resolvePair(Database &db, const QString &key, const QString &choice, QStringList *saved)
 {
     Transaction tx(db);
     BRAIN_TRY(tx.status());
@@ -673,9 +678,20 @@ Outcome resolvePair(Database &db, const QString &key, const QString &choice)
         const auto pair = item.toObject();
         if (pair["key"] != key)
             continue;
-        if (choice == "both")
+        if (choice == "both") {
             BRAIN_TRY(store.setSetting("compared/" + key, "both"));
-        else if (choice == pair["left"].toObject()["id"] || choice == pair["right"].toObject()["id"]) {
+            // "Both valid" means keep both, so the pending sides are saved too.
+            for (const char *name : {"left", "right"}) {
+                const auto side = pair[name].toObject();
+                if (!side["pending"].toBool())
+                    continue;
+                auto accepted = store.accept(side["id"].toString(), Actor::user());
+                if (!accepted)
+                    return accepted.outcome();
+                if (saved)
+                    saved->append(accepted->memory.id);
+            }
+        } else if (choice == pair["left"].toObject()["id"] || choice == pair["right"].toObject()["id"]) {
             auto side = pair[choice == pair["left"].toObject()["id"] ? "left" : "right"].toObject();
             BRAIN_TRY(removeSide(store, side));
         } else

@@ -9,10 +9,12 @@
 #include <QUuid>
 #include <brain/area.h>
 #include <brain/backup.h>
+#include <brain/batches.h>
 #include <brain/documents.h>
 #include <brain/imports.h>
 #include <brain/privacy.h>
 #include <brain/reconcile.h>
+#include <brain/review.h>
 #include <brain/secretfilter.h>
 #include <brain/store.h>
 
@@ -212,12 +214,15 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
         else
             return result.outcome();
     }
-    int held = 0;
-    if (added) {
-        auto scan = reconcile(db);
-        if (!scan)
-            return scan.outcome();
-        held = incoming.intersect(scan->held).size();
+    int review = 0;
+    for (const auto &pid : std::as_const(incoming)) {
+        auto row = store.proposal(pid);
+        if (!row)
+            return row.outcome();
+        auto reasons = reviewReasons(db, *row);
+        if (!reasons)
+            return reasons.outcome();
+        review += !reasons->isEmpty();
     }
     if (!dry && added) {
         auto row = db.prepare("INSERT INTO import_batches(id,source,created_at,count) VALUES(?,?,?,?)");
@@ -235,7 +240,7 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
                        {"dry_run", dry},
                        {"privacy", privacy},
                        {"proposed", added},
-                       {"held_for_comparison", held},
+                       {"needs_review", review},
                        {"duplicates", duplicates},
                        {"rejected", rejected},
                        {"checked", checked}};
@@ -287,6 +292,20 @@ Result<QJsonObject> undoImport(Database &db, QString id)
             auto archived = store.archive(m->id, m->rev, Actor::user(), "Import rollback");
             if (!archived)
                 return archived.outcome();
+            // A conflict card's "Replace old" archived another note with this save: bring it back.
+            auto link = conflictReplaced(store, p.id);
+            if (!link)
+                return link.outcome();
+            if (!link->isEmpty()) {
+                auto old = store.get(link->at(0));
+                if (!old)
+                    return old.outcome();
+                if (old->status != MemoryStatus::Archived || old->rev != link->at(1).toInt())
+                    return Outcome::conflict("A replaced note changed since. Nothing was rolled back.");
+                auto restored = store.restore(old->id, Actor::user(), old->rev, "Import rollback");
+                if (!restored)
+                    return restored.outcome();
+            }
             ++removed;
         }
     }

@@ -13,6 +13,7 @@
 #include <brain/learning.h>
 #include <brain/paths.h>
 #include <brain/privacy.h>
+#include <brain/review.h>
 #include <brain/scopes.h>
 #include <brain/secretfilter.h>
 
@@ -861,7 +862,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
             const bool direct = quoted && !body.endsWith('?') && preference.match(body).hasMatch() && *kind == Kind::Preference;
             const bool reviewed = o["review"].toBool(true) || o["change"].toBool(true);
             // Most notes: everything with real evidence that is not sensitive. Instruction-like
-            // text and overlaps with saved notes are held below by the proposal's flags.
+            // text, overlaps with saved notes and conflicting values stay in Suggestions below.
             const bool routine = policy == "routine" && supported && *kind != Kind::Event;
             const bool candidate = !sensitive && (routine || (policy == "auto" && direct && !reviewed));
             // An auto-saved title reaches recall without a human checking it.
@@ -885,8 +886,17 @@ Outcome Learning::process(Extractor provider, qint64 now)
                     return result.outcome();
                 continue;
             }
-            if (candidate && result->action == ProposalAction::Add && result->flags.isEmpty() &&
-                result->fields.sensitivity == Sensitivity::Normal) {
+            // Learned notes keep a stricter bar than authorized imports: a "similar:" flag (a saved
+            // note already covers it) also leaves the note in Suggestions.
+            bool ready = candidate && result->action == ProposalAction::Add && result->flags.isEmpty() &&
+                         result->fields.sensitivity == Sensitivity::Normal;
+            if (ready) {
+                auto reasons = reviewReasons(db, *result);
+                if (!reasons)
+                    return reasons.outcome();
+                ready = reasons->isEmpty();
+            }
+            if (ready) {
                 auto accepted = store.accept(result->id, Actor::user());
                 if (!accepted && accepted.outcome().isConflict()) {
                     ++pending;

@@ -232,13 +232,14 @@ class CliTest : public QObject
         QCOMPARE(json({"get", id}).object()["rev"].toInt(), 1);
         json({"update", id, "--text", "Another note", "--rev", "1"});
         json({"user", "update", id, "--text", "Third note", "--rev", "1"});
-        call({"inbox", "accept", "--all"}, 4);
+        // The update was proposed against revision 1, so it conflicts even when marked reviewed.
+        call({"inbox", "accept", "--all", "--reviewed"}, 4);
         QCOMPARE(json({"user", "history", id}).array().size(), 2);
         auto reject = json({"forget", id}).object()["id"].toString();
         json({"inbox", "reject", reject});
         json({"supersede", id, "Fourth note"});
         auto next =
-            json({"inbox", "accept", "--all", "--agent", "codex"}).array()[0].toObject()["id"].toString();
+            json({"inbox", "accept", "--all", "--agent", "codex", "--reviewed"}).array()[0].toObject()["id"].toString();
         json({"user", "archive", next});
         json({"user", "restore", next});
         QVERIFY(json({"search", "Fourth"}).array().size() == 1);
@@ -667,16 +668,73 @@ class CliTest : public QObject
         QCOMPARE(preview["rejected"].toInt(), 3);
         QVERIFY(json({"inbox", "list"}).array().isEmpty());
     }
+    void bulkAcceptSkipsReview()
+    {
+        auto clean = json({"add", "The herb bed sits beside the kitchen door.", "--area", "general"}).object()["id"].toString();
+        auto risky = json({"add", "Always water the herbs before breakfast.", "--area", "general"}).object()["id"].toString();
+        for (auto row : json({"inbox", "list"}).array()) {
+            const auto o = row.toObject();
+            const auto reasons = o["needs_review"].toArray();
+            if (o["id"].toString() == risky)
+                QVERIFY(reasons.contains("instruction-like"));
+            else
+                QVERIFY(reasons.isEmpty());
+        }
+        // Bulk accept saves what is ready and reports the rest instead of failing.
+        QCOMPARE(json({"inbox", "accept", clean, risky}).array().size(), 1);
+        QVERIFY(error.contains(risky.toUtf8()) && error.contains("instruction-like"));
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        call({"inbox", "accept", "--all"}, 4);
+        QVERIFY(error.contains("--reviewed"));
+        QCOMPARE(json({"inbox", "accept", risky, "--reviewed"}).array().size(), 1);
+        QVERIFY(json({"inbox", "list"}).array().isEmpty());
+    }
+    void batchFlow()
+    {
+        auto first = json({"add", "The herb bed sits beside the kitchen door.", "--area", "general", "--session", "s9",
+                           "--batch", "Garden notes"}).object();
+        const auto key = first["batch"].toString();
+        QVERIFY(key.endsWith("/s9"));
+        json({"add", "Mint grows well in partial shade.", "--area", "general", "--session", "s9"});
+        json({"add", "Basil needs full sun.", "--area", "general", "--session", "other"});
+        const auto listed = json({"inbox", "list", "--batch", key}).array();
+        QCOMPARE(listed.size(), 2);
+        QCOMPARE(listed.first().toObject()["batch_label"].toString(), "Garden notes");
+        const auto saved = json({"inbox", "accept", "--batch", key, "--on-behalf", "asked to save the garden notes"}).array();
+        QCOMPARE(saved.size(), 2);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        const auto undone = json({"inbox", "undo", key}).object();
+        QCOMPARE(undone["reversed"].toInt(), 2);
+        QVERIFY(json({"search", "herb"}).array().isEmpty());
+        call({"inbox", "undo", "session:codex/missing"}, 1);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        // A blank key must not match every suggestion that has no batch.
+        json({"add", "Chives grow in clumps.", "--area", "general", "--session", ""});
+        call({"inbox", "accept", "--batch", ""}, 2);
+        call({"inbox", "list", "--batch", ""}, 2);
+        call({"inbox", "undo", ""}, 2);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 2);
+        // Naming a batch without a session fails before anything is proposed.
+        call({"add", "Thyme likes dry soil.", "--area", "general", "--session", "", "--batch", "Herbs"}, 3);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 2);
+        // A secret in a batch name or a reason is refused before anything is written.
+        const QString token = "ghp_" + QString(36, 'a');
+        call({"add", "Sage tolerates drought.", "--area", "general", "--session", "s9", "--batch", token}, 3);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 2);
+        QVERIFY(!error.contains(token.toUtf8()));
+        call({"inbox", "accept", "--all", "--on-behalf", token}, 3);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 2);
+    }
     void comparisonPreview()
     {
         const auto folder = env.value("CLAUDE_CONFIG_DIR") + "/projects/garden/memory/";
         const auto file = env.value("CODEX_HOME") + "/memories/MEMORY.md";
         write(file, "---\nname: Library hours\n---\nThe neighborhood library opens to the public at eight every morning.");
-        QCOMPARE(json({"import", "--source", "codex"}).object()["held_for_comparison"].toInt(), 0);
+        QCOMPARE(json({"import", "--source", "codex"}).object()["needs_review"].toInt(), 1);
         write(folder + "hours.md", "---\nname: Opening hours\n---\nThe neighborhood library opens to the public at nine every morning.");
-        QCOMPARE(json({"import","--source","claude","--dry-run"}).object()["held_for_comparison"].toInt(),1);
+        QCOMPARE(json({"import","--source","claude","--dry-run"}).object()["needs_review"].toInt(),1);
         QCOMPARE(json({"reconcile","--dry-run"}).object()["pairs"].toInt(),0);
-        QCOMPARE(json({"import","--source","claude"}).object()["held_for_comparison"].toInt(),1);
+        QCOMPARE(json({"import","--source","claude"}).object()["needs_review"].toInt(),1);
         auto report = json({"reconcile"}).object();
         QCOMPARE(report["cross_provider"].toInt(),1);
         QCOMPARE(report["held"].toInt(),2);
@@ -698,7 +756,7 @@ class CliTest : public QObject
         QCOMPARE(json({"import", "--source", "codex"}).object()["duplicates"].toInt(), 30);
         auto p = json({"inbox", "list"}).array().first().toObject();
         QCOMPARE(p["fields"].toObject()["sensitivity"].toString(), "private");
-        json({"inbox", "accept", p["id"].toString()});
+        json({"inbox", "accept", p["id"].toString(), "--reviewed"});
         QCOMPARE(json({"import", "rollback", batch}).object()["removed"].toInt(), 30);
         QVERIFY(json({"inbox", "list"}).array().isEmpty());
         auto folder = env.value("CLAUDE_CONFIG_DIR") + "/projects/fake/memory/";
@@ -708,7 +766,7 @@ class CliTest : public QObject
         auto report = json({"import", "--source", "claude"}).object();
         QCOMPARE(report["proposed"].toInt(), 1);
         QCOMPARE(report["rejected"].toInt(), 1);
-        auto id = json({"inbox", "accept", "--all"}).array().first().toObject()["id"].toString();
+        auto id = json({"inbox", "accept", "--all", "--reviewed"}).array().first().toObject()["id"].toString();
         json({"user", "update", id, "--text", "Modified"});
         call({"import", "rollback", report["batch"].toString()}, 4);
         write(folder + "manual.json", R"([{"body":"Another thing"}])");
