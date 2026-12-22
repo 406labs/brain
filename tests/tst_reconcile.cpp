@@ -2,6 +2,7 @@
 #include <brain/documents.h>
 #include <brain/learning.h>
 #include <brain/reconcile.h>
+#include <brain/review.h>
 using namespace brain;
 
 class ReconcileTest : public QObject
@@ -87,20 +88,26 @@ class ReconcileTest : public QObject
         QCOMPARE(r->held.size(), 2);
         QCOMPARE(r->counts["cross_provider"].toInt(), 1);
         QCOMPARE(r->counts["possible_conflicts"].toInt(), 1);
-        QVERIFY(f.store->accept(c->id, theUser()).outcome().isConflict());
+        // The pair is advice; the contradiction is what makes the suggestion need review.
+        QVERIFY(reviewReasons(f.db, *f.store->proposal(c->id))->contains(review::conflictWith(a->id)));
         auto pair = r->pairs.first().toObject();
-        VERIFY_OK(resolvePair(f.db, pair["key"].toString(), "both"));
-        auto saved = f.store->accept(a->id, theUser());
-        VERIFY_OK(saved);
-        VERIFY_OK(f.store->accept(c->id, theUser()));
+        // Both pending sides are saved by "both", with nothing left to accept.
+        QStringList savedIds;
+        VERIFY_OK(resolvePair(f.db, pair["key"].toString(), "both", &savedIds));
+        QCOMPARE(savedIds.size(), 2);
+        QCOMPARE(f.store->proposal(a->id)->status, ProposalStatus::Accepted);
+        QCOMPARE(f.store->proposal(c->id)->status, ProposalStatus::Accepted);
+        QVERIFY(f.store->proposals()->isEmpty());
         QVERIFY(reconcile(f.db)->pairs.isEmpty());
+        const auto savedId = *f.store->proposal(a->id)->resultMemoryId;
+        QVERIFY(savedIds.contains(savedId));
         auto edit = draft("The public garden visitor entrance opens at ten every morning.", "");
-        VERIFY_OK(f.store->update(saved->memory.id, 1, edit, theUser()));
+        VERIFY_OK(f.store->update(savedId, 1, edit, theUser()));
         QCOMPARE(reconcile(f.db)->pairs.size(), 1);
-        QVERIFY(resolvePair(f.db, pair["key"].toString(), saved->memory.id).isConflict());
+        QVERIFY(resolvePair(f.db, pair["key"].toString(), savedId).isConflict());
         auto key = reconcile(f.db)->pairs.first().toObject()["key"].toString();
-        VERIFY_OK(resolvePair(f.db, key, saved->memory.id));
-        QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Archived);
+        VERIFY_OK(resolvePair(f.db, key, savedId));
+        QCOMPARE(f.store->get(savedId)->status, MemoryStatus::Archived);
         QVERIFY(reconcile(f.db)->pairs.isEmpty());
     }
     void pendingAgainstActive()
@@ -124,6 +131,232 @@ class ReconcileTest : public QObject
         QCOMPARE(f.store->proposal(second->id)->status, ProposalStatus::Rejected);
         QVERIFY(reconcile(f.db)->hints.isEmpty());
         QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Active);
+    }
+    void pairsNeverBlockSaving()
+    {
+        TestStore f;
+        auto first = add(f, "codex", early);
+        VERIFY_OK(first);
+        auto saved = f.store->accept(first->id, theUser());
+        VERIFY_OK(saved);
+        auto second = add(f, "claude", late);
+        VERIFY_OK(second);
+        auto scan = reconcile(f.db);
+        VERIFY_OK(scan);
+        QVERIFY(scan->held.contains(second->id));
+        QCOMPARE(scan->pairs.first().toObject()["kind"].toString(), "conflict");
+        // The pair is shown as advice, but saving stays the user's call.
+        auto accepted = f.store->accept(second->id, theUser());
+        VERIFY_OK(accepted);
+        QCOMPARE(f.store->get(accepted->memory.id)->status, MemoryStatus::Active);
+        QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Active);
+        QVERIFY(f.store->proposals()->isEmpty());
+    }
+    void reviewReasonsAreNarrow()
+    {
+        TestStore f;
+        auto propose = [&](QString text, QString area, QString title, Actor by = Actor::forAgent("codex", "s")) {
+            auto r = addRequest(text, area);
+            r.fields.title = title;
+            return f.store->propose(r, by);
+        };
+        auto reasons = [&](const QString &id) { return *reviewReasons(f.db, *f.store->proposal(id)); };
+        auto history = propose("Manuel made product calls from July 2026. Ankit took over on 2026-10-12. "
+                               "Vash has led product since 2026-12-08.",
+                               "project/razia", "Product owner history");
+        VERIFY_OK(history);
+        VERIFY_OK(f.store->accept(history->id, theUser()));
+        // Different dates in different sentences are not a contradiction.
+        auto role = propose("Ankit owned product from 2026-10-12 to 2026-12-08 and handed over to Vash.",
+                            "project/razia", "Ankit's role");
+        VERIFY_OK(role);
+        QVERIFY(reasons(role->id).isEmpty());
+        // The same sentence with a different value is.
+        auto clash = propose("Vash has led product since 2026-12-10.", "project/razia", "Product lead");
+        VERIFY_OK(clash);
+        QCOMPARE(reasons(clash->id).size(), 1);
+        QVERIFY(reasons(clash->id).first().startsWith("conflict:"));
+        // Record identifiers are different records, not competing values.
+        auto t12 = propose("Ticket 12 shipped to production on Monday.", "project/razia", "Ticket 12");
+        auto t13 = propose("Ticket 13 shipped to production on Monday.", "project/razia", "Ticket 13");
+        VERIFY_OK(t12);
+        VERIFY_OK(t13);
+        QVERIFY(reasons(t13->id).isEmpty());
+        // Other projects are never compared.
+        auto elsewhere = propose("Vash has led product since 2026-11-01.", "project/other", "Product lead");
+        VERIFY_OK(elsewhere);
+        QVERIFY(reasons(elsewhere->id).isEmpty());
+        auto instruction = propose("Always run the deploy script before merging.", "project/razia", "Deploys");
+        VERIFY_OK(instruction);
+        QVERIFY(reasons(instruction->id).contains(review::instructionLike()));
+        auto secret = addRequest("The lodge gate code is kept in the safe.", "project/razia");
+        secret.fields.sensitivity = Sensitivity::Private;
+        auto hidden = f.store->propose(secret, Actor::forAgent("codex", "s"));
+        VERIFY_OK(hidden);
+        QVERIFY(reasons(hidden->id).contains(review::sensitive()));
+        // Changes to a note the user wrote need the user; a replacement may change its target's values.
+        auto mine = f.store->create(draft("The demo runs every Tuesday at 10.", "project/razia"), theUser());
+        VERIFY_OK(mine);
+        ProposalRequest change;
+        change.action = ProposalAction::Supersede;
+        change.targetId = mine->id;
+        change.fields.body = "The demo runs every Tuesday at 11.";
+        auto replace = f.store->propose(change, Actor::forAgent("codex", "s"));
+        VERIFY_OK(replace);
+        QCOMPARE(reasons(replace->id), QStringList{review::changesYourNote()});
+        ProposalRequest agentChange;
+        agentChange.action = ProposalAction::Supersede;
+        agentChange.targetId = *f.store->proposal(history->id)->resultMemoryId;
+        agentChange.fields.body = "Vash has led product since 2026-12-08, after Ankit.";
+        auto update = f.store->propose(agentChange, Actor::forAgent("codex", "s"));
+        VERIFY_OK(update);
+        QVERIFY(reasons(update->id).isEmpty());
+    }
+    void conflictCardChoices()
+    {
+        TestStore f;
+        auto propose = [&](QString text) {
+            auto r = addRequest(text, "project/razia");
+            r.fields.title = "Product lead";
+            return f.store->propose(r, Actor::forAgent("codex", "s"));
+        };
+        auto old = f.store->create(draft("Vash has led product since 2026-12-08.", "project/razia"), theUser());
+        VERIFY_OK(old);
+        auto replace = propose("Context first. Vash has led product since 2026-12-10.");
+        VERIFY_OK(replace);
+        auto found = conflicts(f.db, *replace);
+        VERIFY_OK(found);
+        QCOMPARE(found->size(), 1);
+        QCOMPARE(found->first().otherId, old->id);
+        QVERIFY(!found->first().otherPending);
+        QCOMPARE(found->first().mine, "Vash has led product since 2026-12-10.");
+        QCOMPARE(found->first().theirs, "Vash has led product since 2026-12-08.");
+        QVERIFY(!resolveConflict(f.db, replace->id, old->id, "maybe"));
+        // Replace old: the suggestion is saved and the old note goes to Archive.
+        QCOMPARE(found->first().otherRev, 1);
+        auto saved = resolveConflict(f.db, replace->id, old->id, "replace", 1);
+        VERIFY_OK(saved);
+        QCOMPARE(saved->size(), 1);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
+        QCOMPARE(f.store->get(saved->first())->status, MemoryStatus::Active);
+        // Keep both with two suggestions saves both.
+        auto a = propose("The demo runs at 10 every Tuesday.");
+        auto b = propose("The demo runs at 11 every Tuesday.");
+        VERIFY_OK(a);
+        VERIFY_OK(b);
+        QCOMPARE(conflicts(f.db, *a)->first().otherId, b->id);
+        QVERIFY(conflicts(f.db, *a)->first().otherPending);
+        auto both = resolveConflict(f.db, a->id, b->id, "both");
+        VERIFY_OK(both);
+        QCOMPARE(both->size(), 2);
+        QVERIFY(f.store->proposals()->isEmpty());
+        // Dismiss drops only the suggestion.
+        auto c = propose("The demo runs at 12 every Tuesday.");
+        VERIFY_OK(c);
+        VERIFY_OK(resolveConflict(f.db, c->id, b->id, "dismiss"));
+        QCOMPARE(f.store->proposal(c->id)->status, ProposalStatus::Rejected);
+    }
+    void staleConflictCardChangesNothing()
+    {
+        TestStore f;
+        auto old = f.store->create(draft("Vash has led product since 2026-12-08.", "project/razia"), theUser());
+        VERIFY_OK(old);
+        auto r = addRequest("Vash has led product since 2026-12-10.", "project/razia");
+        auto p = f.store->propose(r, Actor::forAgent("codex", "s"));
+        VERIFY_OK(p);
+        // Only the old note's title changes after the card loaded: the contradiction still holds,
+        // so the revision guard alone must stop the archive.
+        MemoryFields retitle;
+        retitle.title = "Product lead";
+        VERIFY_OK(f.store->update(old->id, 1, retitle, theUser()));
+        QVERIFY(resolveConflict(f.db, p->id, old->id, "replace", 1).outcome().isConflict());
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Active);
+        QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
+        // Sealed since: the conflict no longer holds, so nothing is archived either.
+        auto sealed = draft("The demo runs at 10 every Tuesday.", "project/razia");
+        auto hidden = f.store->create(sealed, theUser());
+        VERIFY_OK(hidden);
+        auto q = f.store->propose(addRequest("The demo runs at 11 every Tuesday.", "project/razia"), Actor::forAgent("codex", "s"));
+        VERIFY_OK(q);
+        MemoryFields seal;
+        seal.sensitivity = Sensitivity::Sealed;
+        VERIFY_OK(f.store->update(hidden->id, 1, seal, theUser()));
+        QVERIFY(resolveConflict(f.db, q->id, hidden->id, "replace", 2).outcome().isConflict());
+        QCOMPARE(f.store->get(hidden->id)->status, MemoryStatus::Active);
+    }
+    void keepBothNeverSavesAnUnreviewedInstruction()
+    {
+        TestStore f;
+        auto propose = [&](QString text) {
+            return f.store->propose(addRequest(text, "project/razia"), Actor::forAgent("codex", "s"));
+        };
+        auto a = propose("The demo runs at 10 every Tuesday.");
+        auto b = propose("The demo runs at 11 every Tuesday. Always run the deploy script before merging.");
+        VERIFY_OK(a);
+        VERIFY_OK(b);
+        auto saved = resolveConflict(f.db, a->id, b->id, "both");
+        VERIFY_OK(saved);
+        QCOMPARE(saved->size(), 1);
+        QCOMPARE(f.store->proposal(b->id)->status, ProposalStatus::Pending);
+        QVERIFY(reviewReasons(f.db, *f.store->proposal(b->id))->contains(review::instructionLike()));
+    }
+    void pendingEditsAndPrivateMovesNeedReview()
+    {
+        TestStore f;
+        auto agentNote = [&](QString text) {
+            auto p = f.store->propose(addRequest(text, "project/razia"), Actor::forAgent("codex", "s"));
+            return *f.store->accept(p->id, theUser());
+        };
+        const auto first = agentNote("The office is quiet in the morning.");
+        const auto second = agentNote("Lunch is served in the kitchen.");
+        // Two pending edits to different notes that contradict each other: both need review.
+        auto edit = [&](const Memory &m, QString body, std::optional<QString> area = {}) {
+            ProposalRequest r;
+            r.action = ProposalAction::Update;
+            r.targetId = m.id;
+            r.fields.body = body;
+            if (area)
+                r.fields.area = *area;
+            return f.store->propose(r, Actor::forAgent("codex", "s"));
+        };
+        auto e1 = edit(first.memory, "The office opens at eight every weekday.");
+        auto e2 = edit(second.memory, "The office opens at nine every weekday.");
+        VERIFY_OK(e1);
+        VERIFY_OK(e2);
+        QVERIFY(reviewReasons(f.db, *e1)->contains(review::conflictWith(e2->id)));
+        QVERIFY(reviewReasons(f.db, *e2)->contains(review::conflictWith(e1->id)));
+        // Moving an agent's note into a private area makes it private on accept.
+        auto move = edit(first.memory, "The office is quiet in the morning.", QString("health"));
+        VERIFY_OK(move);
+        QVERIFY(reviewReasons(f.db, *move)->contains(review::sensitive()));
+    }
+    void nestedProjectAreasAreCompared()
+    {
+        TestStore f;
+        auto a = f.store->create(draft("The demo runs at 10 every Tuesday.", "project/foo"), theUser());
+        VERIFY_OK(a);
+        auto p = f.store->propose(addRequest("The demo runs at 11 every Tuesday.", "project/foo/decisions"),
+                                  Actor::forAgent("codex", "s"));
+        VERIFY_OK(p);
+        QVERIFY(reviewReasons(f.db, *p)->contains(review::conflictWith(a->id)));
+        auto sibling = f.store->propose(addRequest("The demo runs at 12 every Tuesday.", "project/foobar"),
+                                        Actor::forAgent("codex", "s"));
+        VERIFY_OK(sibling);
+        QVERIFY(!reviewReasons(f.db, *sibling)->contains(review::conflictWith(a->id)));
+    }
+    void libraryHintPointsOnlyAtSavedNotes()
+    {
+        TestStore f;
+        auto first = add(f, "codex", early);
+        VERIFY_OK(first);
+        auto saved = f.store->accept(first->id, theUser());
+        VERIFY_OK(saved);
+        VERIFY_OK(add(f, "claude", late));
+        auto scan = reconcile(f.db);
+        VERIFY_OK(scan);
+        // The pair exists, but its other side is a pending suggestion, not a note to open.
+        QVERIFY(scan->hints[saved->memory.id].toObject().contains("pair"));
+        QVERIFY(!scan->hints[saved->memory.id].toObject().contains("other"));
     }
     void scopeAndSealed()
     {

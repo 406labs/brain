@@ -6,6 +6,7 @@
 #include "brain/reconcile.h"
 #include "brain/proposalflags.h"
 #include "brain/search.h"
+#include "brain/secretfilter.h"
 #include "internal_p.h"
 #include "searchterms_p.h"
 #include "validation_p.h"
@@ -854,16 +855,70 @@ Result<Memory> Store::restore(const QString &id, const Actor &by, std::optional<
     const Result<Memory> current = d->loadAtRev(id, expectedRev);
     if (!current)
         return current;
-    if (current->status != MemoryStatus::Archived) {
-        return wrongState(QStringLiteral("%1 is %2; only an archived memory can be restored")
+    if (current->status != MemoryStatus::Archived && current->status != MemoryStatus::Superseded) {
+        return wrongState(QStringLiteral("%1 is %2; only an archived or superseded memory can be restored")
                               .arg(current->id, toText(current->status)));
     }
+    // One version of a replacement chain may be active at a time, in either direction: a
+    // superseded note comes back only once every later version is inactive (as when the batch that
+    // replaced it is undone), and an archived replacement only while every earlier one is inactive.
+    // The whole replacement tree: up to the first version, then every branch below it.
+    auto lineage = d->db.prepare(
+        "WITH RECURSIVE up(id) AS (SELECT ?1 "
+        "UNION SELECT m.supersedes_id FROM memories m JOIN up u ON m.id=u.id WHERE m.supersedes_id IS NOT NULL), "
+        "tree(id) AS (SELECT id FROM up "
+        "UNION SELECT m.id FROM memories m JOIN tree t ON m.supersedes_id=t.id) "
+        "SELECT 1 FROM memories WHERE status='active' AND id<>?1 AND id IN tree LIMIT 1");
+    lineage.bind(1, id);
+    const bool liveVersion = lineage.next();
+    BRAIN_TRY(lineage.outcome());
+    if (liveVersion)
+        return wrongState(QStringLiteral("%1 has another active version; archive that one first").arg(current->id));
     const Result<Memory> restored =
         d->setStatusLocked(*current, MemoryStatus::Active, Change{by.label(), reason});
     if (!restored)
         return restored;
     BRAIN_TRY(tx.commit());
     return restored;
+}
+
+Result<Memory> Store::revertTo(const QString &id, int expectedRev, int toRev, const Actor &by,
+                               const QString &reasonIn)
+{
+    BRAIN_TRY(d->directWrite(by, "revert a memory"));
+
+    MemoryFields none;
+    QString reason = reasonIn;
+    BRAIN_TRY(Private::prepare(none, reason));
+
+    Transaction tx(d->db);
+    BRAIN_TRY(tx.status());
+    const Result<Memory> current = d->loadAtRev(id, expectedRev);
+    if (!current)
+        return current;
+    const Result<QList<Revision>> revisions = history(id);
+    if (!revisions)
+        return revisions.outcome();
+    const auto old = std::find_if(revisions->cbegin(), revisions->cend(), [&](const Revision &r) { return r.rev == toRev; });
+    if (old == revisions->cend())
+        return Outcome::notFound(QStringLiteral("%1 has no revision %2").arg(id).arg(toRev));
+    // The earlier text comes back with the provenance it had then. Undoing an agent's edit must
+    // not make the agent's original text look user-confirmed.
+    const Memory &was = old->snapshot;
+    MemoryFields fields;
+    fields.title = was.title;
+    fields.body = was.body;
+    fields.kind = was.kind;
+    fields.area = was.area;
+    fields.sensitivity = was.sensitivity;
+    fields.keywords = was.keywords;
+    fields.validFrom = was.validFrom.value_or(QString());
+    fields.validUntil = was.validUntil.value_or(QString());
+    const Result<Memory> reverted = d->updateLocked(*current, fields, Change{by.label(), reason}, was.provenance);
+    if (!reverted)
+        return reverted;
+    BRAIN_TRY(tx.commit());
+    return reverted;
 }
 
 // ---- proposals -------------------------------------------------------------------------------
@@ -1076,7 +1131,8 @@ Result<Proposal> Store::propose(const ProposalRequest &request, const Actor &by)
     return stored;
 }
 
-Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, const MemoryFields &editsIn)
+Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, const MemoryFields &editsIn,
+                                   const QString &decision)
 {
     BRAIN_TRY(d->directWrite(by, "accept a proposal"));
 
@@ -1112,14 +1168,6 @@ Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, c
         merged.validFrom = edits.validFrom;
     if (edits.validUntil)
         merged.validUntil = edits.validUntil;
-
-    if (p.action == ProposalAction::Add) {
-        auto review = reconcile(d->db, proposalId, &merged);
-        if (!review)
-            return review.outcome();
-        if (review->held.contains(proposalId))
-            return Outcome::conflict("Compare these notes in Activity before saving.");
-    }
 
     // The user vouches for the text only if they changed it while accepting.
     const bool textEdited = (edits.title && edits.title != p.fields.title)
@@ -1205,6 +1253,15 @@ Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, c
     }
     }
 
+    if (!decision.isEmpty()) {
+        if (const auto secret = SecretFilter::check(decision); !secret)
+            return Outcome::rejected(RejectReason::Secret, "The decision note " + secret.reason());
+        // Privacy undo matches the area-privacy reason exactly, so the attribution is kept apart.
+        if (decisionReason == areaPrivacyReason())
+            BRAIN_TRY(setSetting("on-behalf/" + p.id, decision));
+        else
+            decisionReason = decisionReason.isEmpty() ? decision : decision + "; " + decisionReason;
+    }
     BRAIN_TRY(d->decideProposal(p.id, ProposalStatus::Accepted, result.memory.id, decisionReason));
     const Result<Proposal> decided = d->loadProposal(p.id);
     if (!decided)

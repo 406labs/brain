@@ -11,8 +11,11 @@
 #include <QProcess>
 #include <QTextStream>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <brain/backup.h>
+#include <brain/database.h>
+#include <brain/batches.h>
 #include <brain/exporter.h>
 #include <brain/imports.h>
 #include <brain/notifications.h>
@@ -20,6 +23,7 @@
 #include <brain/recallbudget.h>
 #include <brain/recallstats.h>
 #include <brain/reconcile.h>
+#include <brain/review.h>
 #include <brain/search.h>
 #include <brain/store.h>
 #include <brain/version.h>
@@ -33,15 +37,16 @@ const auto choices = providerIds().join('|');
 const QMap<QString, QString> usage{
     {"search", "QUERY... [--area AREA] [--limit N] [--private] [--cwd DIR]"},
     {"get", "ID [--cwd DIR]"},
-    {"add", "TEXT... --area AREA [--title T] [--kind K] [--private] [--keywords LIST]"},
+    {"add", "TEXT... --area AREA [--title T] [--kind K] [--private] [--keywords LIST] [--batch NAME]"},
     {"update",
      "ID [--rev N] [--text TEXT] [--title T] [--area AREA] [--kind K] [--keywords LIST] [--reason R]"},
     {"supersede", "ID TEXT... [--title T] [--rev N] [--reason R]"},
     {"forget", "ID [--reason R] [--rev N]"},
     {"user",
      "add|update|supersede|archive|restore|history [ID] [fields] [--sensitivity normal|private|sealed]"},
-    {"inbox", "list [--area A] [--agent NAME] | show ID | accept ID... | accept --all [--area A] [--agent "
-              "NAME] | reject ID... [--reason R]"},
+    {"inbox", "list [--area A] [--agent NAME] [--batch KEY] | show ID | accept ID... | accept --all|--batch KEY "
+              "[--area A] [--agent NAME] — accept takes [--reviewed] [--on-behalf WHY] | reject ID... [--reason R] | "
+              "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
     {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
@@ -83,7 +88,7 @@ struct Args {
     bool json = false;
     explicit Args(QStringList rest)
     {
-        const QStringList flags{"private", "allow-private", "all", "force", "dry-run", "json"};
+        const QStringList flags{"private", "allow-private", "all", "force", "dry-run", "json", "reviewed"};
         while (!rest.isEmpty()) {
             QString w = rest.takeFirst();
             if (w == "--") {
@@ -204,38 +209,74 @@ QJsonValue inbox(Args &a, Store &store, Database &db)
         return take(store.proposal(a.one())).toJson();
     }
     Array results;
-    if (op == "list" || (op == "accept" && a.has("all"))) {
-        a.allow(op == "list" ? QStringList{"area", "agent"} : QStringList{"all", "area", "agent"});
+    if (op == "undo") {
+        a.allow();
+        const auto key = a.one();
+        require(!key.trimmed().isEmpty());
+        return take(undoBatch(db, key));
+    }
+    const QStringList acceptOptions{"reviewed", "on-behalf"};
+    if (op == "list" || (op == "accept" && (a.has("all") || a.has("batch")))) {
+        a.allow(op == "list" ? QStringList{"area", "agent", "batch"}
+                             : QStringList{"all", "area", "agent", "batch"} + acceptOptions);
         require(a.words.isEmpty());
+        // A blank key would match every suggestion that has no batch at all.
+        require(!a.has("batch") || !a.opt("batch").trimmed().isEmpty());
         ProposalFilter f;
         f.agent = a.opt("agent");
         f.areaPrefix = a.opt("area");
         require((!a.has("agent") || !f.agent.trimmed().isEmpty()) &&
                 (!a.has("area") || !f.areaPrefix.trimmed().isEmpty()));
         for (auto &p : take(store.proposals(f))) {
-            if (op == "list")
-                results.append(p.toJson());
-            else
+            const auto key = batchKey(p);
+            if (a.has("batch") && key != a.opt("batch"))
+                continue;
+            if (op == "list") {
+                auto row = p.toJson();
+                row["needs_review"] = Array::fromStringList(take(reviewReasons(db, p)));
+                row["batch"] = key;
+                row["batch_label"] = batchLabel(store, key);
+                results.append(row);
+            } else
                 a.words << p.id;
         }
         if (op == "list")
             return results;
     } else {
         require((op == "accept" || op == "reject") && !a.words.isEmpty());
-        a.allow(op == "reject" ? QStringList{"reason"} : QStringList{});
+        a.allow(op == "reject" ? QStringList{"reason"} : acceptOptions);
     }
-    if (op == "accept" && a.words.size() > 1) {
-        const auto scan = take(reconcile(db));
-        for (const auto &id : a.words)
-            if (scan.held.contains(id))
-                throw Outcome::conflict("Compare held suggestions in Activity before bulk acceptance.");
-    }
+    if (op == "accept" && a.has("on-behalf"))
+        check(checkOnBehalf(a.opt("on-behalf")));
+    // An agent saving for the user says so, and why; receipts show it and the batch can be undone.
+    const QString decision = a.has("on-behalf") ? onBehalfReason(a.opt("on-behalf")) : QString();
+    QStringList skipped;
     for (auto &id : a.words) {
-        if (op == "accept")
-            results.append(take(store.accept(id, Actor::user())).memory.toJson());
-        else
+        if (op != "accept") {
             results.append(take(store.reject(id, Actor::user(), a.opt("reason"))).toJson());
+            continue;
+        }
+        // Checked in the same transaction as the save, so it can't go stale in between.
+        Transaction one(db);
+        check(one.status());
+        if (!a.has("reviewed")) {
+            // Suggestions that need the user's own decision are skipped unless they say they reviewed them.
+            const auto reasons = take(reviewReasons(db, take(store.proposal(id))));
+            if (!reasons.isEmpty()) {
+                skipped << id + " (" + reasons.join(", ") + ")";
+                continue;
+            }
+        }
+        auto accepted = store.accept(id, Actor::user(), {}, decision);
+        // Commit even a refusal: a stale proposal is marked as in conflict.
+        check(one.commit());
+        results.append(take(std::move(accepted)).memory.toJson());
     }
+    if (op == "accept" && results.isEmpty() && !skipped.isEmpty())
+        throw Outcome::conflict("Needs review: " + skipped.join("; ") +
+                                ". Decide in Activity, or pass --reviewed once the user has read it.");
+    if (!skipped.isEmpty())
+        QTextStream(stderr) << "Skipped, needs review: " << skipped.join("; ") << '\n';
     return results;
 }
 
@@ -271,7 +312,7 @@ QJsonValue change(QString op, Args &a, Store &s, Scopes &scopes)
     }
     QStringList opts{"reason"};
     if (!user)
-        opts << "session" << "agent";
+        opts << "session" << "agent" << "batch";
     if (op != "add")
         opts << "rev";
     if (op == "add" || op == "update" || op == "supersede") {
@@ -329,13 +370,23 @@ QJsonValue change(QString op, Args &a, Store &s, Scopes &scopes)
     QString session = env("BRAIN_SESSION");
     if (const auto spec = providerFor(agent); session.isEmpty() && spec)
         session = env(spec->sessionEnv.toLatin1().constData());
-    auto added = s.propose(p, Actor::forAgent(agent, a.opt("session", session)));
+    const auto actor = Actor::forAgent(agent, a.opt("session", session));
+    // Check before proposing, so a failed name never leaves a suggestion behind.
+    if (a.has("batch")) {
+        check(checkBatchLabel(a.opt("batch")));
+        if (actor.session.isEmpty())
+            throw Outcome::rejected(RejectReason::Validation,
+                                    "--batch needs an agent session (set --session or run inside Claude Code or Codex).");
+    }
+    auto added = s.propose(p, actor);
     if (added.rejectReason() == RejectReason::Duplicate) {
         auto match = s.getForAgent(added.relatedId(), scope.allowPrivate);
         if (!match || !scope.allows(match->area))
             throw Outcome::rejected(RejectReason::Duplicate, "duplicate content");
     }
     auto proposal = take(std::move(added));
+    if (a.has("batch"))
+        check(setBatchLabel(s, batchKey(proposal), a.opt("batch")));
     Array flags;
     for (const auto &flag : proposal.flags) {
         if (flag.startsWith("similar:")) {
@@ -346,6 +397,7 @@ QJsonValue change(QString op, Args &a, Store &s, Scopes &scopes)
         flags.append(flag);
     }
     return Object{{"id", proposal.id},
+                  {"batch", batchKey(proposal)},
                   {"flags", flags},
                   {"status", "pending"},
                   // Agents relay this. They must not report the note as saved.
@@ -644,7 +696,10 @@ int main(int argc, char **argv)
                 out << "  brain " << it.key() << " " << it.value() << '\n';
         out << "AREA: prefs (the user's habits everywhere), general, or project/NAME (one project).\n"
                "K: fact|preference|decision|procedure|person|event|reference.\n"
-               "Agent changes await inbox approval. Claude Code and Codex sessions are attributed automatically;\n"
+               "Agent changes await inbox approval. inbox accept skips suggestions that need the user's decision\n"
+               "(instruction-like, sensitive, changes a user's note, conflicts with another note); --reviewed\n"
+               "accepts them once the user has read them. --on-behalf WHY records that the user asked an agent to\n"
+               "save them; inbox undo BATCH reverses a whole batch. Claude Code and Codex sessions are attributed automatically;\n"
                "otherwise use --agent NAME and --session ID.\n";
         return 0;
     }
@@ -673,7 +728,7 @@ int main(int argc, char **argv)
                 RecallStats::enqueue(paths, {QDateTime::currentSecsSinceEpoch(),
                                              providerFor(agent) ? agent : QString("cli"), RecallTrigger::Explicit, hits});
         }
-        if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && args.value(0) == "accept")) {
+        if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && (args.value(0) == "accept" || args.value(0) == "undo"))) {
             Database db;
             if (db.open(Paths::fromEnvironment().databasePath())) {
                 auto indexed = indexNotes(db, activeModel(db));

@@ -25,6 +25,8 @@
 #include <atomic>
 #include <brain/imports.h>
 #include <brain/reconcile.h>
+#include <brain/review.h>
+#include <brain/batches.h>
 #include <brain/learning.h>
 #include <brain/notifications.h>
 #include <brain/recallbudget.h>
@@ -510,12 +512,28 @@ class Window : public QObject
             return {};
         return scan->pairs.toVariantList();
     }
-    Q_INVOKABLE bool resolveComparison(QString key, QString choice)
+    // A conflict card's decision: "replace", "both" or "dismiss". -1 on failure, else notes saved.
+    Q_INVOKABLE int resolveConflict(QString proposalId, QString otherId, QString choice, int otherRev)
     {
-        auto result = resolvePair(db, key, choice);
-        if (!result)
-            fail(result.message());
-        return result.ok();
+        auto saved = brain::resolveConflict(db, proposalId, otherId, choice, otherRev);
+        if (!saved) {
+            fail(saved.message());
+            return -1;
+        }
+        if (!saved->isEmpty())
+            index(active());
+        return saved->size();
+    }
+    // Reverses an agent session's batch. Empty on failure.
+    Q_INVOKABLE QVariantMap undoSession(QString key)
+    {
+        auto undone = undoBatch(db, key);
+        if (!undone) {
+            fail(undone.message());
+            return {};
+        }
+        index(active());
+        return undone->toVariantMap();
     }
     Q_INVOKABLE int pending()
     {
@@ -712,13 +730,31 @@ class Window : public QObject
             auto m = row(p);
             if (batch.startsWith("learn_") && !p.reason.isEmpty())
                 m["reviewReason"] = p.reason;
+            if (!saved)
+                if (auto reasons = reviewReasons(db, p)) {
+                    m["needsReview"] = *reasons;
+                    if (std::any_of(reasons->cbegin(), reasons->cend(), [](const QString &r) { return r.startsWith("conflict:"); }))
+                        if (auto found = conflicts(db, p)) {
+                            QVariantList list;
+                            for (const auto &c : *found)
+                                list << QVariantMap{{"otherId", c.otherId}, {"otherPending", c.otherPending},
+                                                    {"otherTitle", c.otherTitle}, {"mine", c.mine}, {"theirs", c.theirs},
+                                                    {"otherRev", c.otherRev}};
+                            m["conflicts"] = list;
+                        }
+                }
             if (saved) {
                 if (!p.resultMemoryId)
                     continue;
                 auto note = store.get(*p.resultMemoryId);
-                if (!note || note->status != MemoryStatus::Active)
+                // A forget's receipt shows the note it archived.
+                const bool forgotten = p.action == ProposalAction::Forget && note && note->status == MemoryStatus::Archived;
+                if (!note || (note->status != MemoryStatus::Active && !forgotten))
                     continue;
                 m = note->toJson().toVariantMap();
+                // Receipt actions follow the proposal's batch, not the import the note first came from.
+                m["import_batch_id"] = p.importBatchId ? QVariant(*p.importBatchId) : QVariant();
+                m["action"] = toText(p.action);
                 if (p.origin == Origin::Agent) {
                     // The accepted title may have been edited since the proposal.
                     title = note->activityTitle();
@@ -745,6 +781,18 @@ class Window : public QObject
             project[0] = project.at(0).toUpper();
             if (session.isEmpty() && batch.isEmpty())
                 key += "/" + p.id;
+            const auto batchId = batchKey(p);
+            m["batch"] = batchId;
+            m["batchLabel"] = batchLabel(store, batchId);
+            if (saved) {
+                m["saved"] = true;
+                m["acceptedBy"] = acceptedBy(store, p);
+                m["decidedReason"] = onBehalfWhy(store, p);
+                // The receipt names who made this change, not who first wrote the note.
+                m["source_agent"] = p.sourceAgent ? QVariant(*p.sourceAgent) : QVariant();
+                m["decidedAt"] = p.decidedAt.value_or("");
+                m["proposalId"] = p.id;
+            }
             m["project"] = project;
             m["groupKey"] = project + "/" + key;
             m["folderGroup"] = folderGroup;
@@ -975,9 +1023,28 @@ class Window : public QObject
             fail(tx.status().message());
             return false;
         }
-        for (auto &id : ids)
-            if (dismiss ? !ok(store.reject(id, Actor::user())) : !ok(store.accept(id, Actor::user())))
+        int held = 0;
+        for (auto &id : ids) {
+            if (dismiss) {
+                if (!ok(store.reject(id, Actor::user())))
+                    return false;
+                continue;
+            }
+            // Checked again here: a note saved elsewhere since the list loaded may now contradict
+            // one of these. Privacy alone is shown on every row, so it doesn't hold a save back.
+            auto p = store.proposal(id);
+            if (!ok(p))
                 return false;
+            auto reasons = reviewReasons(db, *p);
+            if (!ok(reasons))
+                return false;
+            if (std::any_of(reasons->cbegin(), reasons->cend(), [](const QString &r) { return r != review::sensitive(); })) {
+                ++held;
+                continue;
+            }
+            if (!ok(store.accept(id, Actor::user())))
+                return false;
+        }
         auto done = tx.commit();
         if (!done) {
             fail(done.message());
@@ -985,6 +1052,9 @@ class Window : public QObject
         }
         if (!dismiss)
             index(active());
+        if (held)
+            fail(QString::number(held) + (held == 1 ? " suggestion now needs" : " suggestions now need") +
+                 " your review and stayed in Activity.");
         return true;
     }
     Q_INVOKABLE void copy(QString action)

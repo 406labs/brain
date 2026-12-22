@@ -42,6 +42,10 @@ add_library(brain-core STATIC
     src/proposalflags.cpp
     src/reconcile.cpp
     include/brain/reconcile.h
+    src/review.cpp
+    include/brain/review.h
+    src/batches.cpp
+    include/brain/batches.h
     src/result.cpp
     src/scopes.cpp
     src/search.cpp

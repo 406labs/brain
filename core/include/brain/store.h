@@ -90,9 +90,15 @@ public:
     // active -> archived.
     Result<Memory> archive(const QString &id, int expectedRev, const Actor &by, const QString &reason = {});
 
-    // archived -> active. The revision check is optional here.
+    // archived or superseded -> active, unless another version of its replacement chain is
+    // active. The revision check is optional here.
     Result<Memory> restore(const QString &id, const Actor &by, std::optional<int> expectedRev = {},
                            const QString &reason = {});
+
+    // Puts back the fields and provenance a memory had at revision `toRev`, as a new revision.
+    // Used to undo an accepted edit without making the old text look user-confirmed.
+    Result<Memory> revertTo(const QString &id, int expectedRev, int toRev, const Actor &by,
+                            const QString &reason = {});
 
     // ---- Proposals. This is the only way an agent or an import changes anything.
 
@@ -104,7 +110,9 @@ public:
     // moved since the proposal was made, the proposal becomes `conflict`, nothing else changes and
     // the result is Conflict. The resulting text is agent-asserted (or imported), or user-confirmed
     // if the edits changed the title or body. A rejected accept (bad edits) leaves it pending.
-    Result<AcceptResult> accept(const QString &proposalId, const Actor &by, const MemoryFields &edits = {});
+    // `decision` is recorded as the decided reason, e.g. who authorized an agent's accept.
+    Result<AcceptResult> accept(const QString &proposalId, const Actor &by, const MemoryFields &edits = {},
+                                const QString &decision = {});
 
     Result<Proposal> reject(const QString &proposalId, const Actor &by, const QString &reason = {});
 

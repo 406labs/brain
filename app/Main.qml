@@ -248,9 +248,8 @@ ApplicationWindow {
     property var libraryHints: ({})
     readonly property var currentHint: page === 0 && detailOpen && !editing ? libraryHints[current.id] : null
     property int pending: 0
-    // Tab counts. Overlaps are counted on every Activity tab, unlike `comparisons`, which hides held notes.
+    // Suggestions waiting for a decision, for the Activity header.
     property int suggestionCount: 0
-    property int overlapCount: 0
     property bool editing: false
     property bool fresh: false
     property bool busy: false
@@ -274,7 +273,7 @@ ApplicationWindow {
         ? matchingRows : matchingRows.slice(0, primaryCount)
     readonly property var matchingRows: dataRows.filter(function (m) {
         if (page===0 && topic && topicById[m.id]?.name !== topic) return false
-        if (inbox && (!!m.fragment !== (reviewMode === 2) || heldIds.has(m.id)))
+        if (inbox && !!m.fragment !== (reviewMode === 2))
             return false;
         if (areaFilter.text && !(m.area || "").toLowerCase().startsWith(areaFilter.text.toLowerCase()))
             return false;
@@ -288,32 +287,20 @@ ApplicationWindow {
     })
     readonly property var providers: brain.providerOptions()
     readonly property var providerIds: providers.map(p => p.id)
-    property var comparisons: []
-    property string comparisonKey: ""
-    readonly property bool comparing: inbox && reviewMode === 3
-    property bool crossOnly: false
-    readonly property var crossPairs: comparisons.filter(p => p.left.agent !== p.right.agent &&
-        providerIds.includes(p.left.agent) && providerIds.includes(p.right.agent))
-    readonly property var matches: (crossOnly ? crossPairs : comparisons).filter(p => !query.text ||
-        [p.left, p.right].some(n => [n.agent, n.project, n.area, n.title, n.body].join(" ").toLowerCase().includes(query.text.toLowerCase())))
-    readonly property var pair: matches.find(p => p.key === comparisonKey) || matches[0] || null
-    readonly property var heldIds: {
-        const ids = new Set();
-        for (const p of comparisons) {
-            if (p.left.pending) ids.add(p.left.id);
-            if (p.right.pending) ids.add(p.right.id);
-        }
-        return ids;
+    // Activity sections. "Needs you" holds what a person must decide; everything else saves in batches.
+    function needsYou(m) {
+        return !m.saved && (m.needsReview || []).some(r => r !== "sensitive");
     }
-    function loadComparisons() {
-        const priority = p => (p.left.pending || p.right.pending ? 8 : 0)
-                           + (p.kind === "conflict" ? 4 : p.kind === "duplicate" ? 2 : 0)
-                           + (p.left.agent !== p.right.agent ? 1 : 0);
-        const pairs = brain.comparisons().sort((a, b) => priority(b) - priority(a));
-        overlapCount = pairs.length;
-        // Saved notes share ids with pair members, so the Saved tab must not hide them.
-        comparisons = savedView ? [] : pairs;
-        return pairs;
+    function reviewLabels(m) {
+        const reasons = m.needsReview || [];
+        return [reasons.includes("instruction-like") ? "Contains instructions" : "",
+                reasons.some(r => r.startsWith("conflict:")) ? "Contradicts another note" : "",
+                reasons.includes("changes-your-note") ? "Changes a note you wrote or confirmed" : ""].filter(Boolean);
+    }
+    function receipt(g) {
+        const count = g.items.length + (g.items.length === 1 ? " note" : " notes");
+        const by = g.acceptedBy === "auto" ? "Auto-saved" : g.acceptedBy === "agent" ? "Saved for you by " + caption(g.agent) : "Saved by you";
+        return by + "  ·  " + count + (g.decidedAt ? "  ·  " + Qt.formatDateTime(new Date(g.decidedAt), "MMM d") : "");
     }
     // Where recall can use a note, in words rather than an area path.
     function reach(area) {
@@ -323,57 +310,8 @@ ApplicationWindow {
         if (area.startsWith("project/")) return area.slice(8).split("/").map(caption).join(" / ") + " only";
         return area.split("/").map(caption).join(" / ");
     }
-    function editVersion(id) {
-        const suggestion = brain.browse(true, "active", "").find(m => m.id === id);
-        if (suggestion)
-            decide(suggestion, "edit");
-        else
-            refresh("");
-    }
-    // Keep a little context around the first difference, even deep in a long import.
-    readonly property var comparisonPreview: {
-        if (!comparing || !pair)
-            return { excerpts: [], reason: "" };
-        const sides = [pair.left, pair.right].map(n => (n.passage || n.body).trim().split(/\s+/));
-        let first = 0;
-        const shorter = Math.min(sides[0].length, sides[1].length);
-        while (first < shorter && sides[0][first] === sides[1][first])
-            ++first;
-        let suffix = 0;
-        while (suffix < shorter - first && sides[0][sides[0].length - suffix - 1] === sides[1][sides[1].length - suffix - 1])
-            ++suffix;
-        const changes = sides.map(words => words.slice(first, words.length - suffix).join(" "));
-        const concise = first + suffix >= 2 && changes.every(s => s.length > 0 && s.length <= 32);
-        if (first === shorter && sides[0].length === sides[1].length)
-            first = 0;
-        const excerpts = sides.map(words => {
-            const start = words.length > 22 ? Math.max(0, first - 8) : 0;
-            const end = start + 22;
-            return (start ? "… " : "") + words.slice(start, end).join(" ") + (words.length > end ? " …" : "");
-        });
-        return { excerpts, reason: concise ? "“" + changes[0] + "” vs “" + changes[1] + "”" : pair.reason };
-    }
-    function resolve(key, choice) {
-        const index = matches.findIndex(p => p.key === key);
-        const success = brain.resolveComparison(key, choice);
-        refresh("");
-        if (!crossPairs.length) crossOnly = false;
-        comparisonKey = matches[Math.min(index, matches.length - 1)]?.key || "";
-        if (success && choice === "both") {
-            toastText.text = "Marked as compatible. Nothing was saved or removed.";
-            toast.open();
-        }
-    }
-    function comparisonLabel(p) {
-        return p.kind === "conflict" ? "Possible conflict" : p.kind === "duplicate" ? "Matching text" : "Related notes";
-    }
-    function removeVersion(key, note) {
-        const verb = note.pending ? "Dismiss suggestion" : "Archive note";
-        const message = note.pending ? "This dismisses the whole suggestion. The other version stays unchanged." :
-            "This moves the whole note to Archive, including any other details it contains. You can restore it later.";
-        confirm(verb + "?", message, verb, () => resolve(key, note.id), true);
-    }
-    property int reviewMode: 0
+    // 1: Activity (Needs you, Ready to save, Saved); 2: leftover import entries.
+    property int reviewMode: 1
     property bool filtersOpen: false
     property var learning: ({})
     readonly property bool brainPaused: providers.some(p => learning[p.id]?.brain_paused)
@@ -382,34 +320,47 @@ ApplicationWindow {
     readonly property int waitingSessions: providers.reduce((sum, p) => sum + (learning[p.id]?.queued || 0), 0)
     property bool changing: false
     property string selectedKey: ""
-    readonly property bool savedView: inbox && reviewMode === 0
-    readonly property int sources: dataRows.filter(m => m.fragment && !heldIds.has(m.id)).length
+    readonly property bool savedView: inbox && session.section === "saved"
+    readonly property int sources: dataRows.filter(m => m.fragment).length
+    // Pending suggestions that can be saved together; "Needs you" items are decided one by one.
+    readonly property var readyRows: filtered.filter(m => !m.saved && !needsYou(m))
+    readonly property var sectionNames: ({needs: "Needs you", ready: "Ready to save", saved: "Saved recently"})
     readonly property var groups: {
         if (!inbox)
             return [];
         let result = [];
         let seen = new Map();
         for (let m of filtered) {
-            let group = seen.get(m.groupKey);
+            const key = m.activityKey || m.groupKey;
+            let group = seen.get(key);
             if (!group) {
                 group = {
-                    key: m.groupKey,
+                    key: key,
+                    section: m.saved ? "saved" : needsYou(m) ? "needs" : "ready",
                     project: m.project,
                     folderGroup: m.folderGroup,
-                    title: m.groupTitle || m.title,
+                    title: needsYou(m) ? m.title : m.batchLabel || m.groupTitle || m.title,
                     items: [],
                     agent: m.source_agent || "Agent",
                     date: m.created_at,
+                    decidedAt: m.decidedAt || "",
+                    acceptedBy: m.acceptedBy || "",
+                    batch: m.batch || "",
                     imported: m.origin === "import"
                 };
-                seen.set(m.groupKey, group);
+                seen.set(key, group);
                 result.push(group);
             }
             group.items.push(m);
             if (m.created_at > group.date) group.date = m.created_at;
+            if ((m.decidedAt || "") > group.decidedAt) group.decidedAt = m.decidedAt;
         }
-        result.sort((a, b) => (savedView ? 0 : a.project.localeCompare(b.project)) || b.date.localeCompare(a.date));
-        return result;
+        const order = {needs: 0, ready: 1, saved: 2};
+        result.sort((a, b) => order[a.section] - order[b.section] ||
+                    (a.section === "saved" ? b.decidedAt.localeCompare(a.decidedAt) : a.project.localeCompare(b.project) || b.date.localeCompare(a.date)));
+        // Receipts are a recent history, not the whole library.
+        const firstSaved = result.findIndex(g => g.section === "saved");
+        return firstSaved < 0 ? result : result.slice(0, firstSaved + 20);
     }
     readonly property var session: groups.find(g => g.key === selectedKey) || groups[0] || ({
             items: []
@@ -435,20 +386,51 @@ ApplicationWindow {
         const count = ids.length;
         const verb = dismiss ? "Dismiss" : "Save";
         const changes = items.filter(m => m.action !== "add").length;
-        const flagged = items.filter(m => (m.flags || []).length || m.reviewReason).length;
+        // Privacy is shown on every row, so only the other review reasons count as warnings here.
+        const flagged = items.filter(m => (m.flags || []).length || m.reviewReason ||
+                                          (m.needsReview || []).some(r => r !== "sensitive")).length;
         const scope = acrossGroups ? "all matching groups" : "this group";
         let message = dismiss ? "Remove matching entries from " + scope + ". Your source files won’t change." :
                                 "Save every match in " + scope + ", including those out of view.";
         if (!dismiss && changes)
             message += " " + changes + (changes === 1 ? " change affects an existing memory." : " changes affect existing memories.");
         const instructions = items.filter(m => (m.flags || []).includes("instruction-like")).length;
+        const conflicts = items.filter(m => (m.needsReview || []).some(r => r.startsWith("conflict:"))).length;
         const warning = dismiss || !flagged ? "" : instructions === flagged
             ? flagged + (flagged === 1 ? " suggestion contains instructions." : " suggestions contain instructions.")
+            : conflicts === flagged
+            ? flagged + (flagged === 1 ? " suggestion contradicts another note." : " suggestions contradict other notes.")
             : flagged + (flagged === 1 ? " suggestion has a warning." : " suggestions have warnings.");
         confirm(verb + " " + count + (dismiss ? " sources?" : " suggestions?"), message, verb + " " + count, function () {
             if (brain.acceptMany(ids, dismiss))
                 refresh("", true);
         }, dismiss, warning);
+    }
+    function undoSessionBatch(key) {
+        confirm("Undo this batch?", "Notes it saved move to Archive, edits go back to what they were, and replaced notes return. Anything you changed since stays as it is.", "Undo batch", () => {
+            const r = brain.undoSession(key);
+            if (r.undone === undefined)
+                return;
+            const kept = (r.skipped || []).length;
+            toastText.text = "Undid " + r.reversed + (r.reversed === 1 ? " change" : " changes") +
+                             (kept ? ". Kept " + kept + (kept === 1 ? " note" : " notes") + " you changed since." : ".");
+            toast.open();
+            refresh("", true);
+        }, true);
+    }
+    function settleConflict(m, c, choice) {
+        const saved = brain.resolveConflict(m.id, c.otherId, choice, c.otherRev || 0);
+        if (saved < 0) {
+            refresh("", true);
+            return;
+        }
+        toastText.text = choice === "dismiss" ? "Dismissed the suggestion."
+            : choice === "replace" ? (c.otherPending ? "Saved this one and dismissed the other." : "Saved. The old note moved to Archive.")
+            : saved === 2 ? "Saved both suggestions."
+            : c.otherPending ? "Saved this one. The other suggestion still needs your review."
+            : "Saved. Both notes stay.";
+        toast.open();
+        refresh("", true);
     }
     function undoSave(id) {
         if (brain.apply("undoSave", id, 1, {})) {
@@ -482,14 +464,12 @@ ApplicationWindow {
         let updated = providers.some(p => state[p.id]?.saved !== learning[p.id]?.saved);
         if (JSON.stringify(state) !== JSON.stringify(learning))
             learning = state;
-        if (updated && !editing && (savedView || page === 0))
+        if (updated && !editing && (inbox || page === 0))
             refresh(current.id, inbox);
-        else if (updated && inbox && !editing)
-            loadComparisons();
     }
     function select(m) {
-        if (m && m.groupKey)
-            selectedKey = m.groupKey;
+        if (m && (m.activityKey || m.groupKey))
+            selectedKey = m.activityKey || m.groupKey;
         current = m || {};
         optionsOpen = false
         fresh = false;
@@ -527,6 +507,16 @@ ApplicationWindow {
             view.returnToBounds();
         }
     }
+    // Pending suggestions and recent saves, each keyed by the Activity group it belongs to.
+    function activityRows() {
+        const waiting = brain.browse(true, "active", "");
+        const saved = reviewMode === 2 ? [] : brain.browse(true, "saved", "");
+        for (const m of waiting)
+            m.activityKey = needsYou(m) ? "needs/" + m.id : "ready/" + m.groupKey;
+        for (const m of saved)
+            m.activityKey = "saved/" + (m.batch || m.groupKey) + "/" + (m.acceptedBy || "");
+        return waiting.concat(saved);
+    }
     function refresh(prefer, keepPlace = false) {
         loadRows(prefer,keepPlace,false)
     }
@@ -535,28 +525,17 @@ ApplicationWindow {
         const oldIndex = groups.findIndex(g => g.key === groupKey);
         const notes = keepPlace ? anchor(reviewList, session.items, "id") : null;
         const sidebar = keepPlace ? anchor(groupList, groups, "key") : null;
-        let pairs = [];
-        if (inbox) {
+        if (inbox)
             pending = brain.pending();
-            pairs = loadComparisons();
-        } else {
-            comparisons = [];
-        }
         if (page === 0 && !searching) {
             library = brain.browse(false,"active","")
             scanDelay.restart()
             picked = picked.filter(id => library.some(m => m.id===id && m.sensitivity!=="sealed"))
             if (!prefer) detailOpen = false
         }
-        dataRows = page===0 && !query.text.trim() ? library : comparing ? [] : brain.browse(inbox, savedView ? "saved" : page === 2 ? status.currentText : "active", query.text.trim());
-        if (inbox) {
-            const held = new Set();
-            for (const p of pairs)
-                for (const n of [p.left, p.right])
-                    if (n.pending) held.add(n.id);
-            const rows = savedView || comparing || query.text.trim() ? brain.browse(true, "active", "") : dataRows;
-            suggestionCount = rows.filter(m => !m.fragment && !held.has(m.id)).length;
-        }
+        dataRows = page===0 && !query.text.trim() ? library : inbox ? activityRows() : brain.browse(false, page === 2 ? status.currentText : "active", query.text.trim());
+        if (inbox)
+            suggestionCount = dataRows.filter(m => !m.saved && !m.fragment).length;
         searchApplied = page === 0 && !!query.text.trim()
         if (searchApplied) browseAll = false
         if (keepPlace && oldIndex >= 0 && groups.length && !groups.some(g => g.key === groupKey))
@@ -587,7 +566,7 @@ ApplicationWindow {
         dialog.callback = fn;
         dialog.open();
     }
-    function navigate(index) { openPage(index, "") }
+    function navigate(index) { openPage(index) }
     // From a notification: the suggestions in Activity, with the notified group selected.
     function showSuggestion(id) {
         guard(function () {
@@ -597,7 +576,7 @@ ApplicationWindow {
             refresh(id);
         });
     }
-    function openPage(index, compareKey) {
+    function openPage(index) {
         guard(function () {
             delay.stop()
             browseAll = false
@@ -608,12 +587,7 @@ ApplicationWindow {
             dataRows = [];
             page = index;
             selectedKey = "";
-            // Suggestions first when any wait; otherwise show what was saved automatically.
-            reviewMode = compareKey ? 3 : index === 1 && brain.pending() > 0 ? 1 : 0;
-            if (compareKey) {
-                crossOnly = false
-                comparisonKey = compareKey
-            }
+            reviewMode = 1;
             filtersOpen = false;
             query.clear();
             areaFilter.clear();
@@ -868,7 +842,7 @@ ApplicationWindow {
             readLearning();
             if ((page===0 || !visible) && !editing && !exportPicker.visible && !fileText.visible && brain.libraryChanged()) refresh(current.id)
             let value = brain.pending();
-            if (value !== pending && inbox && !savedView && !editing)
+            if (value !== pending && inbox && !editing)
                 refresh(current.id, inbox);
             pending = value;
         }
@@ -1356,7 +1330,6 @@ ApplicationWindow {
                     onActivated: refresh("")
                 }
                 Btn {
-                    visible: !comparing
                     text: filtersOpen ? "Hide filters" : "Filters"
                     enabled: !editing
                     onClicked: filtersOpen = !filtersOpen
@@ -1428,73 +1401,34 @@ ApplicationWindow {
                         RowLayout {
                             visible: inbox
                             Layout.fillWidth: true
-                            Layout.margins: 12
-                            spacing: 2
-                            enabled: !editing
-                            Repeater {
-                                // Import leftovers (mode 2) open from a link inside Suggestions.
-                                // Static, so count changes never recreate the buttons.
-                                model: [{name: "Suggestions", mode: 1}, {name: "Saved", mode: 0}, {name: "Overlaps", mode: 3}]
-                                Button {
-                                    id: tab
-                                    required property var modelData
-                                    readonly property int mode: modelData.mode
-                                    readonly property int count: mode === 1 ? suggestionCount : mode === 3 ? overlapCount : 0
-                                    readonly property bool selected: mode === reviewMode || (mode === 1 && reviewMode === 2)
-                                    Layout.fillWidth: true
-                                    // Equal thirds of the panel, minus its margins and spacing.
-                                    Layout.preferredWidth: (memoryPanel.width - 28) / 3
-                                    horizontalPadding: 5
-                                    implicitHeight: 33
-                                    objectName: "activity-" + modelData.name
-                                    Accessible.name: modelData.name + (count ? ", " + count : "")
-                                    contentItem: Row {
-                                        spacing: 6
-                                        Item { width: Math.max(0, (tab.availableWidth - label.implicitWidth - (badge.visible ? badge.width + 6 : 0)) / 2); height: 1 }
-                                        Txt {
-                                            id: label
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: tab.modelData.name
-                                            font.pixelSize: 13
-                                            font.weight: tab.selected ? Font.DemiBold : Font.Normal
-                                            color: tab.selected ? accent : muted
-                                        }
-                                        Rectangle {
-                                            id: badge
-                                            objectName: "activityCount-" + tab.modelData.name
-                                            visible: tab.count > 0
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: Math.max(18, number.implicitWidth + 10)
-                                            height: 18
-                                            radius: 9
-                                            color: tab.selected ? accent : win.hoverFill
-                                            Txt {
-                                                id: number
-                                                anchors.centerIn: parent
-                                                text: tab.count
-                                                font.pixelSize: 11
-                                                font.weight: Font.DemiBold
-                                                color: tab.selected ? win.accentInk : ink
-                                            }
-                                        }
-                                    }
-                                    background: Rectangle {
-                                        radius: 6
-                                        color: tab.selected ? win.selectedFill : tab.hovered ? win.hoverFill : "transparent"
-                                        border.color: tab.visualFocus ? accent : "transparent"
-                                    }
-                                    onClicked: {
-                                        const index = mode;
-                                        if (index === 3) {
-                                            filtersOpen = false;
-                                            crossOnly = false;
-                                            comparisonKey = "";
-                                        }
-                                        reviewMode = index;
-                                        selectedKey = "";
-                                        refresh("");
-                                    }
+                            Layout.leftMargin: 25; Layout.rightMargin: 15
+                            Layout.topMargin: reviewMode === 2 ? 16 : 12; Layout.bottomMargin: reviewMode === 2 ? 6 : 0
+                            spacing: 9
+                            IconButton {
+                                objectName: "backToActivity"
+                                visible: reviewMode === 2
+                                symbol: "back"
+                                text: "Back to Activity"
+                                enabled: !editing
+                                onClicked: {
+                                    reviewMode = 1;
+                                    selectedKey = "";
+                                    refresh("");
                                 }
+                            }
+                            // The page header already says Activity; only the leftovers view needs a title.
+                            Txt {
+                                objectName: "activityTitle"
+                                visible: reviewMode === 2
+                                Layout.fillWidth: true
+                                text: "Import leftovers"
+                                font.pixelSize: 20; font.weight: Font.DemiBold; font.letterSpacing: -.4
+                            }
+                            Hint {
+                                objectName: "activityCount"
+                                visible: reviewMode === 1 && suggestionCount > 0
+                                Layout.fillWidth: true
+                                text: suggestionCount + (suggestionCount === 1 ? " suggestion waiting" : " suggestions waiting")
                             }
                         }
                         RowLayout {
@@ -1544,75 +1478,12 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        CheckBox {
-                            objectName: "crossOnly"
-                            visible: comparing && (crossPairs.length > 0 || crossOnly)
-                            enabled: !editing
-                            Layout.leftMargin: 10
-                            Layout.bottomMargin: 6
-                            text: "Across providers (" + crossPairs.length + ")"
-                            font.pixelSize: 13
-                            palette.windowText: ink
-                            palette.text: ink
-                            checked: crossOnly
-                            onToggled: crossOnly = checked
-                        }
-                        ListView {
-                            id: comparisonList
-                            clip: true
-                            visible: comparing
-                            enabled: !editing
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            model: comparing ? matches : []
-                            currentIndex: pair ? matches.findIndex(p => p.key === pair.key) : -1
-                            ScrollBar.vertical: ScrollBar {}
-                            delegate: ItemDelegate {
-                                id: candidate
-                                required property var modelData
-                                width: ListView.view.width
-                                height: summary.implicitHeight + 26
-                                horizontalPadding: 22
-                                onClicked: comparisonKey = modelData.key
-                                background: Rectangle {
-                                    anchors.fill: parent
-                                    anchors.margins: 2
-                                    anchors.leftMargin: 10
-                                    anchors.rightMargin: 10
-                                    radius: 8
-                                    color: candidate.ListView.isCurrentItem ? win.selectedFill : candidate.hovered ? win.hoverFill : "transparent"
-                                }
-                                contentItem: ColumnLayout {
-                                    id: summary
-                                    spacing: 5
-                                    Hint {
-                                        Layout.fillWidth: true
-                                        color: candidate.modelData.kind === "conflict" ? win.warningInk : accent
-                                        font.weight: Font.DemiBold
-                                        text: comparisonLabel(candidate.modelData)
-                                    }
-                                    Txt {
-                                        Layout.fillWidth: true
-                                        text: candidate.modelData.left.title
-                                        font.weight: Font.DemiBold
-                                    }
-                                    Txt {
-                                        Layout.fillWidth: true
-                                        text: candidate.modelData.right.title
-                                    }
-                                    Hint {
-                                        Layout.fillWidth: true
-                                        text: [candidate.modelData.left, candidate.modelData.right].map(n => caption(n.agent) + (n.pending ? " (pending)" : "")).join("  ·  ")
-                                    }
-                                }
-                            }
-                        }
                         ListView {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             id: groupList
                             objectName: "groupList"
-                            visible: inbox && !comparing
+                            visible: inbox
                             clip: true
                             model: groups
                             ScrollBar.vertical: ScrollBar {}
@@ -1620,9 +1491,13 @@ ApplicationWindow {
                                 id: task
                                 required property var modelData
                                 required property int index
-                                readonly property bool first: !modelData.folderGroup && (index === 0 || groups[index - 1]?.project !== modelData.project || groups[index - 1]?.folderGroup)
+                                // Activity heads each section; import leftovers keep their project headings.
+                                readonly property bool first: reviewMode === 2
+                                    ? !modelData.folderGroup && (index === 0 || groups[index - 1]?.project !== modelData.project || groups[index - 1]?.folderGroup)
+                                    : index === 0 || groups[index - 1]?.section !== modelData.section
                                 width: ListView.view.width
                                 height: content.implicitHeight + 24 + (first ? 37 : 0)
+                                objectName: "activityGroup-" + modelData.section + "-" + index
                                 Accessible.name: modelData.project + " " + modelData.title
                                 background: Rectangle {
                                     anchors.fill: parent
@@ -1635,10 +1510,12 @@ ApplicationWindow {
                                 }
                                 contentItem: Item {
                                     Txt {
+                                        objectName: task.first ? "section-" + task.modelData.section : ""
                                         visible: task.first
-                                        text: task.modelData.project
+                                        text: reviewMode === 2 ? task.modelData.project : sectionNames[task.modelData.section] +
+                                              (task.modelData.section === "needs" ? " (" + groups.filter(g => g.section === "needs").length + ")" : "")
                                         font.weight: Font.DemiBold
-                                        color: accent
+                                        color: task.modelData.section === "needs" && reviewMode !== 2 ? win.warningInk : accent
                                         font.pixelSize: 13
                                         x: 13
                                         y: 4
@@ -1661,7 +1538,13 @@ ApplicationWindow {
                                         }
                                         Hint {
                                             Layout.fillWidth: true
-                                            text: caption(task.modelData.agent) + (task.modelData.imported ? " import" : "") + "  ·  " + task.modelData.items.length + (task.modelData.items.length === 1 ? " item" : " items") + "  ·  " + Qt.formatDateTime(new Date(task.modelData.date), "MMM d")
+                                            wrapMode: Text.Wrap
+                                            color: task.modelData.section === "needs" ? win.warningInk : muted
+                                            text: task.modelData.section === "needs"
+                                                  ? [task.modelData.project, ...reviewLabels(task.modelData.items[0])].join("  ·  ")
+                                                  : task.modelData.section === "saved"
+                                                  ? task.modelData.project + "  ·  " + receipt(task.modelData)
+                                                  : task.modelData.project + "  ·  " + caption(task.modelData.agent) + (task.modelData.imported ? " import" : "") + "  ·  " + task.modelData.items.length + (task.modelData.items.length === 1 ? " item" : " items") + "  ·  " + Qt.formatDateTime(new Date(task.modelData.date), "MMM d")
                                         }
                                     }
                                 }
@@ -1819,20 +1702,20 @@ ApplicationWindow {
                     }
                     ColumnLayout {
                         anchors.centerIn: parent
-                        visible: page !== 0 && !fresh && (comparing ? !pair : inbox ? !session.items.length : !current.id)
+                        visible: page !== 0 && !fresh && (inbox ? !session.items.length : !current.id)
                         spacing: 12
                         Txt {
                             Layout.alignment: Qt.AlignHCenter
                             font.pixelSize: 22
                             font.weight: Font.DemiBold
-                            text: comparing ? (query.text ? "No matches" : "No overlapping notes") : inbox ? (query.text || filtersOpen ? "No matches" : savedView ? "No saved suggestions" : reviewMode === 2 ? "No leftover import entries" : "No suggestions") : page === 2 ? "Nothing archived" : query.text || areaFilter.text ? "No matches" : "Your memory library"
+                            text: inbox ? (query.text || filtersOpen ? "No matches" : reviewMode === 2 ? "No leftover import entries" : "Nothing to review") : page === 2 ? "Nothing archived" : query.text || areaFilter.text ? "No matches" : "Your memory library"
                         }
                         Hint {
                             Layout.alignment: Qt.AlignHCenter
-                            text: comparing ? "Notes that repeat or contradict each other show up here, so you can keep one or both." : inbox ? (reviewMode === 2 ? "Imported headings and references appear here." : savedView ? "Saved suggestions appear here and in Library." : "Suggestions stay out of agent recall unless you save them.") : page === 2 ? "Archived memories stay here." : "Save a decision, a preference or a useful detail."
+                            text: inbox ? (reviewMode === 2 ? "Imported headings and references appear here." : "What agents suggest waits here until you save it.") : page === 2 ? "Archived memories stay here." : "Save a decision, a preference or a useful detail."
                         }
                         Btn {
-                            visible: page === 0 || (inbox && !comparing && !learningOn && !query.text)
+                            visible: page === 0 || (inbox && !learningOn && !query.text)
                             Layout.alignment: Qt.AlignHCenter
                             Layout.topMargin: 8
                             text: inbox ? "Learning settings" : "New memory"
@@ -1846,126 +1729,7 @@ ApplicationWindow {
                         }
                     }
                     ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: win.width < 1100 ? 18 : 26
-                        visible: comparing && !!pair && !editing
-                        spacing: 14
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Txt {
-                                Layout.fillWidth: true
-                                font.pixelSize: 22
-                                font.weight: Font.DemiBold
-                                text: pair ? comparisonLabel(pair) : ""
-                            }
-                            Btn {
-                                objectName: "compatible"
-                                text: "Both valid"
-                                onClicked: resolve(pair.key, "both")
-                            }
-                        }
-                        Txt {
-                            Layout.fillWidth: true
-                            objectName: "comparisonReason"
-                            text: comparisonPreview.reason
-                            color: muted
-                            wrapMode: Text.Wrap
-                        }
-                        Hint {
-                            Layout.fillWidth: true
-                            text: "Saved notes stay active. Pending suggestions stay out of agent recall."
-                            wrapMode: Text.Wrap
-                        }
-                        Rule {}
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            spacing: 16
-                            Repeater {
-                                model: comparing && pair ? [pair.left, pair.right] : []
-                                ColumnLayout {
-                                    id: version
-                                    required property var modelData
-                                    required property int index
-                                    property bool expanded: false
-                                    readonly property string preview: comparisonPreview.excerpts[index] || ""
-                                    // Equal thirds of the panel, minus its margins and spacing.
-                                    Layout.preferredWidth: (memoryPanel.width - 28) / 3
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    spacing: 10
-                                    Txt {
-                                        Layout.fillWidth: true
-                                        color: accent
-                                        font.weight: Font.DemiBold
-                                        text: caption(version.modelData.agent) + (version.modelData.pending ? "  ·  Pending" : "  ·  Saved")
-                                    }
-                                    Hint {
-                                        Layout.fillWidth: true
-                                        wrapMode: Text.Wrap
-                                        text: [version.modelData.project || version.modelData.area, caption(version.modelData.privacy), Qt.formatDateTime(new Date(version.modelData.date), "MMM d, yyyy")].join("  ·  ")
-                                    }
-                                    Txt {
-                                        Layout.fillWidth: true
-                                        font.weight: Font.DemiBold
-                                        font.pixelSize: 17
-                                        maximumLineCount: 3
-                                        wrapMode: Text.Wrap
-                                        text: version.modelData.title
-                                    }
-                                    ScrollView {
-                                        id: passageScroll
-                                        Layout.fillWidth: true
-                                        Layout.fillHeight: true
-                                        clip: true
-                                        contentWidth: availableWidth
-                                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                                        TextArea {
-                                            objectName: "versionText" + version.index
-                                            readOnly: true
-                                            selectByMouse: true
-                                            padding: 0
-                                            rightPadding: 11
-                                            font.pixelSize: 15
-                                            wrapMode: TextEdit.Wrap
-                                            textFormat: TextEdit.PlainText
-                                            color: ink
-                                            background: null
-                                            text: version.expanded ? version.modelData.body : version.preview
-                                        }
-                                    }
-                                    Btn {
-                                        objectName: "expandVersion" + version.index
-                                        visible: version.preview !== version.modelData.body
-                                        text: version.expanded ? "Show less" : "Read full note"
-                                        quiet: true
-                                        onClicked: {
-                                            version.expanded = !version.expanded;
-                                            passageScroll.contentItem.contentY = 0;
-                                        }
-                                    }
-                                    Rule {}
-                                    RowLayout {
-                                        Btn {
-                                            objectName: "editVersion" + version.index
-                                            visible: version.modelData.pending
-                                            text: "Edit"
-                                            quiet: true
-                                            onClicked: win.editVersion(version.modelData.id)
-                                        }
-                                        Btn {
-                                            objectName: "removeVersion" + version.index
-                                            text: version.modelData.pending ? "Dismiss suggestion" : "Archive note"
-                                            danger: true
-                                            onClicked: win.removeVersion(pair.key, version.modelData)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ColumnLayout {
-                        visible: inbox && !comparing && !editing && session.items.length > 0
+                        visible: inbox && !editing && session.items.length > 0
                         anchors.fill: parent
                         anchors.margins: win.width < 1100 ? 18 : 26
                         spacing: 12
@@ -1980,8 +1744,11 @@ ApplicationWindow {
                         RowLayout {
                             Layout.fillWidth: true
                             Hint {
+                                objectName: "sessionSummary"
                                 Layout.fillWidth: true
-                                text: (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
+                                wrapMode: Text.Wrap
+                                text: savedView ? (session.project || "") + "  ·  " + receipt(session)
+                                      : (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
                             }
                             Btn {
                                 visible: !!session.items[0]?.import_batch_id
@@ -1989,13 +1756,76 @@ ApplicationWindow {
                                 quiet: true
                                 onClicked: undoBatch(session.items[0].import_batch_id)
                             }
+                            Btn {
+                                objectName: "undoReceipt"
+                                visible: savedView && session.batch.startsWith("session:") && !session.items[0]?.import_batch_id
+                                text: "Undo batch"
+                                quiet: true
+                                onClicked: undoSessionBatch(session.batch)
+                            }
                         }
                         Txt {
-                            text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need." : savedView ? (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.") : "Agents can’t use suggestions unless you save them."
+                            objectName: "sessionHelp"
+                            text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need."
+                                : savedView ? (session.acceptedBy === "agent" && session.items[0]?.decidedReason ? caption(session.items[0].decidedReason) + ". " : "") +
+                                              (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.")
+                                : session.section === "needs" ? "An agent suggested this, and it needs your own decision before agents can use it."
+                                : "Agents can’t use these until you save them. Nothing here needs a closer look."
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
                             color: muted
                             font.pixelSize: 13
+                        }
+                        Repeater {
+                            model: session.section === "needs" ? (session.items[0]?.conflicts || []) : []
+                            ColumnLayout {
+                                id: clash
+                                required property var modelData
+                                objectName: "conflictCard"
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Txt {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    font.weight: Font.DemiBold
+                                    color: win.warningInk
+                                    text: "Contradicts " + (clash.modelData.otherPending ? "another suggestion" : "a saved note") +
+                                          (clash.modelData.otherTitle ? ": " + clash.modelData.otherTitle : "")
+                                }
+                                Txt {
+                                    objectName: "conflictTheirs"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    color: muted
+                                    text: (clash.modelData.otherPending ? "Other suggestion says: " : "Saved note says: ") + clash.modelData.theirs
+                                }
+                                Txt {
+                                    objectName: "conflictMine"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    text: "This suggestion says: " + clash.modelData.mine
+                                }
+                                RowLayout {
+                                    Btn {
+                                        objectName: "conflictReplace"
+                                        primary: true
+                                        text: clash.modelData.otherPending ? "Keep this one" : "Replace old"
+                                        onClicked: settleConflict(session.items[0], clash.modelData, "replace")
+                                    }
+                                    Btn {
+                                        objectName: "conflictBoth"
+                                        text: "Keep both"
+                                        onClicked: settleConflict(session.items[0], clash.modelData, "both")
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Btn {
+                                        objectName: "conflictDismiss"
+                                        text: "Dismiss"
+                                        quiet: true
+                                        onClicked: settleConflict(session.items[0], clash.modelData, "dismiss")
+                                    }
+                                }
+                            }
                         }
                         Rule {}
                         ListView {
@@ -2038,7 +1868,9 @@ ApplicationWindow {
                                 }
                                 Txt {
                                     visible: !!text
-                                    text: [suggestion.m.reviewReason, ...(suggestion.m.flags || []).map(x => x === "instruction-like" ? "Contains instructions" : x.startsWith("similar:") ? "Similar to an existing memory" : x)].filter(Boolean).join("  ·  ")
+                                    text: [suggestion.m.reviewReason, ...(suggestion.m.flags || []).map(x => x === "instruction-like" ? "Contains instructions" : x.startsWith("similar:") ? "Similar to an existing memory" : x),
+                                           ...((suggestion.m.needsReview || []).some(r => r.startsWith("conflict:")) ? ["Contradicts another note"] : []),
+                                           ...((suggestion.m.needsReview || []).includes("changes-your-note") ? ["Changes a note you wrote or confirmed"] : [])].filter(Boolean).join("  ·  ")
                                     color: win.warningInk
                                     Layout.fillWidth: true
                                     wrapMode: Text.Wrap
@@ -2097,8 +1929,10 @@ ApplicationWindow {
                                         onClicked: decide(suggestion.m, "edit")
                                     }
                                     Btn {
+                                        // A forget's receipt shows a note that is now in Archive, not the library.
+                                        visible: !(savedView && suggestion.m.status === "archived")
                                         text: savedView ? "Open in library" : suggestion.m.action === "forget" ? "Archive" : suggestion.m.action === "update" ? "Apply edit" : suggestion.m.action === "supersede" ? "Replace" : "Save"
-                                        primary: !savedView && reviewMode !== 2 && session.items.length === 1
+                                        primary: !savedView && reviewMode !== 2 && session.items.length === 1 && !(suggestion.m.conflicts || []).length
                                         onClicked: {
                                             if (savedView) {
                                                 let id = suggestion.m.id;
@@ -2127,13 +1961,13 @@ ApplicationWindow {
                             }
                         }
                         RowLayout {
-                            visible: !savedView && (session.items.length > 1 || filtered.length > 1)
+                            visible: !savedView && session.section !== "needs" && (session.items.length > 1 || readyRows.length > 1)
                             Layout.fillWidth: true
                             Btn {
                                 quiet: true
-                                text: reviewMode === 2 ? "Dismiss all " + filtered.length + " sources" : "Save all " + filtered.length + " results"
-                                visible: reviewMode === 2 || filtered.length > session.items.length
-                                onClicked: many(filtered, reviewMode === 2, true)
+                                text: reviewMode === 2 ? "Dismiss all " + filtered.length + " sources" : "Save all " + readyRows.length + " ready"
+                                visible: reviewMode === 2 || readyRows.length > session.items.length
+                                onClicked: many(reviewMode === 2 ? filtered : readyRows, reviewMode === 2, true)
                             }
                             Item {
                                 Layout.fillWidth: true
@@ -2258,10 +2092,21 @@ ApplicationWindow {
                             }
                             Btn {
                                 objectName: "compareMemory"
-                                visible: !!currentHint?.pair
-                                text: "Compare"
+                                visible: !!currentHint?.other
+                                text: "Open the other note"
                                 quiet: true
-                                onClicked: openPage(1, currentHint.pair)
+                                onClicked: {
+                                    const other = currentHint.other;
+                                    clearSearch();
+                                    refresh(other);
+                                    // Open only that note; a filter or a change since must not open another.
+                                    if (current.id === other)
+                                        detailOpen = true;
+                                    else {
+                                        toastText.text = "That note is no longer in your library.";
+                                        toast.open();
+                                    }
+                                }
                             }
                         }
                         RowLayout {

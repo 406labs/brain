@@ -1,5 +1,6 @@
 #include "testsupport.h"
 #include "window.h"
+#include <brain/batches.h>
 #include <QCryptographicHash>
 #include <QCursor>
 #include <QSignalSpy>
@@ -1189,10 +1190,13 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(root, "openMemory", Q_ARG(QVariant, QVariant(note->id))));
         QTRY_VERIFY(hint->isVisible() && compare->isVisible());
         QVERIFY(hint->property("text").toString().contains("contradict"));
+        QCOMPARE(compare->property("text").toString(), "Open the other note");
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
                           compare->mapToScene(compare->boundingRect().center()).toPoint());
-        QTRY_VERIFY(root->property("comparing").toBool());
-        QCOMPARE(root->property("comparisonKey").toString(), w.comparisons().first().toMap()["key"].toString());
+        // Housekeeping stays in the library: the other note opens in place of a compare screen.
+        QTRY_VERIFY(root->property("current").toMap()["id"].toString() != note->id);
+        QCOMPARE(root->property("page").toInt(), 0);
+        QVERIFY(root->property("current").toMap()["body"].toString().contains("nine"));
     }
     void mapFirstNavigation()
     {
@@ -1982,14 +1986,11 @@ class WindowTest : public QObject
         QCOMPARE(root->property("filtered").toList().size(), 6);
         emit w.ranked(rows);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        // A waiting suggestion opens Activity on Suggestions rather than Saved.
+        // Activity is one view: the waiting suggestion is counted and listed, with no saves yet.
         QCOMPARE(root->property("reviewMode").toInt(), 1);
         QCOMPARE(root->property("suggestionCount").toInt(), 1);
-        root->setProperty("reviewMode", 0);
-        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant("")),
-                                          Q_ARG(QVariant, QVariant(false))));
-        QVERIFY(root->property("dataRows").toList().isEmpty());
-        QCOMPARE(root->property("suggestionCount").toInt(), 1);
+        QCOMPARE(root->property("dataRows").toList().size(), 1);
+        QCOMPARE(root->property("session").toMap()["section"].toString(), "ready");
         openSuggestions(root);
         QCOMPARE(root->property("current").toMap()["id"].toString(), pending->id);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(0))));
@@ -2568,7 +2569,7 @@ class WindowTest : public QObject
             p.fields.sensitivity=Sensitivity::Private;
             VERIFY_OK(f.store->propose(p,Actor::forAgent("codex","garden")));
         }
-        // A comparison from the same session must stay out of the visible group and its save.
+        // Two contradicting suggestions leave the batch for Needs you, with the instruction-like one.
         for (QString time : {"eight", "nine"}) {
             auto p = addRequest("The visitor center opens at " + time + " every morning.", "project/garden");
             p.fields.title = "Visitor center hours";
@@ -2604,17 +2605,34 @@ class WindowTest : public QObject
         };
         QCOMPARE(root->property("page").toInt(),0);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        // Waiting suggestions open first, with their count on the tab and the Activity button.
+        // One Activity view: what needs a decision first, then batches ready to save, then receipts.
         QCOMPARE(root->property("reviewMode").toInt(), 1);
-        QTRY_VERIFY(find("activityCount-Suggestions"));
+        QTRY_VERIFY(find("activityCount"));
         QVERIFY(find("activityButtonCount"));
-        QVERIFY(!find("activity-Sources"));
-        capture("tabs");
-        click("activity-Saved");
-        QCOMPARE(root->property("reviewMode").toInt(), 0);
+        QVERIFY(!find("activity-Suggestions"));
+        auto sections=[&]{
+            QStringList list;
+            for (const auto &g : root->property("groups").toList())
+                list << g.toMap()["section"].toString();
+            return list;
+        };
+        QCOMPARE(sections(), (QStringList{"needs","needs","needs","ready","saved"}));
+        QVERIFY(find("section-needs"));
+        capture("activity");
+        auto choose=[&](QString section){
+            for (const auto &g : root->property("groups").toList())
+                if (g.toMap()["section"].toString()==section) {
+                    QVERIFY(QMetaObject::invokeMethod(root, "chooseGroup", Q_ARG(QVariant, g)));
+                    return;
+                }
+            QFAIL("no group in that section");
+        };
+        choose("saved");
         QTRY_VERIFY(find("undoAutoSave"));
+        QVERIFY(find("sessionSummary")->property("text").toString().contains("Auto-saved"));
         capture("saved");
-        click("activity-Suggestions");
+        choose("ready");
+        QVERIFY(!find("conflictCard"));
         capture("suggestions");
         click("saveGroup");
         QTRY_VERIFY(find("confirmationSurface"));
@@ -2622,10 +2640,10 @@ class WindowTest : public QObject
         QCOMPARE(find("confirmationSurface")->property("color").value<QColor>(),root->property("paper").value<QColor>());
         QVERIFY(find("confirmationMessage"));
         QCOMPARE(find("confirmationMessage")->property("color").value<QColor>(),root->property("ink").value<QColor>());
-        QVERIFY(find("confirmationWarning"));
-        QVERIFY(find("confirmationWarning")->property("text").toString().startsWith("1 suggestion"));
+        // Private notes are labelled on each row, so they raise no warning here.
+        QVERIFY(!find("confirmationWarning"));
         QVERIFY(find("acceptConfirmation"));
-        QCOMPARE(find("acceptConfirmation")->property("text").toString(),"Save 4");
+        QCOMPARE(find("acceptConfirmation")->property("text").toString(),"Save 3");
         QTest::keyClick(root,Qt::Key_Escape);
         QTRY_VERIFY(!find("confirmationSurface"));
         QCOMPARE(w.pending(),6);
@@ -2634,19 +2652,18 @@ class WindowTest : public QObject
         QCOMPARE(w.pending(),6);
         click("saveGroup");
         click("acceptConfirmation");
-        QTRY_COMPARE(w.pending(),2);
-        QVERIFY(!root->property("comparing").toBool());
-        QCOMPARE(w.comparisons().size(), 1);
-        QCOMPARE(w.review(true).size(),5);
-        click("activity-Saved");
+        QTRY_COMPARE(w.pending(),3);
+        QCOMPARE(w.review(true).size(),4);
+        QCOMPARE(sections(), (QStringList{"needs","needs","needs","saved","saved"}));
         QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(savedId)),
                                           Q_ARG(QVariant, QVariant(false))));
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "saved");
         click("undoAutoSave");
         QTRY_VERIFY(find("toastMessage"));
         QVERIFY(find("toastMessage")->property("text").toString().contains("Archive"));
-        QTRY_COMPARE(w.review(true).size(),4);
+        QTRY_COMPARE(w.review(true).size(),3);
         QCOMPARE(f.store->get(savedId)->status,MemoryStatus::Archived);
-        QCOMPARE(w.pending(),2);
+        QCOMPARE(w.pending(),3);
     }
     void editAndReview()
     {
@@ -2891,26 +2908,20 @@ class WindowTest : public QObject
         QVERIFY2(qAbs(bottom - list->height()) < 3, qPrintable(QString("Bottom %1, viewport %2").arg(bottom).arg(list->height())));
     }
 
-    void compareVersions()
+    void receiptUndo()
     {
         TestStore f;
         Window w;
         QVERIFY(w.open());
-        const QString intro = QString("The main visitor entrance is on the south side of the public garden. ").repeated(4);
-        auto request=addRequest(intro+"The garden opens to the public at eight every morning.","project/garden");
-        request.fields.title="Visitor entrance hours";
-        request.fields.sensitivity=Sensitivity::Private;
-        auto p=f.store->propose(request,Actor::forImport("sample","codex"));
-        VERIFY_OK(p);
-        auto saved=f.store->accept(p->id,theUser());
-        VERIFY_OK(saved);
-        request.fields.title="Garden opening time";
-        request.fields.body=intro+"The garden opens to the public at nine every morning.";
-        auto q=f.store->propose(request,Actor::forImport("sample","claude"));
-        VERIFY_OK(q);
-        QCOMPARE(w.comparisons().size(),1);
-        QVERIFY(!w.acceptMany({q->id},false));
-        QCOMPARE(w.pending(),1);
+        QStringList saved;
+        for (QString text : {"The herb bed sits beside the kitchen door.", "Basil needs full sun all day."}) {
+            auto p = f.store->propose(addRequest(text, "project/garden"), Actor::forAgent("codex", "s1"));
+            VERIFY_OK(p);
+            auto a = f.store->accept(p->id, theUser(), {}, onBehalfReason("Carlos asked to save the garden notes"));
+            VERIFY_OK(a);
+            saved << a->memory.id;
+        }
+        VERIFY_OK(setBatchLabel(*f.store, "session:codex/s1", "Garden import"));
         QQmlApplicationEngine engine;
         engine.rootContext()->setContextProperty("brain",&w);
         engine.load(QUrl("qrc:/Main.qml"));
@@ -2932,50 +2943,146 @@ class WindowTest : public QObject
             QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
         };
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        click("activity-Suggestions");
-        QCOMPARE(root->property("filtered").toList().size(), 0);
-        QVERIFY(!find("saveGroup"));
-        QVERIFY(!find("versionText0"));
-        QCOMPARE(w.pending(), 1);
-        QCOMPARE(f.store->get(saved->memory.id)->status, MemoryStatus::Active);
-        click("activity-Overlaps");
-        QTRY_VERIFY(find("versionText0") && find("versionText1"));
-        QVERIFY(find("comparisonReason"));
-        QCOMPARE(find("comparisonReason")->property("text").toString(), "“eight” vs “nine”");
-        QVERIFY(find("versionText0")->property("text").toString().contains("eight"));
-        QVERIFY(find("versionText1")->property("text").toString().contains("nine"));
-        QVERIFY(!find("versionText1")->property("text").toString().contains(intro));
-        click("expandVersion1");
-        QTRY_COMPARE(find("versionText1")->property("text").toString(), *request.fields.body);
-        click("expandVersion1");
-        click("activity-Saved");
-        QCOMPARE(w.pending(), 1);
-        QCOMPARE(w.comparisons().size(), 1);
-        click("activity-Overlaps");
-        const auto dir=qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
-        for(int i=0;i<2;++i){
-            if(i)root->resize(root->minimumSize());
-            QTest::qWait(100);
-            if(!dir.isEmpty())QVERIFY(root->grabWindow().save(QDir(dir).filePath(QString("compare%1.png").arg(i))));
+        // With nothing waiting, Activity opens on the receipt of what was saved for the user.
+        const auto session = root->property("session").toMap();
+        QCOMPARE(session["section"].toString(), "saved");
+        QCOMPARE(session["title"].toString(), "Garden import");
+        QTRY_VERIFY(find("sessionSummary"));
+        QVERIFY(find("sessionSummary")->property("text").toString().contains("Saved for you by Codex  ·  2 notes"));
+        QVERIFY(find("sessionHelp")->property("text").toString().startsWith("Carlos asked to save the garden notes."));
+        click("undoReceipt");
+        click("acceptConfirmation");
+        QTRY_COMPARE(f.store->get(saved[0])->status, MemoryStatus::Archived);
+        QCOMPARE(f.store->get(saved[1])->status, MemoryStatus::Archived);
+        QTRY_VERIFY(find("toastMessage"));
+        QCOMPARE(find("toastMessage")->property("text").toString(), "Undid 2 changes.");
+    }
+    void groupSaveRechecksEachSuggestion()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto a = f.store->propose(addRequest("The demo runs at 10 every Tuesday.", "project/garden"), Actor::forAgent("codex", "s1"));
+        auto b = f.store->propose(addRequest("The herb bed sits beside the kitchen door.", "project/garden"), Actor::forAgent("codex", "s1"));
+        VERIFY_OK(a);
+        VERIFY_OK(b);
+        // After the list loaded, another process saves a note that contradicts one of them.
+        VERIFY_OK(f.store->create(draft("The demo runs at 11 every Tuesday.", "project/garden"), theUser()));
+        QSignalSpy notices(&w, &Window::notice);
+        QVERIFY(w.acceptMany({a->id, b->id}, false));
+        QCOMPARE(f.store->proposal(a->id)->status, ProposalStatus::Pending);
+        QCOMPARE(f.store->proposal(b->id)->status, ProposalStatus::Accepted);
+        QCOMPARE(notices.size(), 1);
+    }
+    void receiptRowsFollowTheProposalBatch()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        // A note that first came from an import, then edited in an agent session.
+        auto imported = addRequest("The herb bed sits beside the kitchen door.", "project/garden");
+        imported.importBatchId = "b_import1";
+        auto p = f.store->propose(imported, Actor::forImport("ref", "codex"));
+        VERIFY_OK(p);
+        auto saved = f.store->accept(p->id, theUser());
+        VERIFY_OK(saved);
+        ProposalRequest edit;
+        edit.action = ProposalAction::Update;
+        edit.targetId = saved->memory.id;
+        edit.fields.body = "The herb bed sits beside the back door.";
+        auto e = f.store->propose(edit, Actor::forAgent("claude", "s1"));
+        VERIFY_OK(e);
+        VERIFY_OK(f.store->accept(e->id, theUser()));
+        // A forget in another session still gets a receipt.
+        auto other = f.store->create(draft("The old wiki lives on the intranet.", "project/garden"), theUser());
+        VERIFY_OK(other);
+        ProposalRequest forget;
+        forget.action = ProposalAction::Forget;
+        forget.targetId = other->id;
+        auto g = f.store->propose(forget, Actor::forAgent("codex", "s2"));
+        VERIFY_OK(g);
+        VERIFY_OK(f.store->accept(g->id, theUser()));
+        QVariantMap edited, forgotten;
+        for (const auto &row : w.review(true)) {
+            const auto m = row.toMap();
+            if (m["proposalId"].toString() == e->id)
+                edited = m;
+            if (m["proposalId"].toString() == g->id)
+                forgotten = m;
         }
-        click("crossOnly");
-        QVERIFY(root->property("crossOnly").toBool());
-        click("editVersion1");
-        QTRY_VERIFY(root->property("editing").toBool());
+        QCOMPARE(edited["batch"].toString(), "session:claude/s1");
+        QVERIFY(edited["import_batch_id"].isNull());
+        // Claude made the edit, though Codex imported the note.
+        QCOMPARE(edited["source_agent"].toString(), "claude");
+        QCOMPARE(forgotten["status"].toString(), "archived");
+        QCOMPARE(forgotten["action"].toString(), "forget");
+    }
+    void conflictCard()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto old = f.store->create(draft("The garden opens to the public at eight every morning.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        auto request = addRequest("The garden opens to the public at nine every morning.", "project/garden");
+        request.fields.title = "Garden opening time";
+        auto q = f.store->propose(request, Actor::forAgent("claude", "garden"));
+        VERIFY_OK(q);
+        auto calm = addRequest("The herb bed sits beside the kitchen door.", "project/garden");
+        VERIFY_OK(f.store->propose(calm, Actor::forAgent("claude", "garden")));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto click=[&](QString name){
+            QTRY_VERIFY(find(name));
+            auto item=find(name);
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        // The contradiction opens first, on its own, with both sentences side by side.
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "needs");
         QCOMPARE(root->property("current").toMap()["id"].toString(), q->id);
-        QVERIFY(!find("versionText0"));
-        click("cancelEdit");
-        QTRY_VERIFY(find("versionText0"));
-        click("removeVersion1");
-        click("cancelConfirmation");
-        QCOMPARE(w.pending(),1);
-        click("compatible");
-        QTRY_VERIFY(w.comparisons().isEmpty());
-        QCOMPARE(w.pending(),1);
-        click("activity-Suggestions");
-        QCOMPARE(root->property("current").toMap()["id"].toString(), q->id);
-        QVERIFY(w.acceptMany({q->id},false));
-        QVERIFY(w.comparisons().isEmpty());
+        QTRY_VERIFY(find("conflictCard"));
+        QCOMPARE(find("conflictTheirs")->property("text").toString(),
+                 "Saved note says: The garden opens to the public at eight every morning.");
+        QCOMPARE(find("conflictMine")->property("text").toString(),
+                 "This suggestion says: The garden opens to the public at nine every morning.");
+        QVERIFY(!find("saveGroup"));
+        click("conflictReplace");
+        QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
+        QTRY_VERIFY(find("toastMessage"));
+        QCOMPARE(find("toastMessage")->property("text").toString(), "Saved. The old note moved to Archive.");
+        // Only the calm note is left, ready to save, with no card.
+        QCOMPARE(w.pending(), 1);
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "ready");
+        QVERIFY(!find("conflictCard"));
+
+        // Two contradicting suggestions: Keep both saves the pair.
+        for (QString time : {"ten", "eleven"}) {
+            auto r = addRequest("The demo runs at " + time + " every Tuesday.", "project/garden");
+            VERIFY_OK(f.store->propose(r, Actor::forAgent("claude", "garden")));
+        }
+        // Reopening Activity starts again from the top, where the new contradiction waits.
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "needs");
+        QTRY_VERIFY(find("conflictBoth"));
+        QCOMPARE(find("conflictReplace")->property("text").toString(), "Keep this one");
+        click("conflictBoth");
+        QTRY_COMPARE(w.pending(), 1);
+        QCOMPARE(find("toastMessage")->property("text").toString(), "Saved both suggestions.");
     }
     void modelVerification()
     {
