@@ -18,6 +18,7 @@ int main(int argc, char **argv)
     }
     // Before the event loop starts, so a click that launched Brain still arrives.
     receiveNotificationClicks(&window, [&window](QString id) { emit window.openSuggestion(id); });
+    desktop::receiveReopen([&window] { emit window.reopened(); });
     if (window.notifications()["enabled"].toBool())
         requestNotificationPermission();
     QQmlApplicationEngine engine;

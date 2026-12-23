@@ -10,6 +10,34 @@
 - (BOOL)isFlipped { return YES; }
 @end
 
+@interface BrainReopenHandler : NSObject
+- (instancetype)initWithReopen:(std::function<void()>)reopen;
+- (void)install;
+@end
+@implementation BrainReopenHandler {
+    std::function<void()> _reopen;
+}
+- (instancetype)initWithReopen:(std::function<void()>)reopen
+{
+    if ((self = [super init]))
+        _reopen = std::move(reopen);
+    return self;
+}
+- (void)install
+{
+    [[NSAppleEventManager sharedAppleEventManager] setEventHandler:self
+                                                       andSelector:@selector(handle:reply:)
+                                                     forEventClass:kCoreEventClass
+                                                        andEventID:kAEReopenApplication];
+}
+- (void)handle:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply
+{
+    Q_UNUSED(event);
+    Q_UNUSED(reply);
+    _reopen();
+}
+@end
+
 namespace desktop {
 
 static bool native()
@@ -72,6 +100,23 @@ void showInDock(bool shown)
     // Returning to the Dock happens when the main window reopens, which should take focus.
     if (shown)
         [NSApp activateIgnoringOtherApps:YES];
+}
+
+void receiveReopen(std::function<void()> reopen)
+{
+    // The event manager doesn't retain its handlers.
+    static BrainReopenHandler *handler;
+    static id observer;
+    handler = [[BrainReopenHandler alloc] initWithReopen:std::move(reopen)];
+    [handler install];
+    // AppKit installs its own reopen handler while launching, which only
+    // reshows windows that are minimized, never one that is hidden.
+    if (!observer) {
+        observer = [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidFinishLaunchingNotification
+                                                                     object:nil
+                                                                      queue:nil
+                                                                 usingBlock:^(NSNotification *) { [handler install]; }];
+    }
 }
 
 }
