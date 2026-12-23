@@ -15,6 +15,32 @@
 #include <utility>
 #include <random>
 #include <brain/embedder.h>
+#ifdef Q_OS_MACOS
+#include <CoreServices/CoreServices.h>
+#include <unistd.h>
+#endif
+
+#ifdef Q_OS_MACOS
+// The event macOS sends a running app when it is opened again, sent to this process alone.
+static bool sendReopen()
+{
+    // Addressed to this process, it reaches the handler directly instead of through a queue.
+    const pid_t self = getpid();
+    AEAddressDesc target{};
+    if (AECreateDesc(typeKernelProcessID, &self, sizeof self, &target) != noErr)
+        return false;
+    AppleEvent event{}, reply{};
+    const auto made = AECreateAppleEvent(kCoreEventClass, kAEReopenApplication, &target, kAutoGenerateReturnID,
+                                         kAnyTransactionID, &event);
+    AEDisposeDesc(&target);
+    if (made != noErr)
+        return false;
+    const auto sent = AESendMessage(&event, &reply, kAEWaitReply, 5 * 60);
+    AEDisposeDesc(&event);
+    AEDisposeDesc(&reply);
+    return sent == noErr;
+}
+#endif
 
 // Simulate the helper without changing login items or invoking an agent.
 class SettingsWindow : public Window
@@ -975,6 +1001,53 @@ class WindowTest : public QObject
         QTRY_COMPARE(QGuiApplication::focusWindow(), root);
         QCOMPARE(root->property("page").toInt(), 0);
     }
+    void floatingMapAtLaunch()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QVERIFY(w.saveFloatingMap(true, 240));
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root);
+        auto pip = qobject_cast<QQuickWindow *>(root->property("floatingMap").value<QObject *>());
+        QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
+        // Only the floating map comes up, and Brain keeps running without its main window.
+        QVERIFY(!root->isVisible());
+        QVERIFY(!QGuiApplication::quitOnLastWindowClosed());
+
+#ifdef Q_OS_MACOS
+        // Opening Brain again while it runs brings the main window back.
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
+        QSignalSpy reopened(&w, &Window::reopened);
+        desktop::receiveReopen([&w] { emit w.reopened(); });
+        QVERIFY(sendReopen());
+        QCOMPARE(reopened.size(), 1);
+        QTRY_VERIFY(root->isVisible());
+        // Where it was left, unlike a click on the map, which opens the map.
+        QCOMPARE(root->property("page").toInt(), 3);
+        QVERIFY(pip->isVisible());
+        root->showMinimized();
+        QVERIFY(sendReopen());
+        QTRY_COMPARE(root->visibility(), QWindow::Windowed);
+        root->hide();
+#endif
+        // Turning floating on or off later doesn't move the main window by itself.
+        QTest::mouseClick(pip, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+        QTRY_VERIFY(root->isVisible());
+        QCOMPARE(root->property("page").toInt(), 0);
+        QVERIFY(root->setProperty("floating", false));
+        QVERIFY(root->setProperty("floating", true));
+        QTest::qWait(50);
+        QVERIFY(root->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(false))));
+        QTRY_VERIFY(!root->property("floatingMap").value<QObject *>());
+        QVERIFY(root->isVisible());
+    }
     void floatingMap()
     {
         TestStore f;
@@ -1005,6 +1078,9 @@ class WindowTest : public QObject
         QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
         QVERIFY(w.floatingMap()["enabled"].toBool());
         QVERIFY(!QGuiApplication::quitOnLastWindowClosed());
+        // The floating map takes the main window's place, and Brain keeps running without it.
+        QTRY_VERIFY(!root->isVisible());
+        QVERIFY(pip->isVisible());
         const auto available = [&] { return pip->screen()->availableGeometry(); };
         QCOMPARE(pip->position(), desktop::cornerPosition("top-right", pip->size(), available()));
 
@@ -1038,7 +1114,6 @@ class WindowTest : public QObject
         for (const auto &corner : {QPoint(2, 2), QPoint(idle.width() - 3, 2), QPoint(2, idle.height() - 3)})
             QCOMPARE(idle.pixelColor(corner).alpha(), 0);
         capture(pip, "floatingIdle");
-        capture(root, "floatingToggle");
         emit w.recalled("claude", {note->id});
         QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Claude recalled 1 memory");
         QTRY_COMPARE(pip->opacity(), 1.0);
@@ -1075,11 +1150,8 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(mainMap, "switchView", Q_ARG(QVariant, QVariant(false))));
         QTRY_VERIFY(!pip->property("flat").toBool());
 
-        // Brain keeps running with the main window closed.
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(3))));
-        root->close();
-        QTRY_VERIFY(!root->isVisible());
-        QVERIFY(pip->isVisible());
+        QVERIFY(!root->isVisible());
 
         // Holding picks it up: letting go without moving opens nothing.
         auto drag = pip->findChild<QQuickItem *>("floatingDrag");
@@ -1143,6 +1215,7 @@ class WindowTest : public QObject
         QTRY_VERIFY(root->isVisible());
         QCOMPARE(root->property("page").toInt(), 0);
         QTRY_VERIFY(root->findChild<QQuickItem *>("memoryMap")->isVisible());
+        capture(root, "floatingToggle");
 
         auto closer = pip->findChild<QQuickItem *>("closeFloatingMap");
         QVERIFY(closer);
@@ -1164,6 +1237,10 @@ class WindowTest : public QObject
         QCOMPARE(pip->position(), dropped);
         QCOMPARE(pip->width(), 300);
         QCOMPARE(pip->property("corner").toString(), nearest);
+        QTRY_VERIFY(!root->isVisible());
+        // Closed from the main window rather than the map, so Brain stays open.
+        QVERIFY(QMetaObject::invokeMethod(root, "showMap"));
+        QTRY_VERIFY(root->isVisible());
         QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(false))));
         QTRY_VERIFY(!root->property("floatingMap").value<QObject *>());
     }

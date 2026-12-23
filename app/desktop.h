@@ -2,6 +2,7 @@
 #include <QList>
 #include <QRect>
 #include <algorithm>
+#include <functional>
 #include <QString>
 #include <QStringList>
 
@@ -63,9 +64,12 @@ inline QPoint keepReachable(const QRect &window, const QList<QRect> &screens, in
 QWindow *floatEverywhere(QWindow *window);
 // Brain shows no Dock icon while the floating map is its only window.
 void showInDock(bool shown);
+// Calls reopen when Brain is opened again while it runs: from Finder, Spotlight or the Dock.
+void receiveReopen(std::function<void()> reopen);
 #else
 inline QWindow *floatEverywhere(QWindow *window) { return window; }
 inline void showInDock(bool) {}
+inline void receiveReopen(std::function<void()>) {}
 #endif
 
 }

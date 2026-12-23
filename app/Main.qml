@@ -11,7 +11,9 @@ ApplicationWindow {
     height: 742
     minimumWidth: 990
     minimumHeight: 650
-    visible: true
+    // Starts hidden when the floating map was left on; clicking the map opens it.
+    // Read once at launch: later changes go through setFloating and showMap.
+    visible: !brain.floatingMap().enabled
     title: "Brain"
     color: paper
     SystemPalette { id: systemColors }
@@ -57,8 +59,10 @@ ApplicationWindow {
         const place = brain.floatingMap()
         if (!brain.saveFloatingMap(on, place.size)) return
         floating = on
+        // The floating map stands in for this window; clicking it brings the window back.
+        if (on) hide()
         // Closing the floating map while this window is hidden closes Brain, as closing its last window would.
-        if (!on && !visible) Qt.quit()
+        else if (!visible) Qt.quit()
     }
     function showMap() {
         if (visibility === Window.Minimized || !visible) showNormal()
@@ -749,6 +753,7 @@ ApplicationWindow {
     }
     Component.onCompleted: {
         brain.keepRunning(floating)
+        brain.showInDock(visible || !floating)
         readLearning();
         refresh("");
         query.forceActiveFocus()
@@ -815,6 +820,13 @@ ApplicationWindow {
             win.raise();
             win.requestActivate();
             showSuggestion(id);
+        }
+        // Opening Brain again brings back its window, even while only the floating map shows.
+        function onReopened() {
+            if (win.visibility === Window.Minimized || !win.visible)
+                win.showNormal();
+            win.raise();
+            win.requestActivate();
         }
         function onActivity(text, running) {
             busy = running;

@@ -1186,4 +1186,6 @@ class Window : public QObject
     void ranked(QVariantList rows);
     // A notification was clicked. The suggestion may have been decided since.
     void openSuggestion(QString id);
+    // Brain was opened again while running.
+    void reopened();
 };

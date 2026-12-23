@@ -15,6 +15,8 @@ Window {
     property QtObject placement: pip
     objectName: "floatingMap"
     title: "Brain map"
+    // Top level, so it shows even when Brain starts with the main window hidden.
+    transientParent: null
     // No frame, background or shadow: just the map over the desktop.
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
     color: "transparent"
