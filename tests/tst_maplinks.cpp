@@ -152,6 +152,47 @@ private slots:
         QVERIFY(!f.store->get(folder->id)->body.contains("Marigold"));
     }
 
+    void ownerAndFirstNames()
+    {
+        TestStore f;
+        QList<Document> files;
+        for (int i = 0; i < 4; ++i) {
+            Document d;
+            d.name = QString("Payroll/%1.txt").arg(i);
+            d.text = QString("Payslip for Carlos Daniel Vilaseca Illnait, signed by Marta Pineda, period %1").arg(i);
+            d.bytes = d.text.toUtf8();
+            d.digest = QString::number(i);
+            files << d;
+        }
+        auto folder = Documents(f.db).save("", 0, draft("Payroll", "general"), {}, files);
+        VERIFY_OK(folder);
+        auto note = [&](const QString &title, const QString &body) {
+            auto fields = draft(body, "general");
+            fields.title = title;
+            auto made = f.store->create(fields, theUser());
+            return made ? made->id : QString();
+        };
+        const auto namesake = note("Daniel Chico: role on Razia",
+                                   "Daniel Chico leads releases. He works in a different timezone from Carlos.");
+        const auto trip = note("Vilaseca family trip", "Summer trip with Carlos to the coast.");
+        const auto signer = note("Marta Pineda: budget", "Marta Pineda approves the budget.");
+        const auto other = note("Marta Lopez: budget", "Marta Lopez checks each payslip.");
+        for (const auto &id : {namesake, trip, signer, other}) QVERIFY(!id.isEmpty());
+        const QString owner = "Carlos Daniel Vilaseca Illnait";
+        auto linked = [&](const QString &id, const QString &name) {
+            auto links = mapLinks(f.db, {folder->id, id}, {}, name);
+            return links && links->size() == 1;
+        };
+        // Only the owner's name is shared.
+        QVERIFY(linked(trip, {}));
+        QVERIFY(!linked(trip, owner));
+        // A first name shared with the owner is not a title word without the last name.
+        QVERIFY(!linked(namesake, {}));
+        QVERIFY(!linked(namesake, owner));
+        QVERIFY(linked(signer, owner));
+        QVERIFY(!linked(other, owner));
+    }
+
     void keywordOnly()
     {
         TestStore f;
