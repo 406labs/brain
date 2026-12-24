@@ -266,7 +266,7 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
             next.append({ids.last(),point,g,parent});
         }
     }
-    edges.clear();
+    QList<brain::MapLink> documentEdges;
     if (model == "documents") {
         // Reserve the ordinary atlas for memories. Document edges come only
         // from the opened collection, never from the agent embedding index.
@@ -279,21 +279,54 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
                 while (next[root].parent >= 0) root = next[root].parent;
                 if (root == i) continue;
                 next[i].parent = target;
-                edges.append({i, target, {}});
+                documentEdges.append({i, target, {}});
                 break;
             }
         }
     }
     const auto spec = brain::lookup(model);
-    const bool useVectors = ids.size() >= 2 && !spec.id.isEmpty();
+    const bool useVectors = byMeaning && ids.size() >= 2 && !spec.id.isEmpty();
+    // Every layout but a collection's gets its final places from the worker:
+    // by meaning, or within topics so that connections stay short.
+    const bool final = model != "documents" && ids.size() >= 2;
     // An unrelated database write can refresh the same library. Keep the
-    // settled view until replacement positions arrive, avoiding a flash.
-    const bool keepPositions = !switched && useVectors && placed && previous == clusters;
-    if (!keepPositions) {
+    // settled view, connections included, until replacements arrive, avoiding a flash.
+    const bool keepPositions = !switched && final && arranged && arrangedByMeaning == byMeaning && previous == clusters;
+    // When notes come or go, or the layout changes, the ones that stay wait where
+    // they are for their final places instead of passing through another layout on the way.
+    const bool hold = !keepPositions && !switched && final && arranged;
+    if (hold) {
+        QHash<QString, QVector3D> shown;
+        for (const auto &pin : std::as_const(pins)) shown.insert(pin.id, pin.point);
+        QList<MapPin> kept;
+        for (auto pin : next) {
+            if (!shown.contains(pin.id)) continue;
+            pin.point = shown[pin.id];
+            pin.parent = -1;
+            kept << pin;
+        }
+        auto carried = carriedEdges(kept);
         groups = topics;
-        pins = next;
-        if (flat) relaxGraph(pins);
+        moveTo(kept, false);
+        edges = carried;
+        freshEdges.clear();
         placed = 0;
+        arranged = false;
+        placeTitles();
+        update();
+        emit layoutChanged();
+    } else if (!keepPositions) {
+        groups = topics;
+        auto start = next;
+        if (flat) relaxGraph(start);
+        // Connections stay up until the new ones arrive, as the notes move between layouts.
+        auto carried = model == "documents" ? documentEdges : carriedEdges(start);
+        // 2D and 3D positions live in different spaces, so a switch doesn't glide.
+        moveTo(start, !switched);
+        edges = carried;
+        freshEdges.clear();
+        placed = 0;
+        arranged = false;
         placeTitles();
         update();
         emit layoutChanged();
@@ -302,13 +335,15 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
         update();
     }
     previous = clusters;
-    if (model == "documents" || ids.size() < 2) return;
+    pending = final;
+    if (!final) return;
 
     // A search or model switch can replace this selection mid-computation.
     // Keep only the latest pending job and discard stale completions.
     layoutWorker.setMaxThreadCount(1);
     const auto path = brain::Paths::fromEnvironment().databasePath();
-    layoutWorker.start([this, path, ids, spec, planar, keepPositions, version=generation, layout=std::move(next)]() mutable {
+    const bool meaning = byMeaning;
+    layoutWorker.start([this, path, ids, spec, useVectors, planar, meaning, version=generation, layout=std::move(next)]() mutable {
         brain::Database db;
         int count = 0;
         QList<brain::MapLink> connections;
@@ -316,17 +351,43 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
             QHash<QString, QStringList> nearest;
             if (!spec.id.isEmpty()) {
                 auto vectors = brain::Store(db).mapEmbeddings(ids,spec.embeddingKey());
-                if (vectors) count = arrangeByMeaning(layout,*vectors,&nearest);
+                if (vectors && useVectors) {
+                    count = arrangeByMeaning(layout,*vectors,&nearest);
+                } else if (vectors) {
+                    // Grouped by topic, connections still follow meaning, so both
+                    // layouts show the same lines. Only the neighbours are kept.
+                    auto unused = layout;
+                    arrangeByMeaning(unused,*vectors,&nearest);
+                }
             }
             auto found = brain::mapLinks(db,ids,nearest);
             if (found) connections = std::move(*found);
         }
-        if (planar && (count || keepPositions)) relaxGraph(layout);
-        QMetaObject::invokeMethod(this,[this,version,count,layout=std::move(layout),connections=std::move(connections)] {
+        if (planar) relaxGraph(layout);
+        if (!count) {
+            // Grouped by topic: keep each topic's places, but seat linked notes near each other.
+            QList<QPair<int, int>> pairs;
+            for (const auto &link : std::as_const(connections)) pairs.append({link.a, link.b});
+            const auto moved = shortenLinks(layout, pairs);
+            for (auto &link : connections) {
+                link.a = moved[link.a];
+                link.b = moved[link.b];
+            }
+        }
+        QMetaObject::invokeMethod(this,[this,version,count,meaning,layout=std::move(layout),connections=std::move(connections)] {
             if (version != generation) return;
+            QSet<QString> drawn;
+            for (const auto &edge : std::as_const(edges))
+                drawn.insert(pins[edge.a].id + '\n' + pins[edge.b].id);
+            moveTo(layout, true);
+            pending = false;
+            arranged = true;
+            arrangedByMeaning = meaning;
             edges = connections;
             if (!labelled) for (auto &edge : edges) edge.reason.clear();
-            if (count || placed) pins = layout;
+            freshEdges.clear();
+            for (const auto &edge : std::as_const(edges))
+                freshEdges << !drawn.contains(pins[edge.a].id + '\n' + pins[edge.b].id);
             placed = count;
             placeTitles();
             update();
@@ -336,9 +397,76 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
 }
 QVector3D Cortex::location(const QString &id) const
 {
-    for (const auto &pin : pins)
+    // Where the pin is going, so turning to face it aims at where it lands.
+    for (const auto &pin : goal)
         if (pin.id==id) return pin.point;
     return {};
+}
+QList<brain::MapLink> Cortex::carriedEdges(const QList<MapPin> &next) const
+{
+    QHash<QString, int> index;
+    for (int i = 0; i < next.size(); ++i) index.insert(next[i].id, i);
+    QList<brain::MapLink> carried;
+    for (auto edge : edges) {
+        const int a = index.value(pins[edge.a].id, -1), b = index.value(pins[edge.b].id, -1);
+        if (a < 0 || b < 0) continue;
+        edge.a = a;
+        edge.b = b;
+        carried << edge;
+    }
+    return carried;
+}
+void Cortex::moveTo(QList<MapPin> next, bool smooth)
+{
+    QHash<QString, QVector3D> shown;
+    if (smooth)
+        for (const auto &pin : std::as_const(pins)) shown.insert(pin.id, pin.point);
+    if (glide) glide->stop();
+    goal = next;
+    pins = std::move(next);
+    origins.clear();
+    freshPins.clear();
+    bool changed = false;
+    for (const auto &pin : std::as_const(goal)) {
+        const auto from = shown.find(pin.id);
+        const bool known = from != shown.end();
+        origins << (known ? *from : pin.point);
+        // Nothing fades in on a first layout: there is nothing to tell it apart from.
+        freshPins << (!known && !shown.isEmpty());
+        changed = changed || freshPins.last() || (known && *from != pin.point);
+    }
+    if (!changed) {
+        step(1);
+        return;
+    }
+    if (!glide) {
+        glide = new QVariantAnimation(this);
+        glide->setStartValue(0.f);
+        glide->setEndValue(1.f);
+        glide->setDuration(650);
+        glide->setEasingCurve(QEasingCurve::InOutCubic);
+        connect(glide, &QVariantAnimation::valueChanged, this, [this](const QVariant &value) { step(value.toFloat()); });
+    }
+    step(0);
+    glide->start();
+}
+void Cortex::step(float progress)
+{
+    glided = progress;
+    // The ends are exact: blending would leave pins a hair off where they were or land.
+    if (progress >= 1) {
+        pins = goal;
+    } else {
+        for (int i = 0; i < pins.size(); ++i) {
+            const auto from = origins.value(i, goal[i].point), to = goal[i].point;
+            auto point = from + (to - from) * progress;
+            // Over the cortex, keep to its surface instead of cutting through it.
+            if (!flat && !point.isNull()) point = point.normalized() * (from.length() + (to.length() - from.length()) * progress);
+            pins[i].point = progress > 0 ? point : from;
+        }
+    }
+    placeTitles();
+    update();
 }
 bool Cortex::behind(const QString &id) const
 {
@@ -564,7 +692,8 @@ void Cortex::paint(QPainter *p)
     QList<int> children(flat ? pins.size() : 0,0);
     const auto nearby = edgeStart.isEmpty() ? neighborhood(hovered) : QSet<QString>{edgeStart,edgeEnd};
     const bool inspecting = !nearby.isEmpty();
-    for (const auto &edge : std::as_const(edges)) {
+    for (int e = 0; e < edges.size(); ++e) {
+        const auto &edge = edges[e];
         if (flat) { ++children[edge.a]; ++children[edge.b]; }
         const auto &pin = pins[edge.a], &prev = pins[edge.b];
         const auto path = edgePath(edge);
@@ -572,7 +701,8 @@ void Cortex::paint(QPainter *p)
         const bool incident = edgeStart.isEmpty() ? pin.id==hovered || prev.id==hovered
                                                   : pin.id==edgeStart && prev.id==edgeEnd;
         const bool emphasize = incident || live.contains(pin.id) || live.contains(prev.id);
-        p->setOpacity(emphasize ? .95 : inspecting ? .09 : searching ? .14 : distant ? .21 : .73);
+        const float appear = std::min({appearance(freshEdges, e), appearance(freshPins, edge.a), appearance(freshPins, edge.b)});
+        p->setOpacity(appear * (emphasize ? .95 : inspecting ? .09 : searching ? .14 : distant ? .21 : .73));
         p->setPen(QPen(keyline,2.6));
         p->drawPath(path);
         p->setPen(QPen(groups[pin.group].color, inspecting && incident ? 2.6 : 1.25));
@@ -635,7 +765,8 @@ void Cortex::paint(QPainter *p)
             if (focus!=bool(pass)) continue;
             auto center=screen(n.point);
             const auto color=live.contains(n.id) ? eventColor : group.color;
-            p->setOpacity(focus || nearby.contains(n.id) ? 1 : inspecting ? .17 : searching ? .16 : project(n.point).z()<0 ? .32 : 1);
+            p->setOpacity(appearance(freshPins, i) *
+                          (focus || nearby.contains(n.id) ? 1 : inspecting ? .17 : searching ? .16 : project(n.point).z()<0 ? .32 : 1));
             const double normal = flat ? std::clamp(6.-pins.size()*.008, 3., 5.5) + std::min(3,children[i]) : 3.8;
             const bool collection = collections.contains(n.id);
             const double r = collection ? 8. : focus ? std::max(6.4,normal) : anchors.contains(i) ? std::max(6.,normal) : normal;

@@ -14,6 +14,7 @@ Rectangle {
     property real pitch: 0
     property real zoom: 1
     property bool flat: brain.flatMap()
+    property bool byMeaning: brain.mapByMeaning()
     property point pan: Qt.point(0,0)
     property real flatZoom: 1
     function switchView(planar) {
@@ -25,6 +26,12 @@ Rectangle {
         redraw()
         populate()
         if (firstMatch) settle.restart()
+    }
+    // Notes glide between their places by topic and by meaning.
+    function arrange(meaning) {
+        if (byMeaning === meaning || (!collection && !brain.saveMapByMeaning(meaning))) return
+        byMeaning = meaning
+        populate()
     }
     property string hoverId: ""
     property var hoverEdge: ({})
@@ -286,6 +293,7 @@ Rectangle {
     Cortex {
         id: surface
         dark: host.dark
+        meaning: map.byMeaning
         objectName: map.collection ? "documentCortex" : "cortex"
         anchors.fill: parent
         // The heading and controls float over the map instead of cutting it off.
@@ -478,41 +486,49 @@ Rectangle {
         id: hint
         anchors.left: parent.left; anchors.leftMargin: 28
         anchors.verticalCenter: tools.verticalCenter
+        // Its backing hugs the text, so the width only shrinks to stay clear of the switches.
+        width: Math.min(implicitWidth, (layoutChoice.visible ? layoutChoice : viewChoice).x - x - 18)
+        elide: Text.ElideRight
         text: map.collection && map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" :
               !map.collection && host.library.length>700 ? "700 shown · Search to narrow" :
               !map.flat ? "Drag to rotate   ·   Scroll to zoom" :
               map.flatZoom < 1.25 ? "Drag to pan   ·   Zoom in for titles" : "Drag to pan   ·   Click a title to open"
         font.pixelSize: 12; color: host.muted
     }
-    Rectangle {
-        anchors.right: tools.left
-        anchors.rightMargin: 10
+    // A row of mutually exclusive choices, such as 3D or 2D.
+    component Choice: Rectangle {
+        id: choice
+        property var options: []
+        property int current: 0
+        signal chosen(int index)
         anchors.verticalCenter: tools.verticalCenter
-        width: 100; height: 40
+        width: choices.implicitWidth + 8; height: 40
         color: host.paper; radius: 10; border.color: host.edge
         Row {
+            id: choices
             anchors.centerIn: parent
             Repeater {
-                model: ["3D","2D"]
+                model: choice.options
                 delegate: Button {
-                    id: mode
-                    required property string modelData
-                    readonly property bool planar: modelData === "2D"
-                    objectName: "map" + modelData
-                    width: 46; height: 32
-                    text: modelData
-                    Accessible.name: planar ? "2D memory graph" : "3D brain"
+                    id: option
+                    required property var modelData
+                    required property int index
+                    objectName: modelData.name
+                    width: Math.max(46, label.implicitWidth + 22); height: 32
+                    text: modelData.text
+                    Accessible.name: modelData.accessible
                     Accessible.checked: checked
-                    checked: map.flat === planar
-                    onClicked: map.switchView(planar)
+                    checked: choice.current === index
+                    onClicked: choice.chosen(index)
                     background: Rectangle {
                         radius: 7
-                        color: mode.checked ? host.accent : mode.hovered ? host.hoverFill : "transparent"
-                        border.color: mode.visualFocus ? host.ink : "transparent"
+                        color: option.checked ? host.accent : option.hovered ? host.hoverFill : "transparent"
+                        border.color: option.visualFocus ? host.ink : "transparent"
                     }
                     contentItem: Label {
-                        text: mode.text
-                        color: mode.checked ? host.accentInk : host.ink
+                        id: label
+                        text: option.text
+                        color: option.checked ? host.accentInk : host.ink
                         font.pixelSize: 13; font.weight: Font.DemiBold
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
@@ -520,6 +536,27 @@ Rectangle {
                 }
             }
         }
+    }
+    Choice {
+        id: viewChoice
+        anchors.right: tools.left
+        anchors.rightMargin: 10
+        options: [{text: "3D", name: "map3D", accessible: "3D brain"},
+                  {text: "2D", name: "map2D", accessible: "2D memory graph"}]
+        current: map.flat ? 1 : 0
+        onChosen: index => map.switchView(index === 1)
+    }
+    Choice {
+        id: layoutChoice
+        objectName: "mapLayout"
+        // Without a model there is no meaning to place notes by.
+        visible: !map.collection && host.activeModel !== "keyword"
+        anchors.right: viewChoice.left
+        anchors.rightMargin: 10
+        options: [{text: "Topic", name: "mapByTopic", accessible: "Group notes by topic"},
+                  {text: "Meaning", name: "mapByMeaning", accessible: "Place notes by meaning"}]
+        current: map.byMeaning ? 1 : 0
+        onChosen: index => map.arrange(index === 1)
     }
     Rectangle {
         id: tools

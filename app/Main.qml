@@ -55,6 +55,7 @@ ApplicationWindow {
     property bool floating: brain.floatingMap().enabled
     readonly property alias floatingMap: floatingLoader.item
     readonly property bool mapFlat: memoryMap.flat
+    readonly property bool mapByMeaning: memoryMap.byMeaning
     function setFloating(on) {
         const place = brain.floatingMap()
         if (!brain.saveFloatingMap(on, place.size)) return

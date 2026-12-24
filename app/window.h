@@ -180,6 +180,17 @@ class Window : public QObject
         if (!saved) fail(saved.message());
         return saved.ok();
     }
+    Q_INVOKABLE bool mapByMeaning()
+    {
+        auto layout = store.setting("map_layout");
+        return !layout || *layout != "topic";
+    }
+    Q_INVOKABLE bool saveMapByMeaning(bool meaning)
+    {
+        const auto saved = store.setSetting("map_layout", meaning ? "meaning" : "topic");
+        if (!saved) fail(saved.message());
+        return saved.ok();
+    }
     Q_INVOKABLE QVariantMap floatingMap()
     {
         auto read = [this](const QString &key, const QString &fallback) {

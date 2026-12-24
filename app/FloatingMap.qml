@@ -30,6 +30,8 @@ Window {
     readonly property var clusters: host.mapClusters(live.ids, false).map(g => ({name: "", ids: g.ids, color: g.color}))
     // Follows the main map's 3D or 2D choice. 2D always fits every dot, so it never turns.
     readonly property bool flat: host.mapFlat
+    // And its choice of topic or meaning.
+    readonly property bool byMeaning: host.mapByMeaning
     property real yaw: 0
     property real pitch: 0
 
@@ -68,6 +70,7 @@ Window {
         populate()
         if (!flat) surface.orient(yaw, pitch, 1)
     }
+    onByMeaningChanged: Qt.callLater(populate)
     onYawChanged: surface.orient(yaw, pitch, 1)
     onPitchChanged: surface.orient(yaw, pitch, 1)
     Connections {
@@ -102,6 +105,7 @@ Window {
             bottomInset: 24
             dark: host.dark
             topicLabels: false
+            meaning: pip.byMeaning
             Accessible.role: Accessible.Graphic
             Accessible.name: (pip.flat ? "Floating 2D memory graph. " : "Floating 3D memory map. ") + pip.status + ". Click to open the full map."
             Component.onCompleted: { pip.populate(); pip.light() }
