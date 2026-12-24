@@ -46,7 +46,13 @@ static bool native()
     return QGuiApplication::platformName() == QLatin1String("cocoa") && NSApp;
 }
 
-QWindow *floatEverywhere(QWindow *window)
+unsigned long floatingPanelBehavior()
+{
+    // Floating-level panels follow the user across Spaces unless managed explicitly.
+    return NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorIgnoresCycle;
+}
+
+QWindow *floatAboveApps(QWindow *window)
 {
     if (!window || !native())
         return window;
@@ -65,9 +71,7 @@ QWindow *floatEverywhere(QWindow *window)
     panel.contentView = [[BrainPanelView alloc] initWithFrame:panel.contentView.bounds];
     panel.hidesOnDeactivate = NO;
     panel.level = NSFloatingWindowLevel;
-    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                               NSWindowCollectionBehaviorFullScreenAuxiliary |
-                               NSWindowCollectionBehaviorIgnoresCycle;
+    panel.collectionBehavior = floatingPanelBehavior();
     auto host = QWindow::fromWinId(reinterpret_cast<WId>((__bridge void *)panel.contentView));
     if (!host)
         return window;

@@ -61,7 +61,7 @@ Window {
         // A screen it was left on may be gone, so it comes back within reach.
         moveTo(saved.position || brain.cornerPosition(pip, saved.corner))
         corner = brain.nearestCorner(placement)
-        placement = brain.floatEverywhere(pip)
+        placement = brain.floatAboveApps(pip)
         visible = true
     }
     onClustersChanged: populate()
