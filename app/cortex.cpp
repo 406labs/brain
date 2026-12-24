@@ -343,6 +343,8 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
     layoutWorker.setMaxThreadCount(1);
     const auto path = brain::Paths::fromEnvironment().databasePath();
     const bool meaning = byMeaning;
+    // getpwuid is not reentrant, so read the name here and not on the worker.
+    static const QString owner = brain::ownerName();
     layoutWorker.start([this, path, ids, spec, useVectors, planar, meaning, version=generation, layout=std::move(next)]() mutable {
         brain::Database db;
         int count = 0;
@@ -360,7 +362,7 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
                     arrangeByMeaning(unused,*vectors,&nearest);
                 }
             }
-            auto found = brain::mapLinks(db,ids,nearest);
+            auto found = brain::mapLinks(db,ids,nearest,owner);
             if (found) connections = std::move(*found);
         }
         if (planar) relaxGraph(layout);

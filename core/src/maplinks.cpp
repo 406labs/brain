@@ -4,12 +4,17 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
+#ifdef Q_OS_UNIX
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 namespace brain {
 namespace {
 struct Profile {
     QSet<QString> terms, heading, references;
     QList<QSet<QString>> samples;
+    QList<QStringList> names; // capitalised runs in the title, such as a full name
     QString excerpt;
     bool sensitive = false, files = false;
 };
@@ -31,7 +36,7 @@ QSet<QString> terms(const QString &text)
 
 // Sample throughout the collection, so a long first folder can't crowd out
 // the others. Prefer subjects repeated across files over incidental mentions.
-Outcome documentTerms(Database &db, const QString &id, Profile &profile)
+Outcome documentTerms(Database &db, const QString &id, const QSet<QString> &owner, Profile &profile)
 {
     auto rows = db.prepare("SELECT id FROM documents WHERE memory_id=? ORDER BY id");
     rows.bind(1, id);
@@ -45,7 +50,7 @@ Outcome documentTerms(Database &db, const QString &id, Profile &profile)
         const int index = i * (files.size()-1) / std::max(1, count-1);
         sample.bind(1, files[index]);
         if (sample.next()) {
-            auto words = terms(sample.text(0));
+            auto words = terms(sample.text(0)) - owner;
             for (const auto &word : std::as_const(words)) ++frequency[word];
             profile.samples.append(std::move(words));
         }
@@ -70,6 +75,31 @@ bool identifier(const QString &s)
     return (s.size() >= 7 || s.contains('-')) && std::any_of(s.begin(),s.end(),[](QChar c){ return c.isDigit(); });
 }
 
+QList<QStringList> names(const QString &title)
+{
+    QList<QStringList> result;
+    static const QRegularExpression run(R"(\p{Lu}\p{Ll}+(?:[ \t]+\p{Lu}\p{Ll}+)+)");
+    auto matches = run.globalMatch(title);
+    while (matches.hasNext()) {
+        QStringList words;
+        for (const auto &word : matches.next().captured().split(' ', Qt::SkipEmptyParts))
+            words << detail::significantTerms(word).value(0, word.toCaseFolded());
+        result << words;
+    }
+    return result;
+}
+
+// A first name in a title ("Daniel Chico") is shared by many people. It
+// counts as a title word only alongside the last name.
+bool titleWord(const Profile &p, const QString &word, const QStringList &shared)
+{
+    if (!p.heading.contains(word)) return false;
+    return std::none_of(p.names.cbegin(), p.names.cend(), [&](const QStringList &name) {
+        const auto at = name.indexOf(word);
+        return at >= 0 && at < name.size() - 1 && !shared.contains(name.last());
+    });
+}
+
 // A folder can cover unrelated subjects. Only score words supported by a
 // single file on each side, even when both endpoints are collections.
 QStringList collectionEvidence(const Profile &a, const Profile &b, const QStringList &shared)
@@ -82,7 +112,7 @@ QStringList collectionEvidence(const Profile &a, const Profile &b, const QString
         if (words.isEmpty()) return false;
         if (identifier(words.first()) || words.size() >= bodyMinimum) return true;
         return words.size() >= 2 && std::any_of(words.cbegin(), words.cend(), [&](const QString &word) {
-            return a.heading.contains(word) || b.heading.contains(word);
+            return titleWord(a, word, words) || titleWord(b, word, words);
         });
     };
     if (!sufficient(shared)) return {};
@@ -136,8 +166,10 @@ struct Candidate {
 } // namespace
 
 Result<QList<MapLink>> mapLinks(Database &db, const QStringList &ids,
-                                const QHash<QString, QStringList> &nearest)
+                                const QHash<QString, QStringList> &nearest,
+                                const QString &owner)
 {
+    const auto ownerTerms = terms(owner);
     QList<Profile> profiles(ids.size());
     QHash<QString, QList<int>> index;
     QHash<QString,int> targets;
@@ -159,11 +191,12 @@ Result<QList<MapLink>> mapLinks(Database &db, const QStringList &ids,
             }
             if (p.files) {
                 // A generated note body may be nothing but a list of filenames.
-                BRAIN_TRY(documentTerms(db, ids[i], p));
+                BRAIN_TRY(documentTerms(db, ids[i], ownerTerms, p));
             } else {
                 const auto body = row.text(1);
                 if (!p.sensitive) p.excerpt = title + "\n" + body.left(512).simplified().toCaseFolded();
                 p.heading = terms(title + " " + row.text(2));
+                p.names = names(row.text(0));
                 p.terms = terms(body) | p.heading;
                 p.samples << p.terms;
                 auto refs = reference.globalMatch(body);
@@ -221,7 +254,7 @@ Result<QList<MapLink>> mapLinks(Database &db, const QStringList &ids,
                 if (words.size() < 2) continue;
                 if (nearest.isEmpty() && words.size() < 3) {
                     const bool titled = std::any_of(words.cbegin(), words.cend(), [&](const QString &word) {
-                        return a.heading.contains(word) || b.heading.contains(word);
+                        return titleWord(a, word, words) || titleWord(b, word, words);
                     });
                     if (!titled) continue;
                 }
@@ -253,5 +286,14 @@ Result<QList<MapLink>> mapLinks(Database &db, const QStringList &ids,
         }
     }
     return links;
+}
+
+QString ownerName()
+{
+#ifdef Q_OS_UNIX
+    if (const auto *account = getpwuid(getuid()); account && account->pw_gecos)
+        return QString::fromLocal8Bit(account->pw_gecos).section(',', 0, 0).trimmed();
+#endif
+    return {};
 }
 } // namespace brain
