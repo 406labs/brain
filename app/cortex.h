@@ -6,6 +6,7 @@
 #include <QImage>
 #include <QQuickPaintedItem>
 #include <QSet>
+#include <QVariantAnimation>
 #include <QVector3D>
 
 // Native 3D surface with a cached software depth pass. Works with Qt Quick's
@@ -23,6 +24,9 @@ class Cortex : public QQuickPaintedItem
     Q_PROPERTY(qreal bottomInset READ bottomInset WRITE setBottomInset NOTIFY insetsChanged)
     // Off for the floating map, which shows dots only so topic names stay off the desktop.
     Q_PROPERTY(bool topicLabels READ topicLabels WRITE setTopicLabels NOTIFY topicLabelsChanged)
+    // Place notes by meaning when the model allows it, or keep them grouped by topic.
+    // Takes effect on the next populate.
+    Q_PROPERTY(bool meaning READ meaning WRITE setMeaning NOTIFY meaningChanged)
     int generation = 0, placed = 0;
     QThreadPool layoutWorker;
     struct Group {
@@ -32,7 +36,24 @@ class Cortex : public QQuickPaintedItem
         bool overflow;
     };
     QVariantList previous;
-    QList<MapPin> pins;
+    // pins is what is drawn. While a new layout glides in, goal holds where
+    // each pin is going and origins where it started.
+    QList<MapPin> pins, goal;
+    QList<QVector3D> origins;
+    // Pins and connections new to this layout fade in as the others glide.
+    QList<bool> freshPins, freshEdges;
+    float glided = 1;
+    QVariantAnimation *glide = nullptr;
+    void moveTo(QList<MapPin> next, bool smooth);
+    // The current connections, renumbered for next. Those to notes it lacks are dropped.
+    QList<brain::MapLink> carriedEdges(const QList<MapPin> &next) const;
+    bool byMeaning = true;
+    // The drawn layout came from the worker, and which kind it was.
+    bool arranged = false, arrangedByMeaning = true;
+    // The worker has places on the way for the current notes.
+    bool pending = false;
+    void step(float progress);
+    float appearance(const QList<bool> &fresh, int i) const { return i < fresh.size() && fresh[i] ? glided : 1; }
     QList<brain::MapLink> edges;
     QPainterPath edgePath(const brain::MapLink &edge) const;
     QList<Group> groups;
@@ -72,6 +93,12 @@ public:
         update();
         emit darkChanged();
     }
+    bool meaning() const { return byMeaning; }
+    void setMeaning(bool value) {
+        if (byMeaning == value) return;
+        byMeaning = value;
+        emit meaningChanged();
+    }
     bool topicLabels() const { return labelled; }
     void setTopicLabels(bool value) {
         if (labelled == value) return;
@@ -85,6 +112,9 @@ public:
     void setBottomInset(qreal value) { setInset(bottom, value); }
     int semanticCount() const { return placed; }
     int connectionCount() const { return edges.size(); }
+    bool moving() const { return glided < 1; }
+    // Final places are still on the way or gliding in.
+    bool settling() const { return pending || moving(); }
     int pinCount() const { return pins.size(); }
     QVector3D location(const QString &id) const;
     struct TitleLabel {
@@ -121,6 +151,7 @@ signals:
     void darkChanged();
     void insetsChanged();
     void topicLabelsChanged();
+    void meaningChanged();
     void layoutChanged();
 private:
     QList<TitleLabel> labels;

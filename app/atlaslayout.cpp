@@ -186,3 +186,53 @@ void relaxGraph(QList<MapPin> &pins)
         pins[i].point = {.8f*p.x()/std::max(.8f,extent.x()), .8f*p.y()/std::max(.55f,extent.y()), 0};
     }
 }
+
+QList<int> shortenLinks(QList<MapPin> &pins, const QList<QPair<int, int>> &links)
+{
+    const int n = pins.size();
+    QList<int> place(n), occupant(n);
+    std::iota(place.begin(), place.end(), 0);
+    std::iota(occupant.begin(), occupant.end(), 0);
+    QList<QList<int>> linked(n);
+    for (const auto &[a, b] : links) {
+        if (a == b || a < 0 || b < 0 || a >= n || b >= n) continue;
+        linked[a] << b;
+        linked[b] << a;
+    }
+    QHash<int, QList<int>> topic;
+    for (int i = 0; i < n; ++i) topic[pins[i].group] << i;
+    // Total line length from a note at point, leaving out its line to other,
+    // which a swap between the two doesn't change.
+    auto length = [&](int note, const QVector3D &point, int other) {
+        float sum = 0;
+        for (int k : linked.at(note))
+            if (k != other) sum += (point - pins[place[k]].point).length();
+        return sum;
+    };
+    for (int pass = 0; pass < 12; ++pass) {
+        bool improved = false;
+        for (int i = 0; i < n; ++i) {
+            if (linked.at(i).isEmpty()) continue;
+            const auto here = pins[place[i]].point;
+            int best = -1;
+            float gain = 1e-5f;
+            for (int spot : topic.value(pins[place[i]].group)) {
+                const int j = occupant[spot];
+                if (j == i) continue;
+                const auto there = pins[spot].point;
+                const float saved = length(i, here, j) + length(j, there, i) - length(i, there, j) - length(j, here, i);
+                if (saved > gain) { gain = saved; best = j; }
+            }
+            if (best < 0) continue;
+            std::swap(place[i], place[best]);
+            occupant[place[i]] = i;
+            occupant[place[best]] = best;
+            improved = true;
+        }
+        if (!improved) break;
+    }
+    QStringList ids;
+    for (const auto &pin : std::as_const(pins)) ids << pin.id;
+    for (int spot = 0; spot < n; ++spot) pins[spot].id = ids[occupant[spot]];
+    return place;
+}

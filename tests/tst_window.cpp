@@ -1048,6 +1048,236 @@ class WindowTest : public QObject
         QTRY_VERIFY(!root->property("floatingMap").value<QObject *>());
         QVERIFY(root->isVisible());
     }
+    void mapLayoutToggle()
+    {
+        TestStore f;
+        AtlasWindow w;
+        QVERIFY(w.open());
+        const auto key = lookup("gemma").embeddingKey();
+        // Pairs share two distinctive words and are close in meaning, so they connect.
+        const QStringList first{"lantern", "harbor", "violet", "copper", "meadow", "glacier", "saffron", "quartz", "falcon", "willow"};
+        const QStringList second{"ferry", "orchard", "beacon", "thimble", "canyon", "marble", "juniper", "pebble", "tundra", "velvet"};
+        for (int i = 0; i < 20; ++i) {
+            f.clock.advanceSecs(-1);
+            auto note = draft(QString("Sample entry about the %1 and the %2.").arg(first[i / 2], second[i / 2]),
+                              i % 2 ? "project/one" : "project/two");
+            // Shared words outside the titles connect only through meaning.
+            note.title = QString("Entry %1").arg(i);
+            auto m = f.store->create(note, theUser());
+            VERIFY_OK(m);
+            std::vector<float> vector(768);
+            vector[(i / 2) % 4] = 1;
+            vector[4 + i / 2] = .3f;
+            vector[14 + i] = .05f;
+            VERIFY_OK(f.store->putEmbedding(m->id, key, m->contentHash, vector));
+        }
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto surface = root->findChild<Cortex *>("cortex");
+        auto legend = visualItem(root, "mapLegend");
+        auto choice = root->findChild<QQuickItem *>("mapLayout");
+        QVERIFY(surface && legend && choice);
+        // Without a model there is only the topic layout, so no choice.
+        QVERIFY(!choice->isVisible());
+        QVERIFY(w.mapByMeaning());
+
+        w.modelName = "gemma";
+        emit w.modelChanged();
+        QTRY_VERIFY(choice->isVisible());
+        QTRY_COMPARE(surface->semanticCount(), 20);
+        QTRY_VERIFY(!surface->moving());
+        const auto click = [&](const char *name) {
+            auto button = visualItem(root, name);
+            QVERIFY(button && button->isVisible());
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, button->mapToScene(button->boundingRect().center()).toPoint());
+        };
+        const auto capture = [&](const QString &name) {
+            const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+            if (dir.isEmpty()) return;
+            QTest::qWait(100);
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath(name + ".png")));
+        };
+        capture("mapLayoutMeaning");
+
+        QHash<QString, QPointF> meaning;
+        for (const auto &row : root->property("library").toList()) {
+            const auto id = row.toMap()["id"].toString();
+            meaning[id] = surface->position(id);
+        }
+        // Which notes are connected, independent of where they sit.
+        const auto lines = [&] {
+            QStringList pairs;
+            for (auto it = meaning.cbegin(); it != meaning.cend(); ++it)
+                for (const auto &link : surface->connections(it.key()))
+                    pairs << it.key() + ">" + link.toMap()["id"].toString();
+            pairs.sort();
+            return pairs;
+        };
+        const auto connected = lines();
+        QVERIFY(connected.size() >= 10);
+
+        // By topic: notes glide from their places by meaning, and the choice is remembered.
+        click("mapByTopic");
+        QVERIFY(!w.mapByMeaning());
+        // Notes wait for their final places by topic, then glide there once.
+        QVERIFY(surface->settling());
+        for (auto it = meaning.cbegin(); it != meaning.cend(); ++it) QCOMPARE(surface->position(it.key()), it.value());
+        QTRY_VERIFY(surface->moving());
+        QTRY_VERIFY(!surface->settling());
+        QCOMPARE(surface->semanticCount(), 0);
+        // Only the places change: both layouts draw the same lines.
+        QCOMPARE(lines(), connected);
+        QTRY_VERIFY(legend->property("text").toString().startsWith("Grouped by topic"));
+        capture("mapLayoutTopic");
+
+        // The floating map follows.
+        QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(true))));
+        auto pip = qobject_cast<QQuickWindow *>(root->property("floatingMap").value<QObject *>());
+        QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
+        auto floating = pip->findChild<Cortex *>("floatingCortex");
+        QVERIFY(floating && !floating->meaning());
+        QVERIFY(QMetaObject::invokeMethod(root, "showMap"));
+        QTRY_VERIFY(root->isVisible());
+
+        // And back by meaning, for both.
+        click("mapByMeaning");
+        QVERIFY(w.mapByMeaning());
+        QTRY_COMPARE(surface->semanticCount(), 20);
+        QTRY_COMPARE(floating->semanticCount(), 20);
+        QTRY_VERIFY(!surface->moving());
+        for (auto it = meaning.cbegin(); it != meaning.cend(); ++it) QCOMPARE(surface->position(it.key()), it.value());
+        QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(false))));
+        root->resize(root->minimumSize());
+        capture("mapLayoutMeaningNarrow");
+    }
+    // Grouped by topic, linked notes trade places within their topic to sit close together.
+    void topicLayoutShortensLines()
+    {
+        // Two topics of eight places in a row. Linked notes start at opposite ends.
+        QList<MapPin> pins;
+        for (int i = 0; i < 16; ++i) pins.append({QString("n%1").arg(i), QVector3D(i, 0, 0), i / 8, i % 8 ? i - 1 : -1});
+        const QList<QPair<int, int>> links{{0, 7}, {1, 6}, {2, 5}, {8, 15}, {3, 12}};
+        const auto length = [&](const QList<QPair<int, int>> &lines) {
+            float sum = 0;
+            for (const auto &[a, b] : lines) sum += (pins[a].point - pins[b].point).length();
+            return sum;
+        };
+        const auto before = pins;
+        const float start = length(links);
+        const auto moved = shortenLinks(pins, links);
+        QList<QPair<int, int>> after;
+        for (const auto &[a, b] : links) after.append({moved[a], moved[b]});
+        QVERIFY2(length(after) < start * .5, qPrintable(QString("%1 -> %2").arg(start).arg(length(after))));
+        for (int i = 0; i < pins.size(); ++i) {
+            // Places, topics and springs stay; only who sits where changes.
+            QCOMPARE(pins[i].point, before[i].point);
+            QCOMPARE(pins[i].group, before[i].group);
+            QCOMPARE(pins[i].parent, before[i].parent);
+            QCOMPARE(pins[moved[i]].id, before[i].id);
+        }
+        // The link across topics pulls both ends toward the border.
+        QVERIFY(pins[moved[3]].point.x() > 4 && pins[moved[12]].point.x() < 11);
+    }
+    // A new layout glides in from where the notes were, instead of jumping.
+    void mapGlidesToNewLayout()
+    {
+        TestStore f;
+        Cortex surface;
+        surface.setSize(QSizeF(420, 320));
+        const auto topic = [](int count) {
+            QStringList ids;
+            for (int i = 0; i < count; ++i) ids << QString("m_%1").arg(i, 8, 10, QChar('0'));
+            return QVariantList{QVariantMap{{"name", "Garden"}, {"ids", ids}, {"color", "#2f80ed"}}};
+        };
+        surface.populate(topic(6), "keyword", true);
+        QTRY_VERIFY(!surface.moving());
+        QHash<QString, QPointF> before;
+        for (const auto &id : topic(6).first().toMap()["ids"].toStringList()) before[id] = surface.position(id);
+
+        surface.populate(topic(7), "keyword", true);
+        QVERIFY(surface.moving());
+        QCOMPARE(surface.pinCount(), 7);
+        for (auto it = before.cbegin(); it != before.cend(); ++it) QCOMPARE(surface.position(it.key()), it.value());
+        QTRY_VERIFY(!surface.moving());
+        int moved = 0;
+        for (auto it = before.cbegin(); it != before.cend(); ++it) moved += surface.position(it.key()) != it.value();
+        QVERIFY(moved > 0);
+
+        // 2D and 3D places don't correspond, so switching doesn't glide.
+        surface.populate(topic(7), "keyword", false);
+        QVERIFY(!surface.moving());
+    }
+    // Agents write to the database often. The library reloads after each
+    // write, and the map must not blink when nothing on it changed.
+    void mapRefreshKeepsView()
+    {
+        TestStore f;
+        AtlasWindow w;
+        QVERIFY(w.open());
+        const auto key = lookup("gemma").embeddingKey();
+        for (int i = 0; i < 30; ++i) {
+            f.clock.advanceSecs(-1);
+            auto note = draft(QString("Follows on from [[Step %1]].").arg((i + 1) % 30), i < 15 ? "project/one" : "project/two");
+            note.title = QString("Step %1").arg(i);
+            auto m = f.store->create(note, theUser());
+            VERIFY_OK(m);
+            std::vector<float> vector(768);
+            vector[i % 5] = 1;
+            vector[5 + i] = .05f;
+            VERIFY_OK(f.store->putEmbedding(m->id, key, m->contentHash, vector));
+        }
+        w.modelName = "gemma";
+        QVERIFY(w.saveFloatingMap(true, 240));
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        auto pip = qobject_cast<QQuickWindow *>(root->property("floatingMap").value<QObject *>());
+        QVERIFY(pip && QTest::qWaitForWindowExposed(pip));
+        auto surface = pip->findChild<Cortex *>("floatingCortex");
+        QVERIFY(surface);
+        QTRY_COMPARE(surface->semanticCount(), 30);
+        QTRY_COMPARE(surface->connectionCount(), 30);
+        QTRY_VERIFY(!surface->moving());
+        const auto settled = pip->grabWindow();
+        QSignalSpy replaced(surface, &Cortex::layoutChanged);
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(QString())), Q_ARG(QVariant, QVariant(false))));
+        // Before and after the replacement layout arrives.
+        QCOMPARE(surface->connectionCount(), 30);
+        QCOMPARE(pip->grabWindow(), settled);
+        QTRY_COMPARE(replaced.size(), 1);
+        QCOMPARE(surface->connectionCount(), 30);
+        QCOMPARE(pip->grabWindow(), settled);
+
+        // A new note: the others stay put until their places by meaning
+        // arrive, rather than jumping to a layout by topic first.
+        QHash<QString, QPointF> before;
+        for (const auto &row : root->property("library").toList()) {
+            const auto id = row.toMap()["id"].toString();
+            before[id] = surface->position(id);
+        }
+        auto note = draft("Follows on from [[Step 0]].", "project/one");
+        note.title = "Step 30";
+        auto added = f.store->create(note, theUser());
+        VERIFY_OK(added);
+        std::vector<float> vector(768);
+        vector[0] = 1;
+        VERIFY_OK(f.store->putEmbedding(added->id, key, added->contentHash, vector));
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(QString())), Q_ARG(QVariant, QVariant(false))));
+        QCOMPARE(surface->pinCount(), 30);
+        for (auto it = before.cbegin(); it != before.cend(); ++it) QCOMPARE(surface->position(it.key()), it.value());
+        QTRY_COMPARE(surface->pinCount(), 31);
+        QTRY_COMPARE(surface->semanticCount(), 31);
+        QTRY_VERIFY(!surface->moving());
+        QVERIFY(surface->connectionCount() >= 30);
+    }
     void floatingMap()
     {
         TestStore f;
@@ -1386,8 +1616,10 @@ class WindowTest : public QObject
             QCOMPARE(w.flatMap(),flat);
             QVERIFY(button->property("checked").toBool());
         };
+        QTRY_VERIFY(!surface->settling());
         const auto original = surface->position(ids.first());
         changeMap(true);
+        QTRY_VERIFY(!surface->settling());
         capture("flat");
         const auto flatPoint = surface->position(ids.first());
         QVERIFY(flatPoint != original);
@@ -1466,6 +1698,7 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
         QCOMPARE(surface->position(ids.first()),flatPoint);
         changeMap(false);
+        QTRY_VERIFY(!surface->settling());
         QCOMPARE(surface->position(ids.first()),original);
         QVERIFY(QMetaObject::invokeMethod(root, "filterTopic", Q_ARG(QVariant,QVariant("Player"))));
         QCOMPARE(root->property("filtered").toList().size(),20);
@@ -1613,8 +1846,11 @@ class WindowTest : public QObject
         auto title = visualItem(root,"mapTooltipText");
         QVERIFY(surface && map && reason && title);
         for (bool flat : {true,false}) {
+            QSignalSpy laid(surface,&Cortex::layoutChanged);
             QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(flat))));
-            QTRY_COMPARE(surface->connectionCount(),1);
+            // Once when the view switches, again when its connections arrive.
+            QTRY_COMPARE(laid.size(),2);
+            QCOMPARE(surface->connectionCount(),1);
             const auto a = surface->position(forum->id), b = surface->position(topics->id);
             const auto from = surface->connections(forum->id);
             QCOMPARE(from.size(),1);
@@ -1681,6 +1917,7 @@ class WindowTest : public QObject
                 sum += (surface->location(ids[i]) - surface->location(ids[(i+offset)%ids.size()])).length();
             return sum / ids.size();
         };
+        QTRY_VERIFY(!surface->settling());
         const double baseline = distance(20);
         w.modelName = "gemma";
         emit w.modelChanged();
@@ -1708,6 +1945,8 @@ class WindowTest : public QObject
         capture("meaning");
         QVERIFY(QMetaObject::invokeMethod(map, "switchView", Q_ARG(QVariant, QVariant(true))));
         QTRY_COMPARE(surface->semanticCount(),120);
+        // Notes glide from their topic places to their places by meaning.
+        QTRY_VERIFY(!surface->moving());
         auto planarDistance = [&](int offset) {
             double sum = 0;
             for (int i=0; i<ids.size(); ++i)
@@ -1753,13 +1992,14 @@ class WindowTest : public QObject
         root->setProperty("dataRows",QVariantList{farRow});
         root->findChild<QObject *>("query")->setProperty("text","keyboard");
         root->setProperty("searchApplied", true);
+        // Before the periodic refresh can run the real search and replace the single result.
+        QTRY_COMPARE(visualItem(root,"mapLegend")->property("text").toString(), "1 search match · Placed by meaning");
         QTRY_VERIFY(surface->width() < center.x() * 2);
         QTRY_VERIFY(QLineF(surface->position(far), QPointF(surface->width()/2, frameY(surface,.5))).length()<1.);
         QVERIFY(!surface->behind(far));
-        QCOMPARE(visualItem(root,"mapLegend")->property("text").toString(), "1 search match · Placed by meaning");
         surface->populate(groups,"gemma");
         surface->populate(groups,"keyword");
-        QTest::qWait(100);
+        QTRY_VERIFY(!surface->settling());
         QCOMPARE(surface->semanticCount(),0);
         QCOMPARE(distance(20),baseline);
     }
