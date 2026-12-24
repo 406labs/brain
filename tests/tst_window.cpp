@@ -3278,6 +3278,11 @@ class WindowTest : public QObject
         QCOMPARE(session["section"].toString(), "saved");
         QCOMPARE(session["title"].toString(), "Garden import");
         QTRY_VERIFY(find("sessionSummary"));
+        // With no suggestion count or import links, the list gets the whole sidebar.
+        auto sidebar = find("memoryPanel");
+        auto list = find("groupList");
+        QVERIFY(sidebar && list);
+        QTRY_COMPARE(list->height(), sidebar->height());
         QVERIFY(find("sessionSummary")->property("text").toString().contains("Saved for you by Codex  ·  2 notes"));
         QVERIFY(find("sessionHelp")->property("text").toString().startsWith("Carlos asked to save the garden notes."));
         click("undoReceipt");

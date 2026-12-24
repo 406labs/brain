@@ -1412,7 +1412,8 @@ ApplicationWindow {
                         anchors.fill: parent
                         spacing: 0
                         RowLayout {
-                            visible: inbox
+                            // An empty RowLayout would take most of the list's height.
+                            visible: inbox && (reviewMode === 2 || suggestionCount > 0)
                             Layout.fillWidth: true
                             Layout.leftMargin: 25; Layout.rightMargin: 15
                             Layout.topMargin: reviewMode === 2 ? 16 : 12; Layout.bottomMargin: reviewMode === 2 ? 6 : 0
