@@ -60,14 +60,16 @@ inline QPoint keepReachable(const QRect &window, const QList<QRect> &screens, in
 
 #ifdef Q_OS_MACOS
 // Return the window to position on screen. On macOS this is a nonactivating
-// panel that floats across Spaces, including over full-screen apps.
-QWindow *floatEverywhere(QWindow *window);
+// panel that floats over other apps on the Space where it opened.
+QWindow *floatAboveApps(QWindow *window);
+// The panel's NSWindowCollectionBehavior flags.
+unsigned long floatingPanelBehavior();
 // Brain shows no Dock icon while the floating map is its only window.
 void showInDock(bool shown);
 // Calls reopen when Brain is opened again while it runs: from Finder, Spotlight or the Dock.
 void receiveReopen(std::function<void()> reopen);
 #else
-inline QWindow *floatEverywhere(QWindow *window) { return window; }
+inline QWindow *floatAboveApps(QWindow *window) { return window; }
 inline void showInDock(bool) {}
 inline void receiveReopen(std::function<void()>) {}
 #endif

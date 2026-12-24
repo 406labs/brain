@@ -232,9 +232,9 @@ class Window : public QObject
     }
     // While the floating map is open, closing the main window only hides it.
     Q_INVOKABLE void keepRunning(bool keep) { QGuiApplication::setQuitOnLastWindowClosed(!keep); }
-    Q_INVOKABLE QWindow *floatEverywhere(QQuickWindow *window)
+    Q_INVOKABLE QWindow *floatAboveApps(QQuickWindow *window)
     {
-        auto frame = desktop::floatEverywhere(window);
+        auto frame = desktop::floatAboveApps(window);
         if (frame != window) QQmlEngine::setObjectOwnership(frame, QQmlEngine::CppOwnership);
         return frame;
     }

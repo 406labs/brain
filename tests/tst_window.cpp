@@ -919,6 +919,19 @@ class WindowTest : public QObject
         QCOMPARE(access->property("summary").toString(), "CLI looked up 1 memory");
         QCOMPARE(map->property("liveIds").toStringList(), QStringList{other->id});
     }
+    void floatingMapStaysOnOneSpace()
+    {
+#ifdef Q_OS_MACOS
+        // NSWindowCollectionBehavior bits; AppKit isn't available to this C++ test.
+        const unsigned long canJoinAllSpaces = 1 << 0, moveToActiveSpace = 1 << 1, managed = 1 << 2,
+                            transient = 1 << 3, fullScreenAuxiliary = 1 << 8;
+        const auto behavior = desktop::floatingPanelBehavior();
+        QVERIFY(behavior & managed);
+        QVERIFY(!(behavior & (canJoinAllSpaces | moveToActiveSpace | transient | fullScreenAuxiliary)));
+#else
+        QSKIP("Spaces are macOS only");
+#endif
+    }
     void floatingMapPlacement()
     {
         const QRect screen(0, 25, 1440, 875);
