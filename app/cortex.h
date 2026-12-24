@@ -9,6 +9,10 @@
 #include <QVariantAnimation>
 #include <QVector3D>
 
+// The shaded cortex as the 3D map draws it. everyFace also rasterizes the
+// triangles facing away, which the map skips; tests compare the two.
+QImage cortexImage(float yaw, float pitch, int size, bool dark, bool everyFace = false);
+
 // Native 3D surface with a cached software depth pass. Works with Qt Quick's
 // software backend as well as Metal, without a Qt Quick 3D dependency.
 class Cortex : public QQuickPaintedItem
@@ -22,7 +26,9 @@ class Cortex : public QQuickPaintedItem
     // paints under them, but fits and centres itself in the area between.
     Q_PROPERTY(qreal topInset READ topInset WRITE setTopInset NOTIFY insetsChanged)
     Q_PROPERTY(qreal bottomInset READ bottomInset WRITE setBottomInset NOTIFY insetsChanged)
-    // Off for the floating map, which shows dots only so topic names stay off the desktop.
+    // Covered by the topics panel when it is open.
+    Q_PROPERTY(qreal leftInset READ leftInset WRITE setLeftInset NOTIFY insetsChanged)
+    // Off for the floating map, which shows dots only: no connection reasons or edge hover.
     Q_PROPERTY(bool topicLabels READ topicLabels WRITE setTopicLabels NOTIFY topicLabelsChanged)
     // Place notes by meaning when the model allows it, or keep them grouped by topic.
     // Takes effect on the next populate.
@@ -32,8 +38,6 @@ class Cortex : public QQuickPaintedItem
     struct Group {
         QString title;
         QColor color;
-        QString detail;
-        bool overflow;
     };
     QVariantList previous;
     // pins is what is drawn. While a new layout glides in, goal holds where
@@ -67,8 +71,8 @@ class Cortex : public QQuickPaintedItem
     float yaw = 0, pitch = 0, zoom = 1;
     bool darkMode = false;
     bool labelled = true;
-    qreal top = 0, bottom = 0;
-    QRectF frame() const { return {0, top, width(), std::max(1., height() - top - bottom)}; }
+    qreal top = 0, bottom = 0, left = 0;
+    QRectF frame() const { return {left, top, std::max(1., width() - left), std::max(1., height() - top - bottom)}; }
     void setInset(qreal &inset, qreal value) {
         if (inset == value) return;
         inset = value;
@@ -81,7 +85,6 @@ class Cortex : public QQuickPaintedItem
     QVector3D project(QVector3D p) const;
     QPointF screen(QVector3D p) const;
     float scale() const;
-    QRectF labelRect(int group, QString *text = nullptr) const;
 public:
     using QQuickPaintedItem::QQuickPaintedItem;
     ~Cortex() override;
@@ -110,6 +113,8 @@ public:
     qreal bottomInset() const { return bottom; }
     void setTopInset(qreal value) { setInset(top, value); }
     void setBottomInset(qreal value) { setInset(bottom, value); }
+    qreal leftInset() const { return left; }
+    void setLeftInset(qreal value) { setInset(left, value); }
     int semanticCount() const { return placed; }
     int connectionCount() const { return edges.size(); }
     bool moving() const { return glided < 1; }

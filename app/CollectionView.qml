@@ -28,7 +28,7 @@ Item {
         return Object.assign({}, f, {topic: branch || (folder ? folder.split("/").slice(-2)[0] : "Files")})
     })
     readonly property var folders: host.rankTopics(entries)
-    readonly property var groups: host.groupsForMap(folders, atlas.labelLimit, "Other folders", "")
+    readonly property var groups: host.groupsForMap(folders)
     readonly property var contents: {
         const dirs = new Map(), leaves = []
         for (const f of entries) {

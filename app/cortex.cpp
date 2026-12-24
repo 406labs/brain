@@ -73,7 +73,7 @@ struct Sample { float x,y,z,light; };
 
 // Gouraud shading plus the mesh's measured sulcal depth. Rasterize to a fixed
 // working size so hovering, highlighting and zooming never rebuild the cortex.
-QImage render(const Camera &camera, int size, bool dark)
+QImage render(const Camera &camera, int size, bool dark, bool everyFace = false)
 {
     QImage image(size,size,QImage::Format_ARGB32_Premultiplied);
     image.fill(Qt::transparent);
@@ -92,29 +92,41 @@ QImage render(const Camera &camera, int size, bool dark)
         const float f = i/255.f;
         tint[i] = dark ? qRgb(9+57*f, 22+76*f, 44+91*f) : qRgb(37+196*f,82+163*f,148+107*f);
     }
+    const int *index = model.indices.constData();
+    const Sample *sample = points.constData();
     for (int i=0; i<model.indices.size(); i+=3) {
-        const auto a = points[model.indices[i]], b = points[model.indices[i+1]], c = points[model.indices[i+2]];
+        const auto &a = sample[index[i]], &b = sample[index[i+1]], &c = sample[index[i+2]];
         const float det = (b.y-c.y)*(a.x-c.x)+(c.x-b.x)*(a.y-c.y);
-        if (std::abs(det) < .001f) continue;
+        // Each hemisphere is closed, so a triangle facing away is always covered
+        // by one facing the camera. Skipping them leaves the image unchanged.
+        if (everyFace ? std::abs(det) < .001f : det < .001f) continue;
         const int x0 = qMax(0,int(std::min({a.x,b.x,c.x}))), x1 = qMin(size-1,int(std::max({a.x,b.x,c.x})));
         const int y0 = qMax(0,int(std::min({a.y,b.y,c.y}))), y1 = qMin(size-1,int(std::max({a.y,b.y,c.y})));
+        // Barycentric weights, depth and light are linear in x, so step them along each row.
+        const float inv = 1/det;
+        const float dux = (b.y-c.y)*inv, duy = (c.x-b.x)*inv;
+        const float dvx = (c.y-a.y)*inv, dvy = (a.x-c.x)*inv;
+        const float za = a.z-c.z, zb = b.z-c.z, la = a.light-c.light, lb = b.light-c.light;
         for (int y=y0; y<=y1; ++y) {
             auto row = reinterpret_cast<QRgb *>(image.scanLine(y));
             auto z = depth.data()+y*size;
-            for (int x=x0; x<=x1; ++x) {
-                const float u=((b.y-c.y)*(x-c.x)+(c.x-b.x)*(y-c.y))/det;
-                const float v=((c.y-a.y)*(x-c.x)+(a.x-c.x)*(y-c.y))/det;
+            float u = dux*(x0-c.x)+duy*(y-c.y), v = dvx*(x0-c.x)+dvy*(y-c.y);
+            for (int x=x0; x<=x1; ++x, u+=dux, v+=dvx) {
                 const float w=1-u-v;
                 if (u<0 || v<0 || w<0) continue;
-                const float d = u*a.z+v*b.z+w*c.z;
+                const float d = c.z + u*za + v*zb;
                 if (d <= z[x]) continue;
                 z[x] = d;
-                row[x] = tint[qBound(0, int(255*(u*a.light+v*b.light+w*c.light)), 255)];
+                row[x] = tint[qBound(0, int(255*(c.light + u*la + v*lb)), 255)];
             }
         }
     }
     return image;
 }
+}
+QImage cortexImage(float yaw, float pitch, int size, bool dark, bool everyFace)
+{
+    return render(Camera(yaw, pitch), size, dark, everyFace);
 }
 void Cortex::orient(double horizontal, double vertical, double magnification)
 {
@@ -139,13 +151,11 @@ void Cortex::geometryChange(const QRectF &now, const QRectF &before)
 }
 
 QVector3D Cortex::project(QVector3D p) const { return flat ? p : Camera(yaw,pitch).transform(p); }
-float Cortex::scale() const { return std::min(width()/224.,frame().height()/180.) * zoom; }
+float Cortex::scale() const { return std::min(frame().width()/224.,frame().height()/180.) * zoom; }
 QPointF Cortex::screen(QVector3D p) const
 {
     if (flat) {
-        // The side margins hold topic labels. Without them, use the full width.
-        const double margin = labelled ? std::clamp(width() * .19, 145., 275.) : 18.;
-        const double rx = std::max(1., (width()*.5 - margin)/.8);
+        const double rx = std::max(1., (frame().width()*.5 - 18)/.8);
         const double ry = std::max(1., (frame().height()*.5 - 28)/.8);
         return frame().center() + pan + zoom*QPointF(p.x()*rx,p.y()*ry);
     }
@@ -228,11 +238,7 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
         if (total >= 700) break;
         ids = ids.mid(0,700-total);
         members << ids;
-        const int files = data["files"].toInt();
-        const int hidden = data["hiddenCount"].toInt();
-        const auto detail = files ? QString::number(files) + (files == 1 ? " file" : " files")
-            : hidden ? QString("Browse %1  ›").arg(hidden) : QString();
-        topics.append({data["name"].toString(),QColor(data["color"].toString()),detail,hidden > 0});
+        topics.append({data["name"].toString(),QColor(data["color"].toString())});
         total += ids.size();
     }
     auto sites = flat ? planarSites(total) : surfaceSites(total);
@@ -258,7 +264,7 @@ void Cortex::populate(const QVariantList &clusters, const QString &model, bool p
             int parent=-1;
             float nearest=1e9;
             for (int k=0;k<next.size();++k) {
-                if (next[k].group!=g || topics[g].overflow) continue;
+                if (next[k].group!=g) continue;
                 const auto d = (next[k].point-point).lengthSquared();
                 if (d<nearest) { nearest=d; parent=k; }
             }
@@ -495,13 +501,6 @@ void Cortex::illuminate(const QStringList &results, bool filtering, const QStrin
     if (changed) placeTitles();
     update();
 }
-static QFont labelFont()
-{
-    auto font = QGuiApplication::font();
-    font.setPixelSize(13);
-    font.setWeight(QFont::DemiBold);
-    return font;
-}
 static QFont titleFont()
 {
     auto font = QGuiApplication::font();
@@ -559,7 +558,14 @@ void Cortex::placeTitles()
 QSet<QString> Cortex::neighborhood(const QString &id) const
 {
     QSet<QString> nearby;
-    if (id.isEmpty() || id.startsWith("group:")) return nearby;
+    if (id.isEmpty()) return nearby;
+    // A topic hovered in the topics panel lights all of its notes.
+    if (id.startsWith("group:")) {
+        const auto title = id.mid(6);
+        for (const auto &pin : pins)
+            if (groups[pin.group].title == title) nearby.insert(pin.id);
+        return nearby;
+    }
     for (const auto &pin : pins)
         if (pin.id == id) nearby.insert(id);
     for (const auto &edge : edges) {
@@ -625,36 +631,6 @@ QPointF Cortex::tooltipPosition(const QString &id, qreal w, qreal h) const
     return {qBound(5.,anchor.x()-w/2,std::max(5.,width()-w-5)),
             anchor.y()>top+h+22 ? anchor.y()-h-18 : anchor.y()+18};
 }
-QRectF Cortex::labelRect(int g, QString *text) const
-{
-    const QFontMetrics metrics(labelFont());
-    // Give the margins back to the labels when the window widens or the
-    // model is zoomed out. Bound the height to keep adjacent topics clear.
-    const int available = flat ? int(std::clamp(width()*.19,145.,275.)-57.)
-                               : int(std::clamp((width()-scale()*164.)/2-51., 100., 310.));
-    QString rest = groups[g].title.simplified();
-    QStringList lines;
-    while (lines.size() < 2 && metrics.horizontalAdvance(rest) > available) {
-        int split = rest.lastIndexOf(' ');
-        while (split > 0 && metrics.horizontalAdvance(rest.left(split)) > available)
-            split = rest.lastIndexOf(' ', split - 1);
-        if (split <= 0)
-            break;
-        lines << rest.left(split);
-        rest = rest.mid(split + 1);
-    }
-    lines << metrics.elidedText(rest, Qt::ElideRight, available);
-    int widest = 0;
-    for (const auto &line : lines)
-        widest = std::max(widest, metrics.horizontalAdvance(line));
-    if (text) *text = lines.join('\n');
-    const auto &detail = groups[g].detail;
-    const double w = std::max(widest, metrics.horizontalAdvance(detail)) + 21;
-    const double h = 32 + (lines.size()-1)*metrics.lineSpacing() + (detail.isEmpty() ? 0 : 17);
-    const int rows = (groups.size()+1)/2;
-    const double y = rows == 1 ? .20 : .138 + .72 * (g/2) / (rows-1);
-    return {g%2 ? width()-w-20 : 20, top+y*frame().height()-h/2,w,h};
-}
 QPointF Cortex::position(const QString &id) const
 {
     for (const auto &pin : pins)
@@ -669,9 +645,6 @@ QString Cortex::hit(double x,double y) const
         double d=QLineF(screen(pin.point),QPointF(x,y)).length();
         if (d<radius && (!searching || matches.contains(pin.id))) { radius=d; best=pin.id; }
     }
-    if (best.isEmpty() && labelled && zoom<=1.08 && (!flat || pan.isNull()))
-        for (int i=0;i<groups.size();++i)
-            if (labelRect(i).contains(x,y)) return "group:" + groups[i].title;
     if (best.isEmpty() && flat && zoom>=1.25)
         for (const auto &label : titleLabels())
             if (label.box.contains(x,y)) return label.id;
@@ -710,59 +683,11 @@ void Cortex::paint(QPainter *p)
         p->setPen(QPen(groups[pin.group].color, inspecting && incident ? 2.6 : 1.25));
         p->drawPath(path);
     }
-    QSet<int> anchors;
-    if (labelled && zoom<=1.08 && (!flat || pan.isNull())) {
-        p->setFont(labelFont());
-        for (int i=0;i<groups.size();++i) {
-            const auto &g=groups[i];
-            QString label;
-            const auto box=labelRect(i, &label);
-            const auto start=QPointF(i%2 ? box.left()-6 : box.right()+6,box.center().y());
-            // A topic can span multiple semantic neighborhoods. Lead to a
-            // nearby example on this side instead of drawing across the map.
-            int anchor=-1;
-            double shortest=1e9;
-            for (int j=0; j<pins.size(); ++j) {
-                const auto &pin = pins.at(j);
-                if (pin.group!=i) continue;
-                const double score = QLineF(start,screen(pin.point)).length()
-                    + (project(pin.point).z()<0 ? .15*width() : 0)
-                    + (searching && !matches.contains(pin.id) ? width() : 0);
-                if (score < shortest) { shortest=score; anchor=j; }
-            }
-            if (anchor<0) continue;
-            anchors.insert(anchor);
-            const auto end=screen(pins[anchor].point);
-            p->setOpacity(inspecting ? .16 : .84);
-            p->setBrush(Qt::NoBrush);
-            QPainterPath path(start);
-            path.lineTo((start.x()+end.x())*.5,start.y());
-            path.lineTo(end);
-            p->setPen(QPen(keyline,2.7));
-            p->drawPath(path);
-            p->setPen(QPen(g.color,1.15));
-            p->drawPath(path);
-            p->setOpacity(1);
-            p->setBrush(ground);
-            p->setPen(Qt::NoPen);
-            p->drawRoundedRect(box.adjusted(-6,1,5,-1),7,7);
-            p->setBrush(g.color);
-            p->drawEllipse(QPointF(box.left()+5,box.center().y()),4.3,4.3);
-            p->setPen(labelInk);
-            p->drawText(box.adjusted(16,0,0,g.detail.isEmpty() ? 0 : -17),Qt::AlignVCenter|Qt::AlignLeft,label);
-            if (!g.detail.isEmpty()) {
-                p->setFont(titleFont());
-                p->setPen(QColor(darkMode ? "#adc3dc" : "#506884"));
-                p->drawText(box.adjusted(16,box.height()-24,0,-7),Qt::AlignVCenter|Qt::AlignLeft,g.detail);
-                p->setFont(labelFont());
-            }
-        }
-    }
     for (int pass=0;pass<2;++pass) {
         for (int i=0;i<pins.size();++i) {
             const auto &n=pins[i];
             const auto &group=groups[n.group];
-            const bool focus=hovered==n.id || hovered=="group:"+group.title || chosen.contains(n.id) || live.contains(n.id) ||
+            const bool focus=hovered==n.id || chosen.contains(n.id) || live.contains(n.id) ||
                              (!inspecting && searching && matches.contains(n.id));
             if (focus!=bool(pass)) continue;
             auto center=screen(n.point);
@@ -771,7 +696,7 @@ void Cortex::paint(QPainter *p)
                           (focus || nearby.contains(n.id) ? 1 : inspecting ? .17 : searching ? .16 : project(n.point).z()<0 ? .32 : 1));
             const double normal = flat ? std::clamp(6.-pins.size()*.008, 3., 5.5) + std::min(3,children[i]) : 3.8;
             const bool collection = collections.contains(n.id);
-            const double r = collection ? 8. : focus ? std::max(6.4,normal) : anchors.contains(i) ? std::max(6.,normal) : normal;
+            const double r = collection ? 8. : focus ? std::max(6.4,normal) : normal;
             if (live.contains(n.id)) {
                 QColor halo = color;
                 halo.setAlpha(48);
@@ -784,7 +709,7 @@ void Cortex::paint(QPainter *p)
                 p->setPen(QPen(color,2));
                 p->drawEllipse(center,r+5,r+5);
             }
-            p->setPen(QPen(keyline,focus || anchors.contains(i) ? 2.2 : 1.4));
+            p->setPen(QPen(keyline,focus ? 2.2 : 1.4));
             p->setBrush(color);
             p->drawEllipse(center,r,r);
             if (collection) {

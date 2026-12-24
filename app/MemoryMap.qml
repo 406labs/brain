@@ -34,6 +34,10 @@ Rectangle {
         populate()
     }
     property string hoverId: ""
+    // The topics panel, and the topic whose dots it highlights while a row is hovered.
+    property bool topicsOpen: false
+    property string topicHover: ""
+    onTopicsOpenChanged: topicHover = ""
     property var hoverEdge: ({})
     onHoverEdgeChanged: if (surface) surface.highlightEdge(hoverEdge.a || "", hoverEdge.b || "")
     function inspect(x, y) {
@@ -49,6 +53,11 @@ Rectangle {
             ? "Sealed collection" : note.title
         return title + (note.fileCount ? " · " + note.fileCount + (note.fileCount === 1 ? " file" : " files") : "")
     }
+    // Qt.alpha needs Qt 6.5; this works from 6.4.
+    function tint(color, alpha) {
+        const c = Qt.lighter(color, 1)
+        return Qt.rgba(c.r, c.g, c.b, alpha)
+    }
     function reason(link, a, b) {
         if (link.reason) return link.reason
         return a.folder && a.folder === b.folder ? "Same folder" : "Shared filename or document terms"
@@ -63,14 +72,15 @@ Rectangle {
         }
     }
     property bool manualView: false
-    // Not surface.frame: the frame follows the heading, whose legend follows the
-    // layout these labels feed, which would make a binding loop. 88 is the
-    // heading band.
-    readonly property int labelLimit: Math.min(host.mapColors.length, 2 * Math.max(3, Math.floor((height - surface.bottomInset - 88) / 120)))
-    readonly property var overflow: (collection ? collection.groups : host.clusters).find(g => g.hidden)
     readonly property var clusters: collection ? collection.groups : host.mapClusters(liveIds.concat(host.picked), host.narrowed)
+    readonly property var groupById: {
+        const result = {}
+        for (const group of clusters)
+            for (const id of group.ids) result[id] = group
+        return result
+    }
     readonly property var lights: collection ? [[], false, [], [], hoverId || collection.hoveredId] :
-        [host.filtered.map(m => m.id), host.narrowed, liveIds, host.picked, hoverId || host.listHover, host.live.color]
+        [host.filtered.map(m => m.id), host.narrowed, liveIds, host.picked, hoverId || topicHover || host.listHover, host.live.color]
     function highlight() {
         if (surface) surface.illuminate(...lights)
     }
@@ -92,14 +102,14 @@ Rectangle {
     }
     function panTo(x,y) {
         const limit = (value,size) => Math.max(-size,Math.min(size,value))
-        pan = Qt.point(limit(x,(surface.width/2 - 28)*flatZoom),
+        pan = Qt.point(limit(x,(surface.frameWidth/2 - 28)*flatZoom),
                        limit(y,(surface.frame/2 - 28)*flatZoom))
     }
     function adjust(amount, x, y) {
         takeControl()
         if (flat) {
             // Keep the point under the pointer stationary while scrolling.
-            const dx = x === undefined ? 0 : x - surface.width/2
+            const dx = x === undefined ? 0 : x - surface.center
             const dy = y === undefined ? 0 : y - surface.middle
             const previous = flatZoom
             flatZoom = Math.max(.65, Math.min(4, flatZoom + amount))
@@ -126,28 +136,31 @@ Rectangle {
                     names[m.id] = m.title
             }
         }
-        const pins = clusters.map(g => ({name:g.name, ids:g.ids, color:g.color, files:g.files || 0,
-                                        hiddenCount:g.hidden?.length || 0}))
+        const pins = clusters.map(g => ({name:g.name, ids:g.ids, color:g.color}))
         surface.populate(pins, collection ? "documents" : host.activeModel, flat, names, collection ? collection.links : {})
     }
     function reveal(id) {
         if (!visible || !id || manualView || mouse.pressed) return
         const point = surface.position(id)
         if (point.x === -1 && point.y === -1) return
+        // A layout update can ask again mid-turn. Stopping then would leave the note half turned.
+        if (turn.running && turnTarget === id) return
         turn.stop()
-        if (!surface.behind(id) && point.x>=16 && point.y>=surface.topInset+16
+        if (!surface.behind(id) && point.x>=surface.leftInset+16 && point.y>=surface.topInset+16
                 && point.x<surface.width-16 && point.y<surface.middle+surface.frame/2-16) return
         if (flat) {
-            pan = Qt.point(pan.x + surface.width/2 - point.x, pan.y + surface.middle - point.y)
+            pan = Qt.point(pan.x + surface.center - point.x, pan.y + surface.middle - point.y)
             return
         }
         const aim = surface.facing(id)
         horizontal.to = aim.x
         vertical.to = aim.y
+        turnTarget = id
         hoverId = ""
         hoverEdge = ({})
         turn.start()
     }
+    property string turnTarget: ""
     ParallelAnimation {
         id: turn
         NumberAnimation { id: horizontal; target: map; property: "yaw"; duration: 520; easing.type: Easing.InOutCubic }
@@ -163,8 +176,7 @@ Rectangle {
         interval: 350
         onTriggered: if (!map.liveIds.length) map.reveal(map.firstMatch)
     }
-    onVisibleChanged: if (!visible) { hoverId = ""; hoverEdge = ({}); turn.stop(); settle.stop(); topicPicker.close() }
-    onOverflowChanged: if (!overflow && topicPicker) topicPicker.close()
+    onVisibleChanged: if (!visible) { hoverId = ""; hoverEdge = ({}); turn.stop(); settle.stop() }
     onClustersChanged: if (surface) populate()
     onLightsChanged: highlight()
     onYawChanged: redraw()
@@ -299,7 +311,10 @@ Rectangle {
         // The heading and controls float over the map instead of cutting it off.
         topInset: heading.y + heading.height + 12
         bottomInset: map.height - tools.y + 8
+        leftInset: topicsPanel.visible ? topicsPanel.x + topicsPanel.width + 8 : 0
         readonly property real frame: height - topInset - bottomInset
+        readonly property real frameWidth: width - leftInset
+        readonly property real center: leftInset + frameWidth/2
         readonly property real middle: topInset + frame/2
         Accessible.role: Accessible.Graphic
         Accessible.name: map.collection ? "Map of files in this collection" :
@@ -350,12 +365,8 @@ Rectangle {
             onExited: { map.hoverId = ""; map.hoverEdge = ({}) }
             onReleased: event => {
                 if (moved) return
-                let key = surface.hit(event.x,event.y)
-                if (map.overflow && key === "group:" + map.overflow.name) {
-                    map.hoverId = ""
-                    topicPicker.open()
-                } else if (map.collection) map.collection.activate(key)
-                else if (key.startsWith("group:")) host.filterTopic(key.slice(6))
+                const key = surface.hit(event.x,event.y)
+                if (map.collection) map.collection.activate(key)
                 else if (key) host.openMemory(key)
             }
             onWheel: event => {
@@ -381,26 +392,57 @@ Rectangle {
                     return (name.length > 35 ? name.slice(0,34) + "…" : name) + "  —  " + link.reason
                 }).join("\n")
             }
-            readonly property string topicTitle: map.hoverId.startsWith("group:") ? map.hoverId.slice(6) : ""
+            // One topic name at a time, for the note under the pointer. A collection
+            // is its own group, so its name would only repeat the title.
+            readonly property var group: note && !note.fileCount && !(first && second) ? map.groupById[note.id] : null
             objectName: "mapTooltip"
-            visible: (!!note || !!topicTitle || !!(first && second)) && map.visible
+            visible: (!!note || !!(first && second)) && map.visible
             color: host.ink
             radius: 7
             readonly property point flatTip: map.flat && note ? surface.tooltipPosition(map.hoverId,width,height) : Qt.point(0,0)
             x: map.flat && note ? flatTip.x : Math.max(6,Math.min(surface.width-width-6,mouse.mouseX-width/2))
-            readonly property real clearance: topicTitle ? 64 : 15
             y: map.flat && note ? flatTip.y : Math.max(6, Math.min(surface.height-height-6,
-                mouse.mouseY < surface.topInset+height+clearance ? mouse.mouseY+clearance : mouse.mouseY-height-clearance))
-            width: Math.min(390, surface.width-12, Math.max(hoverTitle.implicitWidth,details.implicitWidth)+24)
-            height: Math.max(34, hoverTitle.contentHeight+16+(explanation ? details.contentHeight+6 : 0))
+                mouse.mouseY < surface.topInset+height+15 ? mouse.mouseY+15 : mouse.mouseY-height-15))
+            width: Math.min(390, surface.width-12, Math.max(hoverTitle.implicitWidth,details.implicitWidth,
+                                                            badge.visible ? badge.implicitWidth : 0)+24)
+            height: Math.max(34, hoverTitle.y+hoverTitle.contentHeight+8+(explanation ? details.contentHeight+6 : 0))
+            Rectangle {
+                id: badge
+                objectName: "mapTopicBadge"
+                visible: !!tip.group?.name
+                x: 12; y: 10
+                implicitWidth: topicName.implicitWidth + 30
+                width: Math.min(implicitWidth, parent.width-24)
+                height: topicName.contentHeight + 8
+                radius: Math.min(height/2, 11)
+                color: tip.group ? map.tint(tip.group.color, .2) : "transparent"
+                border.color: tip.group ? map.tint(tip.group.color, .75) : "transparent"
+                Rectangle {
+                    x: 9; y: Math.min(parent.height/2, 11) - 3.5
+                    width: 7; height: 7; radius: 3.5
+                    color: tip.group?.color || "transparent"
+                    // Map colors are picked for the map ground, not the inverted tip.
+                    border.color: host.paper; border.width: 1
+                }
+                Label {
+                    id: topicName
+                    objectName: "mapTopicBadgeText"
+                    x: 22; y: 4
+                    width: parent.width-30
+                    text: tip.group?.name || ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: host.paper; font.pixelSize: 11; font.weight: Font.DemiBold
+                }
+            }
             Label {
                 id: hoverTitle
                 objectName: "mapTooltipText"
-                x: 12; y: 8
+                x: 12; y: badge.visible ? badge.y + badge.height + 6 : 8
                 width: parent.width-24
-                text: tip.topicTitle || (tip.first && tip.second
+                text: tip.first && tip.second
                       ? map.pinName(tip.first,true) + "  ↔  " + map.pinName(tip.second,true)
-                      : map.pinName(tip.note,false))
+                      : map.pinName(tip.note,false)
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
                 color: host.paper; font.pixelSize: 13
@@ -419,59 +461,6 @@ Rectangle {
             }
         }
     }
-    Popup {
-        id: topicPicker
-        objectName: "topicPicker"
-        focus: true
-        padding: 6
-        width: Math.min(310, map.width - 40)
-        height: Math.min(map.height - 120, topicList.contentHeight + 12)
-        x: map.width - width - 16
-        y: map.height - height - 72
-        onOpened: topicList.positionViewAtBeginning()
-        onClosed: map.hoverId = ""
-        background: Rectangle { radius: 12; color: host.paper; border.color: host.edge }
-        contentItem: ListView {
-            id: topicList
-            clip: true
-            model: map.overflow?.hidden || []
-            ScrollBar.vertical: ScrollBar {}
-            delegate: ItemDelegate {
-                required property var modelData
-                objectName: "pickTopic-" + modelData.name
-                width: topicList.width
-                height: 40
-                Accessible.name: modelData.name
-                onClicked: {
-                    const name = modelData.name
-                    topicPicker.close()
-                    if (map.collection) map.collection.activate("group:" + name)
-                    else host.filterTopic(name)
-                }
-                background: Rectangle { radius: 7; color: parent.hovered || parent.visualFocus ? host.hoverFill : "transparent" }
-                contentItem: RowLayout {
-                    spacing: 10
-                    Label {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        text: modelData.name
-                        textFormat: Text.PlainText
-                        color: host.ink
-                        font.pixelSize: 14
-                        elide: Text.ElideRight
-                        ToolTip.visible: truncated && nameHover.hovered
-                        ToolTip.text: text
-                        HoverHandler { id: nameHover }
-                    }
-                    Label {
-                        text: modelData.files ? modelData.files + (modelData.files === 1 ? " file" : " files") : modelData.ids.length
-                        color: host.muted
-                        font.pixelSize: 12
-                    }
-                }
-            }
-        }
-    }
     // Backings keep edges that run under floating text from striking through it.
     component Backing: Rectangle {
         anchors.margins: -8
@@ -487,7 +476,7 @@ Rectangle {
         anchors.left: parent.left; anchors.leftMargin: 28
         anchors.verticalCenter: tools.verticalCenter
         // Its backing hugs the text, so the width only shrinks to stay clear of the switches.
-        width: Math.min(implicitWidth, (layoutChoice.visible ? layoutChoice : viewChoice).x - x - 18)
+        width: Math.min(implicitWidth, (topicsChoice.visible ? topicsChoice : layoutChoice.visible ? layoutChoice : viewChoice).x - x - 18)
         elide: Text.ElideRight
         text: map.collection && map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" :
               !map.collection && host.library.length>700 ? "700 shown · Search to narrow" :
@@ -557,6 +546,182 @@ Rectangle {
                   {text: "Meaning", name: "mapByMeaning", accessible: "Place notes by meaning"}]
         current: map.byMeaning ? 1 : 0
         onChosen: index => map.arrange(index === 1)
+    }
+    Rectangle {
+        id: topicsChoice
+        visible: !map.collection && host.clusters.length > 0
+        anchors.right: layoutChoice.visible ? layoutChoice.left : viewChoice.left
+        anchors.rightMargin: 10
+        anchors.verticalCenter: tools.verticalCenter
+        width: topicsButton.width + 8; height: 40
+        color: host.paper; radius: 10; border.color: host.edge
+        Button {
+            id: topicsButton
+            objectName: "topicsToggle"
+            anchors.centerIn: parent
+            width: topicsLabel.implicitWidth + 44; height: 32
+            text: "Topics"
+            checked: map.topicsOpen
+            Accessible.name: map.topicsOpen ? "Hide topics" : "Show topics"
+            Accessible.checked: checked
+            onClicked: map.topicsOpen = !map.topicsOpen
+            background: Rectangle {
+                radius: 7
+                color: topicsButton.checked ? host.accent : topicsButton.hovered ? host.hoverFill : "transparent"
+                border.color: topicsButton.visualFocus ? host.ink : "transparent"
+            }
+            contentItem: Item {
+                Glyph {
+                    x: 9; anchors.verticalCenter: parent.verticalCenter
+                    width: 16; height: 16
+                    symbol: "list"
+                    ink: topicsButton.checked ? host.accentInk : host.ink
+                }
+                Label {
+                    id: topicsLabel
+                    x: 31; anchors.verticalCenter: parent.verticalCenter
+                    text: topicsButton.text
+                    color: topicsButton.checked ? host.accentInk : host.ink
+                    font.pixelSize: 13; font.weight: Font.DemiBold
+                }
+            }
+        }
+    }
+    // Every topic with its color and size. Choosing one filters the library to it.
+    Rectangle {
+        id: topicsPanel
+        objectName: "topicsPanel"
+        visible: map.topicsOpen && !map.collection
+        z: 3
+        x: 20
+        y: surface.topInset
+        width: Math.min(272, map.width - 40)
+        height: Math.max(140, tools.y - 12 - y)
+        radius: 12
+        color: host.paper
+        border.color: host.edge
+        readonly property string search: topicSearch.text.trim().toLowerCase()
+        // Built only while open: the clusters change with every library refresh.
+        readonly property var topics: visible ? host.clusters.filter(g => !search || g.name.toLowerCase().includes(search)) : []
+        // Keep the map underneath from hovering, panning or zooming through the panel.
+        MouseArea {
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.AllButtons
+            onWheel: event => event.accepted = true
+        }
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 8
+            spacing: 6
+            RowLayout {
+                Layout.leftMargin: 8
+                spacing: 8
+                Label {
+                    text: "Topics"
+                    color: host.ink
+                    font.pixelSize: 15; font.weight: Font.DemiBold
+                }
+                Label {
+                    text: host.clusters.length
+                    color: host.muted
+                    font.pixelSize: 13
+                }
+                Item { Layout.fillWidth: true }
+                Tool { text: "Hide topics"; symbol: "close"; onClicked: map.topicsOpen = false }
+            }
+            TextField {
+                id: topicSearch
+                objectName: "topicSearch"
+                visible: host.clusters.length > 8
+                Layout.fillWidth: true
+                implicitHeight: 34
+                leftPadding: 10
+                placeholderText: "Find a topic"
+                placeholderTextColor: host.muted
+                color: host.ink
+                font.pixelSize: 13
+                selectByMouse: true
+                Keys.onEscapePressed: text ? clear() : (map.topicsOpen = false)
+                background: Rectangle {
+                    radius: 7
+                    color: host.paper
+                    border.color: topicSearch.activeFocus ? host.accent : host.edge
+                }
+            }
+            ListView {
+                id: topicRows
+                objectName: "topicList"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 1
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                model: topicsPanel.visible ? (topicsPanel.search ? [] : [{name: "", all: true}]).concat(topicsPanel.topics) : []
+                delegate: ItemDelegate {
+                    id: row
+                    required property var modelData
+                    readonly property bool active: modelData.all ? !host.topic : host.topic === modelData.name
+                    readonly property string key: modelData.all ? "" : "group:" + modelData.name
+                    objectName: modelData.all ? "topicAll" : "topic-" + modelData.name
+                    width: ListView.view.width
+                    height: 36
+                    hoverEnabled: true
+                    Accessible.name: modelData.all ? "All memories" : modelData.name
+                    Accessible.checked: active
+                    onHoveredChanged: {
+                        if (hovered && key) map.topicHover = key
+                        else if (map.topicHover === key) map.topicHover = ""
+                    }
+                    onClicked: {
+                        if (!modelData.all) host.filterTopic(modelData.name)
+                        else if (host.topic) host.filterTopic(host.topic)
+                    }
+                    background: Rectangle {
+                        radius: 7
+                        color: row.active ? host.selectedFill : row.hovered || row.visualFocus ? host.hoverFill : "transparent"
+                    }
+                    contentItem: RowLayout {
+                        spacing: 9
+                        Rectangle {
+                            Layout.leftMargin: 2
+                            width: 9; height: 9; radius: 4.5
+                            color: row.modelData.color || "transparent"
+                            border.color: row.modelData.all ? host.muted : "transparent"
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: row.modelData.all ? "All memories" : row.modelData.name
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            color: host.ink
+                            font.pixelSize: 13
+                            font.weight: row.active ? Font.DemiBold : Font.Normal
+                            ToolTip.visible: truncated && row.hovered
+                            ToolTip.text: text
+                            ToolTip.delay: 500
+                        }
+                        Label {
+                            text: row.modelData.all ? host.library.length
+                                : row.modelData.files ? row.modelData.files + (row.modelData.files === 1 ? " file" : " files")
+                                : row.modelData.ids.length
+                            color: host.muted
+                            font.pixelSize: 12
+                        }
+                    }
+                }
+            }
+            Label {
+                visible: !topicsPanel.topics.length
+                Layout.fillWidth: true
+                Layout.leftMargin: 8; Layout.bottomMargin: 8
+                text: "No topic matches"
+                color: host.muted
+                font.pixelSize: 13
+            }
+        }
     }
     Rectangle {
         id: tools

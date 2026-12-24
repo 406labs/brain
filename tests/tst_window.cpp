@@ -577,37 +577,94 @@ class WindowTest : public QObject
             QTest::qWait(100);
             QVERIFY(root->grabWindow().save(QDir(dir).filePath(name+".png")));
         };
-        QTRY_COMPARE(groups().size(),6);
+        // Every topic is its own group, whatever the window size, and no group shares a color.
+        QTRY_COMPARE(groups().size(),14);
         QCOMPARE(groups()[4].toMap()["name"].toString(),"Archive");
         QCOMPARE(groups()[4].toMap()["ids"].toStringList(),QStringList{note->id});
         QCOMPARE(groups()[4].toMap()["files"].toInt(),56);
+        QSet<QString> colors;
+        for (const auto &group : groups()) colors.insert(group.toMap()["color"].toString());
+        QCOMPARE(colors.size(),14);
         QCOMPARE(surface->pinCount(),root->property("library").toList().size());
-        QCOMPARE(surface->hit(24,frameY(surface,.858)),"group:Archive");
+        const auto noLabels = [&] {
+            for (int x = 0; x < surface->width(); x += 6)
+                for (int y = 0; y < surface->height(); y += 6)
+                    QVERIFY(!surface->hit(x, y).startsWith("group:"));
+        };
+        noLabels();
         capture("topicSmall");
         map->setProperty("zoom",2.7);
         QVERIFY(legend->mapToItem(map,{0,legend->height()}).y() < surface->y() + surface->topInset());
         capture("topicZoom");
         QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
         QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
-        const QPointF other(surface->width()-28,frameY(surface,.858));
-        QCOMPARE(surface->hit(other.x(),other.y()),"group:Other topics");
-        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(other).toPoint());
-        QTRY_VERIFY(visualItem(root,"pickTopic-Home"));
-        auto home = visualItem(root,"pickTopic-Home");
-        QTRY_VERIFY(home->width()>100);
-        capture("topicPicker");
-        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,home->mapToScene(home->boundingRect().center()).toPoint());
+        noLabels();
+        // Hovering a memory names its topic in a badge, one at a time.
+        QString homeId;
+        for (const auto &group : groups())
+            if (group.toMap()["name"] == "Home") homeId = group.toMap()["ids"].toStringList().first();
+        QVERIFY(!homeId.isEmpty());
+        auto badge = visualItem(root,"mapTopicBadge");
+        QVERIFY(badge && !badge->isVisible());
+        const auto spot = surface->position(homeId);
+        QTest::mouseMove(root,surface->mapToScene(spot).toPoint());
+        QTRY_COMPARE(map->property("hoverId").toString(),homeId);
+        QTRY_VERIFY(badge->isVisible());
+        QCOMPARE(visualItem(root,"mapTopicBadgeText")->property("text").toString(),"Home");
+        capture("topicBadge");
+        // The topic filter opens from the memory's topic line instead of a map label.
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(spot).toPoint());
+        QTRY_VERIFY(root->property("detailOpen").toBool());
+        auto topicLine = visualItem(root,"detailTopic");
+        QTRY_VERIFY(topicLine && topicLine->isVisible() && topicLine->width() > 0);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier,
+                          topicLine->mapToScene({4,topicLine->height()/2}).toPoint());
         QTRY_COMPARE(root->property("topic").toString(),"Home");
         QCOMPARE(root->property("filtered").toList().size(),5);
         root->resize(1500,980);
-        QTRY_COMPARE(groups().size(),12);
+        QTest::qWait(50);
+        QCOMPARE(groups().size(),14);
         QCOMPARE(root->property("filtered").toList().size(),5);
         QVERIFY(QMetaObject::invokeMethod(root,"clearSearch"));
         QTRY_COMPARE(surface->width(),root->width());
-        QSet<QString> colors;
-        for (const auto &group : groups()) colors.insert(group.toMap()["color"].toString());
-        QCOMPARE(colors.size(),12);
         QCOMPARE(surface->pinCount(),root->property("library").toList().size());
+        // The topics panel lists every topic, makes room for itself and filters by topic.
+        auto topicsToggle = visualItem(root,"topicsToggle");
+        QVERIFY(topicsToggle && topicsToggle->isVisible());
+        QCOMPARE(surface->leftInset(),0.);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, topicsToggle->mapToScene(topicsToggle->boundingRect().center()).toPoint());
+        auto panel = visualItem(root,"topicsPanel");
+        QTRY_VERIFY(panel && panel->isVisible());
+        QVERIFY(surface->leftInset() > panel->x() + panel->width());
+        auto topicList = visualItem(root,"topicList");
+        QTRY_COMPARE(topicList->property("count").toInt(),15);
+        QTRY_VERIFY(!surface->settling());
+        for (const auto &row : root->property("library").toList())
+            QVERIFY(surface->position(row.toMap()["id"].toString()).x() > panel->x() + panel->width());
+        QTRY_VERIFY(visualItem(root,"topic-Home"));
+        auto homeRow = visualItem(root,"topic-Home");
+        QTRY_VERIFY(homeRow->width() > 100);
+        QTest::mouseMove(root,homeRow->mapToScene(homeRow->boundingRect().center()).toPoint());
+        QTRY_COMPARE(map->property("topicHover").toString(),"group:Home");
+        QCOMPARE(surface->neighborhood("group:Home").size(),5);
+        capture("topicsPanel");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, homeRow->mapToScene(homeRow->boundingRect().center()).toPoint());
+        QTRY_COMPARE(root->property("topic").toString(),"Home");
+        QCOMPARE(root->property("filtered").toList().size(),5);
+        QVERIFY(panel->isVisible());
+        auto all = visualItem(root,"topicAll");
+        QVERIFY(all);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, all->mapToScene(all->boundingRect().center()).toPoint());
+        QTRY_COMPARE(root->property("topic").toString(),QString());
+        auto search = visualItem(root,"topicSearch");
+        QVERIFY(search && search->isVisible());
+        search->setProperty("text","hom");
+        QTRY_COMPARE(topicList->property("count").toInt(),1);
+        search->setProperty("text","");
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, topicsToggle->mapToScene(topicsToggle->boundingRect().center()).toPoint());
+        QTRY_VERIFY(!panel->isVisible());
+        QCOMPARE(surface->leftInset(),0.);
+        QCOMPARE(map->property("topicHover").toString(),QString());
         capture("topicLarge");
         QSignalSpy frames(root, &QQuickWindow::frameSwapped);
         QVERIFY(QMetaObject::invokeMethod(root,"navigate",Q_ARG(QVariant,QVariant(3))));
@@ -623,6 +680,7 @@ class WindowTest : public QObject
         QTRY_COMPARE(groups()[4].toMap()["name"].toString(),"Sealed collection");
         map->setProperty("hoverId",note->id);
         QCOMPARE(visualItem(root,"mapTooltipText")->property("text").toString(),"Sealed collection · 56 files");
+        QVERIFY(!visualItem(root,"mapTopicBadge")->isVisible());
         QCOMPARE(f.store->get(note->id)->rev,note->rev);
     }
     void largeCollection()
@@ -1576,6 +1634,23 @@ class WindowTest : public QObject
         }
     }
 
+    void cortexSkipsHiddenFaces()
+    {
+        // Rotating redraws the cortex every frame. Skipping the triangles that face
+        // away must not change a pixel, from any side, in either theme.
+        for (const auto &[yaw, pitch] : {std::pair{0.f, 0.f}, {1.2f, .3f}, {2.5f, -1.f}, {4.f, .9f}, {-2.f, -2.05f}}) {
+            for (bool dark : {false, true}) {
+                const auto fast = cortexImage(yaw, pitch, 384, dark);
+                const auto full = cortexImage(yaw, pitch, 384, dark, true);
+                QCOMPARE(fast, full);
+                int drawn = 0;
+                for (int y = 0; y < fast.height(); y += 4)
+                    for (int x = 0; x < fast.width(); x += 4)
+                        drawn += qAlpha(fast.pixel(x, y)) > 0;
+                QVERIFY2(drawn > 1000, qPrintable(QString::number(drawn)));
+            }
+        }
+    }
     void atlasAndCopy()
     {
         TestStore f;
@@ -1732,7 +1807,6 @@ class WindowTest : public QObject
             const auto point = surface->position(id);
             QCOMPARE(surface->hit(point.x(),point.y()),id);
         }
-        QCOMPARE(surface->hit(31,frameY(surface,.494)),QString("group:Player"));
         root->resize(1150,742);
         emit w.recalled("claude",{ids.first()});
         capture("recall");
@@ -2008,8 +2082,16 @@ class WindowTest : public QObject
         // Before the periodic refresh can run the real search and replace the single result.
         QTRY_COMPARE(visualItem(root,"mapLegend")->property("text").toString(), "1 search match · Placed by meaning");
         QTRY_VERIFY(surface->width() < center.x() * 2);
-        QTRY_VERIFY(QLineF(surface->position(far), QPointF(surface->width()/2, frameY(surface,.5))).length()<1.);
-        QVERIFY(!surface->behind(far));
+        // The periodic refresh can rerun the real search and put another note first. The map
+        // then keeps that one in view instead; it only turns for a match it can't show.
+        const auto revealed = [&] {
+            const auto id = map->property("firstMatch").toString();
+            const auto point = surface->position(id);
+            if (id == far) return !surface->behind(far) && QLineF(point, QPointF(surface->width()/2, frameY(surface,.5))).length()<1.;
+            return !id.isEmpty() && !surface->behind(id) && point.x() > 0 && point.x() < surface->width()
+                && point.y() > surface->topInset() && point.y() < surface->height() - surface->bottomInset();
+        };
+        QTRY_VERIFY(revealed());
         surface->populate(groups,"gemma");
         surface->populate(groups,"keyword");
         QTRY_VERIFY(!surface->settling());
@@ -2183,18 +2265,26 @@ class WindowTest : public QObject
         auto surface = root->findChild<Cortex *>("cortex");
         auto tip = root->findChild<QQuickItem *>("mapTooltipText");
         QVERIFY(surface && tip);
+        // A long topic name wraps in the hover badge instead of being cut off.
+        auto badge = root->findChild<QQuickItem *>("mapTopicBadgeText");
+        QVERIFY(badge);
+        QString gardenId;
+        for (const auto &item : rows)
+            if (item.toMap()["area"] == area) gardenId = item.toMap()["id"].toString();
+        QVERIFY(!gardenId.isEmpty());
         for (QSize size : {QSize(990,650),QSize(1500,880)}) {
             root->resize(size);
             QTest::qWait(50);
-            const QPointF right(surface->width()-30,frameY(surface,.138));
-            QCOMPARE(surface->hit(right.x(),right.y()),"group:"+garden);
-            QTest::mouseMove(root,surface->mapToScene(right).toPoint());
-            QTRY_VERIFY(tip->isVisible());
-            QCOMPARE(tip->property("text").toString(),garden);
-            QVERIFY(!tip->property("truncated").toBool());
+            QTRY_VERIFY(surface->position(gardenId).x() > 0);
+            QTest::mouseMove(root,surface->mapToScene(surface->position(gardenId)).toPoint());
+            QTRY_VERIFY(tip->isVisible() && badge->isVisible());
+            QCOMPARE(badge->property("text").toString(),garden);
+            QVERIFY(!badge->property("truncated").toBool());
+            QVERIFY(badge->mapToScene({badge->width(),0}).x() <= root->width());
             const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
             if (!dir.isEmpty())
                 QVERIFY(root->grabWindow().save(QDir(dir).filePath(QString("topics%1.png").arg(size.width()))));
+            QTest::mouseMove(root,{2,2});
         }
         QVERIFY(QMetaObject::invokeMethod(root,"filterTopic",Q_ARG(QVariant,QVariant("Player"))));
         QCOMPARE(root->property("filtered").toList().size(),2);

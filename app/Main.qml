@@ -116,7 +116,7 @@ ApplicationWindow {
         : ["#125ad4", "#9145cb", "#008579", "#d66018", "#be386e",
         "#547c24", "#83573e", "#4265a3", "#b54436", "#08759b", "#69458b", "#ad7310"]
     readonly property var mapTopics: rankTopics(library)
-    readonly property var clusters: groupsForMap(mapTopics, memoryMap.labelLimit, "Other topics", topic)
+    readonly property var clusters: groupsForMap(mapTopics)
     // Maps draw at most 700 memories. Keep the ones in first, such as a recall, in view.
     function mapClusters(first, narrowed) {
         if (library.length<=700) return clusters
@@ -167,26 +167,16 @@ ApplicationWindow {
         }
         return all.concat(collections).sort((a,b) => b.weight - a.weight || a.name.localeCompare(b.name))
     }
-    function groupsForMap(ranked, limit, overflow, selected) {
-        const visible = ranked.slice()
-        const hidden = visible.length > limit ? visible.splice(limit - 1) : []
-        const index = hidden.findIndex(g => g.name === selected)
-        if (index >= 0) {
-            const chosen = hidden.splice(index, 1)[0]
-            hidden.unshift(visible.pop())
-            visible.push(chosen)
-        }
-        let project = 0, collection = mapColors.length - 1
-        const groups = visible.map(g => ({name:g.name, ids:g.ids, files:g.files || 0,
-            color:mapColors[g.files ? collection-- : project++]}))
-        if (hidden.length) {
-            const ids = []
-            for (const g of hidden)
-                for (const id of g.ids) ids.push(id)
-            while (ranked.some(g => g.name === overflow)) overflow += "…"
-            groups.push({name:overflow, color:dark ? "#a5b7da" : "#455588", ids, hidden})
-        }
-        return groups
+    // Every topic gets its own color. Past the palette, hues follow the golden angle.
+    function groupsForMap(ranked) {
+        const n = mapColors.length
+        const projects = Math.min(n, ranked.filter(g => !g.files).length)
+        let project = 0, collection = n - 1, extra = 0
+        const extraColor = () => Qt.hsla((.09 + .618034 * extra++) % 1, dark ? .78 : .62, dark ? .7 : .4, 1).toString()
+        // Collections take colors from the end, so project colors stay put when one appears.
+        return ranked.map(g => ({name:g.name, ids:g.ids, files:g.files || 0,
+            color: g.files ? (collection >= projects ? mapColors[collection--] : extraColor())
+                           : (project < n ? mapColors[project++] : extraColor())}))
     }
     readonly property var topicById: {
         let result = {}
@@ -2066,12 +2056,26 @@ ApplicationWindow {
                             objectName: "detailMatch"
                             text: current.matchLabel || ""
                         }
+                        // The map no longer labels topics, so the topic opens from here.
                         Hint {
+                            id: detailTopic
                             objectName: "detailTopic"
+                            readonly property string group: topicById[current.id]?.name || ""
+                            readonly property string action: topic === group ? "Show every topic" : "Show only " + group
                             visible: page === 0 && !editing && !!current.topic
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
                             text: current.topic || ""
+                            color: group && topicLink.hovered ? accent : muted
+                            font.underline: group && topicLink.hovered
+                            Accessible.role: group ? Accessible.Link : Accessible.StaticText
+                            Accessible.description: group ? action : ""
+                            Accessible.onPressAction: if (group) filterTopic(group)
+                            ToolTip.visible: !!group && topicLink.hovered
+                            ToolTip.text: action
+                            ToolTip.delay: 500
+                            HoverHandler { id: topicLink; enabled: !!detailTopic.group; cursorShape: Qt.PointingHandCursor }
+                            TapHandler { enabled: !!detailTopic.group; onTapped: filterTopic(detailTopic.group) }
                         }
                         Txt {
                             visible: !editing
