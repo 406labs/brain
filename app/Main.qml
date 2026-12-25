@@ -1891,12 +1891,35 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         Layout.topMargin: 4
                                         spacing: 10
-                                        Txt {
+                                        // Long notes start cut to the passages that differ.
+                                        property bool full: false
+                                        readonly property var cmp: brain.compareNotes(excerpt(suggestion.m), alike.modelData.theirs || "",
+                                                                                      "" + accent, "" + win.warningInk)
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            wrapMode: Text.Wrap
-                                            font.weight: Font.DemiBold
-                                            color: win.warningInk
-                                            text: "This suggestion is similar to a saved note"
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 2
+                                                Txt {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    font.weight: Font.DemiBold
+                                                    color: win.warningInk
+                                                    text: "This suggestion is similar to a saved note"
+                                                }
+                                                Hint {
+                                                    visible: alike.cmp.compared
+                                                    text: "Words only one of them has are highlighted." +
+                                                          (alike.cmp.long && !alike.full ? " Showing just the passages that differ." : "")
+                                                }
+                                            }
+                                            Btn {
+                                                objectName: "similarExpand"
+                                                visible: alike.cmp.long
+                                                quiet: true
+                                                text: alike.full ? "Show changes only" : "Show full notes"
+                                                onClicked: alike.full = !alike.full
+                                            }
                                         }
                                         // New on the left (top when narrow), saved on the right, so the
                                         // choice below reads against two clearly labelled sides.
@@ -1908,9 +1931,11 @@ ApplicationWindow {
                                             Repeater {
                                                 model: [
                                                     {name: "similarMine", label: "New suggestion", fresh: true,
-                                                     title: suggestion.m.title || "", body: excerpt(suggestion.m)},
+                                                     title: suggestion.m.title || "", plain: excerpt(suggestion.m),
+                                                     body: alike.full ? alike.cmp.mineFull : alike.cmp.mineShort},
                                                     {name: "similarTheirs", label: "Saved note", fresh: false,
-                                                     title: alike.modelData.otherTitle || "", body: alike.modelData.theirs || ""}
+                                                     title: alike.modelData.otherTitle || "", plain: alike.modelData.theirs || "",
+                                                     body: alike.full ? alike.cmp.theirsFull : alike.cmp.theirsShort}
                                                 ]
                                                 Rectangle {
                                                     id: side
@@ -1937,7 +1962,7 @@ ApplicationWindow {
                                                         }
                                                         Txt {
                                                             // Derived titles repeat the body's opening words.
-                                                            visible: !!text && !side.modelData.body.startsWith(text.replace(/…$/, ""))
+                                                            visible: !!text && !side.modelData.plain.startsWith(text.replace(/…$/, ""))
                                                             Layout.fillWidth: true
                                                             wrapMode: Text.Wrap
                                                             text: side.modelData.title
@@ -1949,7 +1974,7 @@ ApplicationWindow {
                                                             Layout.fillWidth: true
                                                             readOnly: true
                                                             selectByMouse: true
-                                                            textFormat: TextEdit.PlainText
+                                                            textFormat: TextEdit.RichText
                                                             wrapMode: Text.Wrap
                                                             color: side.modelData.fresh ? ink : muted
                                                             font.pixelSize: 14
