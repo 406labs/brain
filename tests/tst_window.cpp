@@ -3581,6 +3581,9 @@ class WindowTest : public QObject
         QCOMPARE(marked["theirsFull"].toString(), "Basil and <span style=\"color:#222222; font-weight:600\">sage.</span>");
         QVERIFY(!marked["long"].toBool());
         QVERIFY(find("similarMine")->property("text").toString().contains("mint.</span>"));
+        // "rosemary" only moved, so neither side marks it.
+        QVERIFY(!find("similarMine")->property("text").toString().contains("rosemary</span>"));
+        QVERIFY(!find("similarTheirs")->property("text").toString().contains("</span>"));
         QVERIFY(!find("similarExpand"));
         auto mine = find("similarMinePanel"), theirs = find("similarTheirsPanel");
         QVERIFY(mine && theirs);
