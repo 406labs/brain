@@ -307,6 +307,7 @@ ApplicationWindow {
         const next = groups[i + delta];
         if (next) chooseGroup(next);
     }
+    readonly property int sessionIndex: groups.findIndex(g => g.key === session.key)
     function receipt(g) {
         const count = g.items.length + (g.items.length === 1 ? " note" : " notes");
         const by = g.acceptedBy === "auto" ? "Auto-saved" : g.acceptedBy === "agent" ? "Saved for you by " + caption(g.agent) : "Saved by you";
@@ -335,7 +336,7 @@ ApplicationWindow {
     readonly property bool savedView: inbox && session.section === "saved"
     readonly property int sources: dataRows.filter(m => m.fragment).length
     // Pending suggestions that can be saved together; "Needs you" items are decided one by one.
-    readonly property var readyRows: filtered.filter(m => !m.saved && !needsYou(m))
+    readonly property var readyRows: filtered.filter(m => !m.saved && !needsYou(m) && !(m.similar || []).length)
     readonly property var sectionNames: ({needs: "Needs you", ready: "Ready to save", saved: "Saved recently"})
     readonly property var groups: {
         if (!inbox)
@@ -361,7 +362,8 @@ ApplicationWindow {
                     decidedAt: m.decidedAt || "",
                     acceptedBy: m.acceptedBy || "",
                     batch: m.batch || "",
-                    imported: m.origin === "import"
+                    imported: m.origin === "import",
+                    order: result.length
                 };
                 seen.set(key, group);
                 result.push(group);
@@ -372,7 +374,8 @@ ApplicationWindow {
         }
         const order = {needs: 0, ready: 1, saved: 2};
         result.sort((a, b) => order[a.section] - order[b.section] ||
-                    (a.section === "saved" ? b.decidedAt.localeCompare(a.decidedAt) : a.project.localeCompare(b.project) || b.date.localeCompare(a.date)));
+                    (a.section === "saved" ? b.decidedAt.localeCompare(a.decidedAt) : a.project.localeCompare(b.project) || b.date.localeCompare(a.date)) ||
+                    a.order - b.order);
         // Receipts are a recent history, not the whole library.
         const firstSaved = result.findIndex(g => g.section === "saved");
         return firstSaved < 0 ? result : result.slice(0, firstSaved + 20);
@@ -468,8 +471,15 @@ ApplicationWindow {
         if (op === "edit") {
             editing = true;
             body.forceActiveFocus();
-        } else if (op === "accept" && m.action === "forget")
-            confirm("Archive this memory?", "Agents will stop using it. You can restore it from Archive.", "Archive", () => perform(op), true);
+        } else if (op === "accept" && m.action === "forget") {
+            const id = m.id;
+            confirm("Archive this memory?", "Agents will stop using it. You can restore it from Archive.", "Archive", () => {
+                const target = dataRows.find(x => x.id === id && !x.saved);
+                if (!target) return;
+                select(target);
+                perform(op);
+            }, true);
+        }
         else
             perform(op);
     }
@@ -484,6 +494,10 @@ ApplicationWindow {
             learning = state;
         if (updated && !editing && (inbox || page === 0))
             refresh(current.id, inbox);
+    }
+    // After a search or filter change. Text fields have their own select(), hence win.
+    function selectFirst() {
+        win.select(inbox ? session.items[0] : filtered[0]);
     }
     function select(m) {
         if (m && (m.activityKey || m.groupKey))
@@ -787,15 +801,19 @@ ApplicationWindow {
         onActivated: backFromDetail()
     }
     // The review queue by keyboard. Single letters only fire outside text fields.
+    // Keys belong to whatever field or picker has focus (a combo box keeps it after its popup closes).
+    readonly property bool typingFocus: !!activeFocusItem && (activeFocusItem instanceof TextInput ||
+        (activeFocusItem instanceof TextEdit && !activeFocusItem.readOnly) || activeFocusItem instanceof ComboBox)
     readonly property bool queueKeys: page === 1 && reviewMode === 1 && activityTab === 0 && !editing && !dialog.visible &&
-                                      session.items.length === 1 && !savedView
-    // A comparison card needs its own choice, so S doesn't pick one for you.
-    readonly property bool canQuickSave: queueKeys && !(session.items[0]?.conflicts || []).length && !(session.items[0]?.similar || []).length
-    Shortcut { enabled: canQuickSave; sequence: "S"; onActivated: decide(session.items[0], "accept") }
-    Shortcut { enabled: queueKeys; sequence: "D"; onActivated: decide(session.items[0], "reject") }
-    Shortcut { enabled: queueKeys && session.items[0]?.action !== "forget"; sequence: "E"; onActivated: decide(session.items[0], "edit") }
-    Shortcut { enabled: page === 1 && !editing && !dialog.visible && !query.activeFocus; sequences: ["Down", "J"]; onActivated: stepGroup(1) }
-    Shortcut { enabled: page === 1 && !editing && !dialog.visible && !query.activeFocus; sequences: ["Up", "K"]; onActivated: stepGroup(-1) }
+                                      !typingFocus && session.items.length === 1 && !savedView
+    // S is for what needs no closer look: "Needs you" items and comparison cards get a deliberate click.
+    readonly property bool canQuickSave: queueKeys && session.section === "ready" && !(session.items[0]?.similar || []).length
+    // A held key must not decide several suggestions, so decisions don't repeat.
+    Shortcut { objectName: "saveKey"; enabled: canQuickSave; autoRepeat: false; sequence: "S"; onActivated: decide(session.items[0], "accept") }
+    Shortcut { objectName: "dismissKey"; enabled: queueKeys; autoRepeat: false; sequence: "D"; onActivated: decide(session.items[0], "reject") }
+    Shortcut { objectName: "editKey"; enabled: queueKeys && session.items[0]?.action !== "forget"; autoRepeat: false; sequence: "E"; onActivated: decide(session.items[0], "edit") }
+    Shortcut { enabled: page === 1 && !editing && !dialog.visible && !typingFocus; sequences: ["Down", "J"]; onActivated: stepGroup(1) }
+    Shortcut { enabled: page === 1 && !editing && !dialog.visible && !typingFocus; sequences: ["Up", "K"]; onActivated: stepGroup(-1) }
     Shortcut {
         enabled: !dialog.visible
         sequences: [StandardKey.New]
@@ -1285,7 +1303,7 @@ ApplicationWindow {
                 onTextEdited: {
                     expandedResults = false
                     detailOpen = false
-                    if (inbox || page === 2) select(filtered[0])
+                    if (inbox || page === 2) selectFirst()
                     else if (!text.trim()) { delay.stop(); browseAll = false; refresh("") }
                     else delay.restart()
                 }
@@ -1392,7 +1410,7 @@ ApplicationWindow {
                     placeholderText: "Area"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 1
-                    onTextEdited: { detailOpen=false; select(filtered[0]) }
+                    onTextEdited: { detailOpen=false; selectFirst() }
                 }
                 Field {
                     id: source
@@ -1400,20 +1418,20 @@ ApplicationWindow {
                     placeholderText: "Agent or batch"
                     Layout.fillWidth: true
                     Layout.preferredWidth: 1
-                    onTextEdited: select(filtered[0])
+                    onTextEdited: selectFirst()
                 }
                 Pick {
                     id: kindFilter
                     model: ["All kinds"].concat(kinds)
                     Layout.preferredWidth: 135
-                    onActivated: { detailOpen=false; select(filtered[0]) }
+                    onActivated: { detailOpen=false; selectFirst() }
                 }
                 Pick {
                     id: levelFilter
                     objectName: "levelFilter"
                     model: ["All privacy"].concat(levels)
                     Layout.preferredWidth: 120
-                    onActivated: { detailOpen=false; select(filtered[0]) }
+                    onActivated: { detailOpen=false; selectFirst() }
                 }
                 Btn {
                     text: "Clear"
@@ -1423,7 +1441,7 @@ ApplicationWindow {
                         source.clear();
                         kindFilter.currentIndex = 0;
                         levelFilter.currentIndex = 0;
-                        select(filtered[0]);
+                        selectFirst();
                     }
                 }
             }
@@ -1500,6 +1518,7 @@ ApplicationWindow {
                                 // Bulk save lives with the queue; what needs you is still decided one by one.
                                 objectName: "saveAllReady"
                                 visible: readyRows.length > 1
+                                enabled: !editing
                                 quiet: true
                                 text: "Save all " + readyRows.length + " ready"
                                 onClicked: many(readyRows, false, true)
@@ -1558,6 +1577,9 @@ ApplicationWindow {
                             id: groupList
                             objectName: "groupList"
                             visible: inbox
+                            // Follows the selection, so keyboard moves scroll it into view and Space opens it.
+                            currentIndex: sessionIndex
+                            onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
                             clip: true
                             model: groups
                             ScrollBar.vertical: ScrollBar {}

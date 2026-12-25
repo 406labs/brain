@@ -3406,7 +3406,9 @@ class WindowTest : public QObject
         auto sidebar = find("memoryPanel");
         auto list = find("groupList");
         QVERIFY(sidebar && list);
-        QTRY_COMPARE(list->height(), sidebar->height());
+        QTRY_VERIFY(list->height() > 0);
+        QVERIFY(find("tabReview") && find("tabHistory"));
+        QTRY_COMPARE(list->mapToItem(sidebar, QPointF(0, list->height())).y(), sidebar->height());
         QVERIFY(find("sessionSummary")->property("text").toString().contains("Saved for you by Codex  ·  2 notes"));
         QVERIFY(find("sessionHelp")->property("text").toString().startsWith("Carlos asked to save the garden notes."));
         click("undoReceipt");
@@ -3519,7 +3521,11 @@ class WindowTest : public QObject
         QCOMPARE(find("conflictMine")->property("text").toString(),
                  "This suggestion says: The garden opens to the public at nine every morning.");
         QVERIFY(!find("saveGroup"));
-        QTest::qWait(100); // let the layout settle after opening Activity
+        {   // A drawn frame means the layout has been redone since Activity opened.
+            QSignalSpy frames(root, &QQuickWindow::frameSwapped);
+            root->update();
+            QTRY_VERIFY(frames.count() > 0);
+        }
         click("conflictReplace");
         QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
@@ -3540,7 +3546,11 @@ class WindowTest : public QObject
         QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "needs");
         QTRY_VERIFY(find("conflictBoth"));
         QCOMPARE(find("conflictReplace")->property("text").toString(), "Keep this one");
-        QTest::qWait(100);
+        {   // A drawn frame means the layout has been redone since Activity opened.
+            QSignalSpy frames(root, &QQuickWindow::frameSwapped);
+            root->update();
+            QTRY_VERIFY(frames.count() > 0);
+        }
         click("conflictBoth");
         QTRY_COMPARE(w.pending(), 1);
         QCOMPARE(find("toastMessage")->property("text").toString(), "Saved both suggestions.");
@@ -3619,12 +3629,17 @@ class WindowTest : public QObject
 
         // Typing in the search field doesn't trigger the keys.
         auto search = root->findChild<QQuickItem *>("query");
-        if (search) {
-            search->forceActiveFocus();
-            QTest::keyClick(root, Qt::Key_D);
-            QTest::qWait(150);
-            QCOMPARE(f.store->proposal(ids[2])->status, ProposalStatus::Pending);
-        }
+        QVERIFY(search);
+        search->forceActiveFocus();
+        QTRY_VERIFY(search->hasActiveFocus());
+        // Searching re-selects through the window; a script error here means it didn't.
+        QTest::failOnWarning(QRegularExpression("Error|TypeError|ReferenceError"));
+        QTest::keyClick(root, Qt::Key_D);
+        QTest::qWait(150);
+        QCOMPARE(search->property("text").toString(), "d");
+        QCOMPARE(f.store->proposal(ids[2])->status, ProposalStatus::Pending);
+        // The search re-selects through the window, so the open suggestion matches the list.
+        QCOMPARE(currentId(), root->property("session").toMap()["items"].toList().first().toMap()["id"].toString());
 
         // History holds what was saved.
         auto tab = find("tabHistory");
@@ -3635,6 +3650,154 @@ class WindowTest : public QObject
         for (const auto &g : root->property("groups").toList())
             QCOMPARE(g.toMap()["section"].toString(), "saved");
         QVERIFY(!find("keysHint"));
+    }
+    void reviewQueueSafety()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        // An agent's own note, which a forget suggestion may archive without needing review.
+        auto seed = f.store->propose(addRequest("The old wiki lives on the intranet.", "project/garden"), Actor::forAgent("claude", "seed"));
+        VERIFY_OK(seed);
+        auto seeded = f.store->accept(seed->id, theUser());
+        VERIFY_OK(seeded);
+        QStringList ready;
+        for (QString text : {"The compost bin sits behind the shed.", "The rain barrel fills from the greenhouse roof.",
+                             "The tool shed key hangs on the porch.", "The pond pump runs from a timer.",
+                             "The seed trays sit on the north windowsill.", "The ladder hangs in the garage."}) {
+            auto p = f.store->propose(addRequest(text, "project/garden"), Actor::forAgent("claude", "garden"));
+            VERIFY_OK(p);
+            ready << p->id;
+        }
+        auto instruction = f.store->propose(addRequest("Always water the herbs before breakfast.", "project/garden"), Actor::forAgent("claude", "garden"));
+        VERIFY_OK(instruction);
+        ProposalRequest forgetRequest;
+        forgetRequest.action = ProposalAction::Forget;
+        forgetRequest.targetId = seeded->memory.id;
+        auto forget = f.store->propose(forgetRequest, Actor::forAgent("claude", "garden"));
+        VERIFY_OK(forget);
+        QVERIFY(reviewReasons(f.db, *forget)->isEmpty());
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto click=[&](QString name){
+            QTRY_VERIFY(find(name));
+            auto item=find(name);
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        auto currentId = [&] { return root->property("current").toMap()["id"].toString(); };
+        auto pick = [&](const QString &id) {
+            for (const auto &g : root->property("groups").toList())
+                if (g.toMap()["items"].toList().first().toMap()["id"].toString() == id) {
+                    QVERIFY(QMetaObject::invokeMethod(root, "chooseGroup", Q_ARG(QVariant, g)));
+                    return;
+                }
+            QFAIL("no row for that suggestion");
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_COMPARE(root->property("groups").toList().size(), 8);
+        {   // A drawn frame means the layout has been redone since Activity opened.
+            QSignalSpy frames(root, &QQuickWindow::frameSwapped);
+            root->update();
+            QTRY_VERIFY(frames.count() > 0);
+        }
+
+        // Decisions never repeat while a key is held.
+        for (QString name : {"saveKey", "dismissKey", "editKey"}) {
+            auto key = root->findChild<QObject *>(name);
+            QVERIFY2(key, qPrintable(name));
+            QVERIFY(!key->property("autoRepeat").toBool());
+        }
+
+        // S doesn't save something that needs a closer look; D still dismisses it.
+        pick(instruction->id);
+        QTRY_COMPARE(currentId(), instruction->id);
+        QCOMPARE(root->property("session").toMap()["section"].toString(), "needs");
+        QVERIFY(!root->property("canQuickSave").toBool());
+        QTest::keyClick(root, Qt::Key_S);
+        QTest::qWait(150);
+        QCOMPARE(f.store->proposal(instruction->id)->status, ProposalStatus::Pending);
+
+        // Rows with equal dates keep their order, so the next row is the one that was below.
+        auto rowIds = [&] {
+            QStringList out;
+            for (const auto &g : root->property("groups").toList())
+                out << g.toMap()["items"].toList().first().toMap()["id"].toString();
+            return out;
+        };
+        const auto before = rowIds();
+        const int at = before.indexOf(ready[0]);
+        pick(ready[0]);
+        QTRY_COMPARE(currentId(), ready[0]);
+        const QString below = before[at + 1];
+        QTest::keyClick(root, Qt::Key_D);
+        QTRY_COMPARE(f.store->proposal(ready[0])->status, ProposalStatus::Rejected);
+        QTRY_COMPARE(currentId(), below);
+
+        // Arrow moves keep the list's current row, and its view, on the selection.
+        auto list = find("groupList");
+        pick(rowIds().first());
+        for (int i = 0; i < 4; ++i)
+            QTest::keyClick(root, Qt::Key_Down);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 4);
+        QCOMPARE(root->property("sessionIndex").toInt(), 4);
+        QCOMPARE(currentId(), rowIds()[4]);
+
+        // A picker that kept focus after its popup closed takes the keys, not the queue.
+        root->setProperty("filtersOpen", true);
+        auto level = find("levelFilter");
+        QTRY_VERIFY(level);
+        pick(ready[1]);
+        level->forceActiveFocus();
+        QTRY_VERIFY(level->hasActiveFocus());
+        QVERIFY(!root->property("queueKeys").toBool());
+        QTest::keyClick(root, Qt::Key_S);
+        QTest::keyClick(root, Qt::Key_D);
+        QTest::qWait(150);
+        QCOMPARE(f.store->proposal(ready[1])->status, ProposalStatus::Pending);
+        // The picker may have jumped to an option for the typed letter; clear it.
+        level->setProperty("currentIndex", 0);
+        root->setProperty("filtersOpen", false);
+        find("groupList")->forceActiveFocus();
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(QString())), Q_ARG(QVariant, QVariant(true))));
+        QTRY_COMPARE(root->property("groups").toList().size(), 7);
+
+        // Bulk save can't run with an edit open, where it would drop the edit.
+        pick(ready[1]);
+        QTRY_VERIFY(root->property("queueKeys").toBool());
+        QTest::keyClick(root, Qt::Key_E);
+        QTRY_VERIFY(root->property("editing").toBool());
+        auto bulk = root->findChild<QQuickItem *>("saveAllReady");
+        QVERIFY(bulk && bulk->isVisible());
+        QVERIFY(!bulk->isEnabled());
+        click("cancelEdit");
+        QTRY_VERIFY(!root->property("editing").toBool());
+        QVERIFY(bulk->isEnabled());
+
+        // The Archive confirmation acts on the suggestion it asked about, even if a notification
+        // opens another one meanwhile.
+        pick(forget->id);
+        QTRY_COMPARE(currentId(), forget->id);
+        QTest::keyClick(root, Qt::Key_S);
+        QTRY_VERIFY(find("acceptConfirmation"));
+        emit w.openSuggestion(ready[2]);
+        QTRY_COMPARE(currentId(), ready[2]);
+        click("acceptConfirmation");
+        QTRY_COMPARE(f.store->proposal(forget->id)->status, ProposalStatus::Accepted);
+        QCOMPARE(f.store->proposal(ready[2])->status, ProposalStatus::Pending);
     }
     void similarCard()
     {
