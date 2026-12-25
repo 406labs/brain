@@ -292,6 +292,21 @@ ApplicationWindow {
                 reasons.some(r => r.startsWith("conflict:")) ? "Contradicts another note" : "",
                 reasons.includes("changes-your-note") ? "Changes a note you wrote or confirmed" : ""].filter(Boolean);
     }
+    function decisionTag(m) {
+        const labels = reviewLabels(m);
+        if (labels.length) return labels.join("  ·  ");
+        if ((m.similar || []).length) return "Similar to a saved note";
+        if (m.action === "update") return "Edits a note";
+        if (m.action === "supersede") return "Replaces a note";
+        if (m.action === "forget") return "Archives a note";
+        return m.sensitivity && m.sensitivity !== "normal" ? caption(m.sensitivity) : "";
+    }
+    // Moves the queue's selection up or down a row.
+    function stepGroup(delta) {
+        const i = groups.findIndex(g => g.key === session.key);
+        const next = groups[i + delta];
+        if (next) chooseGroup(next);
+    }
     function receipt(g) {
         const count = g.items.length + (g.items.length === 1 ? " note" : " notes");
         const by = g.acceptedBy === "auto" ? "Auto-saved" : g.acceptedBy === "agent" ? "Saved for you by " + caption(g.agent) : "Saved by you";
@@ -307,6 +322,8 @@ ApplicationWindow {
     }
     // 1: Activity (Needs you, Ready to save, Saved); 2: leftover import entries.
     property int reviewMode: 1
+    // Activity's list: 0 the review queue (Needs you, Ready to save), 1 the history of saves.
+    property int activityTab: 0
     property bool filtersOpen: false
     property var learning: ({})
     readonly property bool brainPaused: providers.some(p => learning[p.id]?.brain_paused)
@@ -326,6 +343,8 @@ ApplicationWindow {
         let result = [];
         let seen = new Map();
         for (let m of filtered) {
+            if (reviewMode === 1 && (activityTab === 1) !== !!m.saved)
+                continue;
             const key = m.activityKey || m.groupKey;
             let group = seen.get(key);
             if (!group) {
@@ -334,7 +353,8 @@ ApplicationWindow {
                     section: m.saved ? "saved" : needsYou(m) ? "needs" : "ready",
                     project: m.project,
                     folderGroup: m.folderGroup,
-                    title: needsYou(m) ? m.title : m.batchLabel || m.groupTitle || m.title,
+                    // Receipts and imports read as batches; a suggestion is its own row.
+                    title: m.saved || m.origin === "import" ? m.batchLabel || m.groupTitle || m.title : m.title,
                     items: [],
                     agent: m.source_agent || "Agent",
                     date: m.created_at,
@@ -509,8 +529,9 @@ ApplicationWindow {
     function activityRows() {
         const waiting = brain.browse(true, "active", "");
         const saved = reviewMode === 2 ? [] : brain.browse(true, "saved", "");
+        // Imports stay grouped, as the user ran them as one batch; an agent's suggestions queue one by one.
         for (const m of waiting)
-            m.activityKey = needsYou(m) ? "needs/" + m.id : "ready/" + m.groupKey;
+            m.activityKey = needsYou(m) ? "needs/" + m.id : m.origin === "import" ? "ready/" + m.groupKey : "ready/item/" + m.id;
         for (const m of saved)
             m.activityKey = "saved/" + (m.batch || m.groupKey) + "/" + (m.acceptedBy || "");
         return waiting.concat(saved);
@@ -534,6 +555,9 @@ ApplicationWindow {
         dataRows = page===0 && !query.text.trim() ? library : inbox ? activityRows() : brain.browse(false, page === 2 ? status.currentText : "active", query.text.trim());
         if (inbox)
             suggestionCount = dataRows.filter(m => !m.saved && !m.fragment).length;
+        // With nothing waiting, Activity opens on what was saved.
+        if (inbox && reviewMode === 1 && !keepPlace && !suggestionCount)
+            activityTab = 1;
         searchApplied = page === 0 && !!query.text.trim()
         if (searchApplied) browseAll = false
         if (keepPlace && oldIndex >= 0 && groups.length && !groups.some(g => g.key === groupKey))
@@ -571,6 +595,7 @@ ApplicationWindow {
             editing = false;
             openPage(1, "");
             reviewMode = 1;
+            activityTab = 0;
             refresh(id);
         });
     }
@@ -586,6 +611,7 @@ ApplicationWindow {
             page = index;
             selectedKey = "";
             reviewMode = 1;
+            activityTab = 0;
             filtersOpen = false;
             query.clear();
             areaFilter.clear();
@@ -594,6 +620,8 @@ ApplicationWindow {
             levelFilter.currentIndex = 0;
             refresh("");
             if (index===0) query.forceActiveFocus()
+            // Activity is worked by keyboard, so the search field shouldn't hold focus there.
+            else if (index===1) groupList.forceActiveFocus()
         });
     }
     function perform(op) {
@@ -758,6 +786,16 @@ ApplicationWindow {
         sequence: "Escape"
         onActivated: backFromDetail()
     }
+    // The review queue by keyboard. Single letters only fire outside text fields.
+    readonly property bool queueKeys: page === 1 && reviewMode === 1 && activityTab === 0 && !editing && !dialog.visible &&
+                                      session.items.length === 1 && !savedView
+    // A comparison card needs its own choice, so S doesn't pick one for you.
+    readonly property bool canQuickSave: queueKeys && !(session.items[0]?.conflicts || []).length && !(session.items[0]?.similar || []).length
+    Shortcut { enabled: canQuickSave; sequence: "S"; onActivated: decide(session.items[0], "accept") }
+    Shortcut { enabled: queueKeys; sequence: "D"; onActivated: decide(session.items[0], "reject") }
+    Shortcut { enabled: queueKeys && session.items[0]?.action !== "forget"; sequence: "E"; onActivated: decide(session.items[0], "edit") }
+    Shortcut { enabled: page === 1 && !editing && !dialog.visible && !query.activeFocus; sequences: ["Down", "J"]; onActivated: stepGroup(1) }
+    Shortcut { enabled: page === 1 && !editing && !dialog.visible && !query.activeFocus; sequences: ["Up", "K"]; onActivated: stepGroup(-1) }
     Shortcut {
         enabled: !dialog.visible
         sequences: [StandardKey.New]
@@ -1405,8 +1443,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         spacing: 0
                         RowLayout {
-                            // An empty RowLayout would take most of the list's height.
-                            visible: inbox && (reviewMode === 2 || suggestionCount > 0)
+                            visible: inbox
                             Layout.fillWidth: true
                             Layout.leftMargin: 25; Layout.rightMargin: 15
                             Layout.topMargin: reviewMode === 2 ? 16 : 12; Layout.bottomMargin: reviewMode === 2 ? 6 : 0
@@ -1431,11 +1468,41 @@ ApplicationWindow {
                                 text: "Import leftovers"
                                 font.pixelSize: 20; font.weight: Font.DemiBold; font.letterSpacing: -.4
                             }
+                            Repeater {
+                                model: reviewMode === 1 ? [{name: "tabReview", label: "To review" + (suggestionCount ? " (" + suggestionCount + ")" : "")},
+                                                           {name: "tabHistory", label: "History"}] : []
+                                Btn {
+                                    required property var modelData
+                                    required property int index
+                                    objectName: modelData.name
+                                    text: modelData.label
+                                    quiet: activityTab !== index
+                                    enabled: !editing
+                                    onClicked: if (activityTab !== index) {
+                                        activityTab = index;
+                                        selectedKey = "";
+                                        refresh("", true);
+                                    }
+                                }
+                            }
+                            Item { visible: reviewMode === 1; Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            visible: inbox && reviewMode === 1 && activityTab === 0 && suggestionCount > 0
+                            Layout.fillWidth: true
+                            Layout.leftMargin: 25; Layout.rightMargin: 15; Layout.topMargin: 6
                             Hint {
                                 objectName: "activityCount"
-                                visible: reviewMode === 1 && suggestionCount > 0
                                 Layout.fillWidth: true
                                 text: suggestionCount + (suggestionCount === 1 ? " suggestion waiting" : " suggestions waiting")
+                            }
+                            Btn {
+                                // Bulk save lives with the queue; what needs you is still decided one by one.
+                                objectName: "saveAllReady"
+                                visible: readyRows.length > 1
+                                quiet: true
+                                text: "Save all " + readyRows.length + " ready"
+                                onClicked: many(readyRows, false, true)
                             }
                         }
                         RowLayout {
@@ -1551,7 +1618,9 @@ ApplicationWindow {
                                                   ? [task.modelData.project, ...reviewLabels(task.modelData.items[0])].join("  ·  ")
                                                   : task.modelData.section === "saved"
                                                   ? task.modelData.project + "  ·  " + receipt(task.modelData)
-                                                  : task.modelData.project + "  ·  " + caption(task.modelData.agent) + (task.modelData.imported ? " import" : "") + "  ·  " + task.modelData.items.length + (task.modelData.items.length === 1 ? " item" : " items") + "  ·  " + Qt.formatDateTime(new Date(task.modelData.date), "MMM d")
+                                                  : task.modelData.imported
+                                                  ? task.modelData.project + "  ·  " + caption(task.modelData.agent) + " import  ·  " + task.modelData.items.length + (task.modelData.items.length === 1 ? " item" : " items") + "  ·  " + Qt.formatDateTime(new Date(task.modelData.date), "MMM d")
+                                                  : [task.modelData.project, decisionTag(task.modelData.items[0]), caption(task.modelData.agent), Qt.formatDateTime(new Date(task.modelData.date), "MMM d")].filter(Boolean).join("  ·  ")
                                         }
                                     }
                                 }
@@ -1715,11 +1784,11 @@ ApplicationWindow {
                             Layout.alignment: Qt.AlignHCenter
                             font.pixelSize: 22
                             font.weight: Font.DemiBold
-                            text: inbox ? (query.text || filtersOpen ? "No matches" : reviewMode === 2 ? "No leftover import entries" : "Nothing to review") : page === 2 ? "Nothing archived" : query.text || areaFilter.text ? "No matches" : "Your memory library"
+                            text: inbox ? (query.text || filtersOpen ? "No matches" : reviewMode === 2 ? "No leftover import entries" : activityTab === 1 ? "Nothing saved yet" : "All caught up") : page === 2 ? "Nothing archived" : query.text || areaFilter.text ? "No matches" : "Your memory library"
                         }
                         Hint {
                             Layout.alignment: Qt.AlignHCenter
-                            text: inbox ? (reviewMode === 2 ? "Imported headings and references appear here." : "What agents suggest waits here until you save it.") : page === 2 ? "Archived memories stay here." : "Save a decision, a preference or a useful detail."
+                            text: inbox ? (reviewMode === 2 ? "Imported headings and references appear here." : activityTab === 1 ? "Notes you save from suggestions appear here." : "What agents suggest waits here until you save it.") : page === 2 ? "Archived memories stay here." : "Save a decision, a preference or a useful detail."
                         }
                         Btn {
                             visible: page === 0 || (inbox && !learningOn && !query.text)
@@ -1758,7 +1827,7 @@ ApplicationWindow {
                                       : (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
                             }
                             Btn {
-                                visible: !!session.items[0]?.import_batch_id
+                                visible: !!session.items[0]?.import_batch_id && (savedView || session.imported)
                                 text: session.folderGroup ? "Undo entire import" : "Undo batch"
                                 quiet: true
                                 onClicked: undoBatch(session.items[0].import_batch_id)
@@ -1776,8 +1845,10 @@ ApplicationWindow {
                             text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need."
                                 : savedView ? (session.acceptedBy === "agent" && session.items[0]?.decidedReason ? caption(session.items[0].decidedReason) + ". " : "") +
                                               (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.")
-                                : session.section === "needs" ? "An agent suggested this, and it needs your own decision before agents can use it."
-                                : "Agents can’t use these until you save them. Nothing here needs a closer look."
+                                : session.section === "needs" ? "This needs your own decision before agents can use it."
+                                : session.imported ? "Agents can’t use these until you save them."
+                                : ""
+                            visible: !!text
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
                             color: muted
@@ -2096,14 +2167,20 @@ ApplicationWindow {
                                 Rule {}
                             }
                         }
+                        Hint {
+                            objectName: "keysHint"
+                            visible: queueKeys
+                            text: (canQuickSave ? "S save  ·  " : "") + "D dismiss  ·  " +
+                                  (session.items[0]?.action !== "forget" ? "E edit  ·  " : "") + "↑ ↓ move"
+                        }
                         RowLayout {
-                            visible: !savedView && session.section !== "needs" && (session.items.length > 1 || readyRows.length > 1)
+                            visible: !savedView && session.section !== "needs" && (session.items.length > 1 || reviewMode === 2)
                             Layout.fillWidth: true
                             Btn {
                                 quiet: true
-                                text: reviewMode === 2 ? "Dismiss all " + filtered.length + " sources" : "Save all " + readyRows.length + " ready"
-                                visible: reviewMode === 2 || readyRows.length > session.items.length
-                                onClicked: many(reviewMode === 2 ? filtered : readyRows, reviewMode === 2, true)
+                                text: "Dismiss all " + filtered.length + " sources"
+                                visible: reviewMode === 2
+                                onClicked: many(filtered, true, true)
                             }
                             Item {
                                 Layout.fillWidth: true

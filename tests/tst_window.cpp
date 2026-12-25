@@ -2623,9 +2623,11 @@ class WindowTest : public QObject
         QTRY_COMPARE(root->property("page").toInt(), 1);
         QCOMPARE(root->property("reviewMode").toInt(), 1);
         QCOMPARE(root->property("current").toMap()["id"].toString(), zeta2->id);
+        // Each agent suggestion is its own row in the queue.
         const auto group = root->property("session").toMap();
         QCOMPARE(group["project"].toString(), "Zeta");
-        QCOMPARE(group["items"].toList().size(), 2);
+        QCOMPARE(group["items"].toList().size(), 1);
+        QCOMPARE(root->property("groups").toList().size(), 3);
         QCOMPARE(root->property("groups").toList().first().toMap()["project"].toString(), "Alpha");
         for (const auto &p : {alpha, zeta, zeta2})
             QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
@@ -3046,7 +3048,8 @@ class WindowTest : public QObject
         };
         QCOMPARE(root->property("page").toInt(),0);
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        // One Activity view: what needs a decision first, then batches ready to save, then receipts.
+        // The queue: what needs a decision first, then each suggestion ready to save. Receipts sit
+        // under History.
         QCOMPARE(root->property("reviewMode").toInt(), 1);
         QTRY_VERIFY(find("activityCount"));
         QVERIFY(find("activityButtonCount"));
@@ -3057,8 +3060,9 @@ class WindowTest : public QObject
                 list << g.toMap()["section"].toString();
             return list;
         };
-        QCOMPARE(sections(), (QStringList{"needs","needs","needs","ready","saved"}));
+        QCOMPARE(sections(), (QStringList{"needs","needs","needs","ready","ready","ready"}));
         QVERIFY(find("section-needs"));
+        QVERIFY(find("tabReview") && find("tabHistory"));
         capture("activity");
         auto choose=[&](QString section){
             for (const auto &g : root->property("groups").toList())
@@ -3068,14 +3072,21 @@ class WindowTest : public QObject
                 }
             QFAIL("no group in that section");
         };
+        click("tabHistory");
+        QTRY_COMPARE(sections(), QStringList{"saved"});
         choose("saved");
         QTRY_VERIFY(find("undoAutoSave"));
         QVERIFY(find("sessionSummary")->property("text").toString().contains("Auto-saved"));
         capture("saved");
+        click("tabReview");
+        QTRY_COMPARE(sections().size(), 6);
         choose("ready");
         QVERIFY(!find("conflictCard"));
+        // One suggestion at a time, with its keys; no group save for an agent's suggestions.
+        QTRY_VERIFY(find("keysHint"));
+        QVERIFY(!find("saveGroup"));
         capture("suggestions");
-        click("saveGroup");
+        click("saveAllReady");
         QTRY_VERIFY(find("confirmationSurface"));
         capture("confirmation");
         QCOMPARE(find("confirmationSurface")->property("color").value<QColor>(),root->property("paper").value<QColor>());
@@ -3088,14 +3099,16 @@ class WindowTest : public QObject
         QTest::keyClick(root,Qt::Key_Escape);
         QTRY_VERIFY(!find("confirmationSurface"));
         QCOMPARE(w.pending(),6);
-        click("saveGroup");
+        click("saveAllReady");
         click("cancelConfirmation");
         QCOMPARE(w.pending(),6);
-        click("saveGroup");
+        click("saveAllReady");
         click("acceptConfirmation");
         QTRY_COMPARE(w.pending(),3);
         QCOMPARE(w.review(true).size(),4);
-        QCOMPARE(sections(), (QStringList{"needs","needs","needs","saved","saved"}));
+        QCOMPARE(sections(), (QStringList{"needs","needs","needs"}));
+        click("tabHistory");
+        QTRY_COMPARE(sections(), (QStringList{"saved","saved"}));
         QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(savedId)),
                                           Q_ARG(QVariant, QVariant(false))));
         QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "saved");
@@ -3506,6 +3519,7 @@ class WindowTest : public QObject
         QCOMPARE(find("conflictMine")->property("text").toString(),
                  "This suggestion says: The garden opens to the public at nine every morning.");
         QVERIFY(!find("saveGroup"));
+        QTest::qWait(100); // let the layout settle after opening Activity
         click("conflictReplace");
         QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
@@ -3526,9 +3540,101 @@ class WindowTest : public QObject
         QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "needs");
         QTRY_VERIFY(find("conflictBoth"));
         QCOMPARE(find("conflictReplace")->property("text").toString(), "Keep this one");
+        QTest::qWait(100);
         click("conflictBoth");
         QTRY_COMPARE(w.pending(), 1);
         QCOMPARE(find("toastMessage")->property("text").toString(), "Saved both suggestions.");
+    }
+    void reviewQueueByKeyboard()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        QStringList ids;
+        for (QString text : {"The compost bin sits behind the shed.", "The rain barrel fills from the greenhouse roof.",
+                             "The herb garden beside the kitchen door grows basil, thyme, rosemary and mint."}) {
+            auto p = f.store->propose(addRequest(text, "project/garden"), Actor::forAgent("claude", "garden"));
+            VERIFY_OK(p);
+            ids << p->id;
+        }
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto currentId = [&] { return root->property("current").toMap()["id"].toString(); };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        // One row per suggestion, each saying what kind of decision it needs.
+        QTRY_COMPARE(root->property("groups").toList().size(), 3);
+        auto tag = [&](const QString &id) {
+            QVariant out;
+            for (const auto &g : root->property("groups").toList())
+                if (g.toMap()["items"].toList().first().toMap()["id"].toString() == id)
+                    QMetaObject::invokeMethod(root, "decisionTag", Q_RETURN_ARG(QVariant, out),
+                                              Q_ARG(QVariant, g.toMap()["items"].toList().first()));
+            return out.toString();
+        };
+        QCOMPARE(tag(ids[2]), "Similar to a saved note");
+        QCOMPARE(tag(ids[0]), "");
+        QTRY_VERIFY(find("keysHint"));
+
+        // S saves the open suggestion and the next one opens; arrows move; D dismisses.
+        const QString first = currentId();
+        QVERIFY(ids.contains(first));
+        QTest::keyClick(root, Qt::Key_S);
+        QTRY_COMPARE(f.store->proposal(first)->status, ProposalStatus::Accepted);
+        QTRY_VERIFY(!currentId().isEmpty() && currentId() != first);
+        QCOMPARE(root->property("groups").toList().size(), 2);
+        const QString second = currentId();
+        QTest::keyClick(root, Qt::Key_Down);
+        QTRY_VERIFY(currentId() != second);
+        QTest::keyClick(root, Qt::Key_Up);
+        QTRY_COMPARE(currentId(), second);
+        // A similar note needs a choice on its card, so S does nothing there.
+        if (second == ids[2]) {
+            QVERIFY(!find("keysHint")->property("text").toString().contains("S save"));
+            QTest::keyClick(root, Qt::Key_Down);
+            QTRY_VERIFY(currentId() != ids[2]);
+        }
+        const QString plainOne = currentId();
+        QTest::keyClick(root, Qt::Key_D);
+        QTRY_COMPARE(f.store->proposal(plainOne)->status, ProposalStatus::Rejected);
+        QTRY_COMPARE(currentId(), ids[2]);
+        QVERIFY(!find("keysHint")->property("text").toString().contains("S save"));
+        QTest::keyClick(root, Qt::Key_S);
+        QTest::qWait(150);
+        QCOMPARE(f.store->proposal(ids[2])->status, ProposalStatus::Pending);
+
+        // Typing in the search field doesn't trigger the keys.
+        auto search = root->findChild<QQuickItem *>("query");
+        if (search) {
+            search->forceActiveFocus();
+            QTest::keyClick(root, Qt::Key_D);
+            QTest::qWait(150);
+            QCOMPARE(f.store->proposal(ids[2])->status, ProposalStatus::Pending);
+        }
+
+        // History holds what was saved.
+        auto tab = find("tabHistory");
+        QVERIFY(tab);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, tab->mapToScene(tab->boundingRect().center()).toPoint());
+        QTRY_COMPARE(root->property("activityTab").toInt(), 1);
+        QTRY_VERIFY(!root->property("groups").toList().isEmpty());
+        for (const auto &g : root->property("groups").toList())
+            QCOMPARE(g.toMap()["section"].toString(), "saved");
+        QVERIFY(!find("keysHint"));
     }
     void similarCard()
     {
