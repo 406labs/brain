@@ -121,6 +121,28 @@ Result<QList<Conflict>> conflicts(Database &db, const Proposal &p)
     return found;
 }
 
+Result<QList<SimilarNote>> similarNotes(Database &db, const Proposal &p)
+{
+    QList<SimilarNote> found;
+    Store store(db);
+    for (const auto &flag : p.flags) {
+        const QString id = flags::similarId(flag);
+        if (id.isEmpty())
+            continue;
+        auto m = store.get(id);
+        if (!m) {
+            if (m.outcome().isNotFound())
+                continue;
+            return m.outcome();
+        }
+        // The flag was set when the agent proposed; the note may have gone or been sealed since.
+        if (m->status != MemoryStatus::Active || m->sensitivity == Sensitivity::Sealed)
+            continue;
+        found.append({m->id, m->title, m->body, m->rev});
+    }
+    return found;
+}
+
 Result<QStringList> resolveConflict(Database &db, const QString &proposalId, const QString &otherId,
                                     const QString &choice, int otherRev)
 {
@@ -145,9 +167,19 @@ Result<QStringList> resolveConflict(Database &db, const QString &proposalId, con
     const auto still = std::find_if(found->cbegin(), found->cend(), [&](const Conflict &c) {
         return c.otherId == otherId && (c.otherPending || c.otherRev == otherRev);
     });
-    if (still == found->cend())
-        return Outcome::conflict("These notes changed. Refresh Activity before deciding.");
-    const bool otherPending = still->otherPending;
+    bool otherPending = false;
+    if (still != found->cend()) {
+        otherPending = still->otherPending;
+    } else {
+        auto similar = similarNotes(db, *proposal);
+        if (!similar)
+            return similar.outcome();
+        const bool holds = std::any_of(similar->cbegin(), similar->cend(), [&](const SimilarNote &s) {
+            return s.id == otherId && s.rev == otherRev;
+        });
+        if (!holds)
+            return Outcome::conflict("These notes changed. Refresh Activity before deciding.");
+    }
 
     auto accepted = store.accept(proposalId, Actor::user());
     if (!accepted)

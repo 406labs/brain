@@ -3528,6 +3528,59 @@ class WindowTest : public QObject
         QTRY_COMPARE(w.pending(), 1);
         QCOMPARE(find("toastMessage")->property("text").toString(), "Saved both suggestions.");
     }
+    void similarCard()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        auto request = addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.", "project/garden");
+        request.fields.title = "Herbs by the kitchen";
+        auto q = f.store->propose(request, Actor::forAgent("claude", "garden"));
+        VERIFY_OK(q);
+        QVERIFY(!q->flags.isEmpty());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto click=[&](QString name){
+            QTRY_VERIFY(find(name));
+            auto item=find(name);
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        // The suggestion shows the saved note it resembles, with the choice beside it.
+        QTRY_VERIFY(find("similarCard"));
+        QCOMPARE(find("similarTheirs")->property("text").toString(),
+                 "Saved note says: The herb garden beside the kitchen door grows basil, thyme and rosemary.");
+        QVERIFY(find("similarReplace") && find("similarBoth") && find("similarDismiss"));
+        click("similarReplace");
+        QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
+        QTRY_VERIFY(find("toastMessage"));
+        QCOMPARE(find("toastMessage")->property("text").toString(), "Saved. The old note moved to Archive.");
+
+        // Discard new drops the suggestion and leaves the saved note alone.
+        auto again = addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary, mint and sage.", "project/garden");
+        auto r = f.store->propose(again, Actor::forAgent("claude", "garden"));
+        VERIFY_OK(r);
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        click("similarDismiss");
+        QTRY_COMPARE(f.store->proposal(r->id)->status, ProposalStatus::Rejected);
+        QCOMPARE(f.store->get(*f.store->proposal(q->id)->resultMemoryId)->status, MemoryStatus::Active);
+    }
     void modelVerification()
     {
         TestEnv tmp;

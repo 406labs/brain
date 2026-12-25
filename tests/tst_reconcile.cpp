@@ -2,6 +2,7 @@
 #include <brain/documents.h>
 #include <brain/learning.h>
 #include <brain/reconcile.h>
+#include <brain/proposalflags.h>
 #include <brain/review.h>
 using namespace brain;
 
@@ -255,6 +256,56 @@ class ReconcileTest : public QObject
         VERIFY_OK(c);
         VERIFY_OK(resolveConflict(f.db, c->id, b->id, "dismiss"));
         QCOMPARE(f.store->proposal(c->id)->status, ProposalStatus::Rejected);
+    }
+    void similarCardChoices()
+    {
+        TestStore f;
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        auto propose = [&](QString text) {
+            return f.store->propose(addRequest(text, "project/garden"), Actor::forAgent("codex", "s"));
+        };
+        auto p = propose("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.");
+        VERIFY_OK(p);
+        QVERIFY(p->flags.contains(flags::similarTo(old->id)));
+        auto similar = similarNotes(f.db, *p);
+        VERIFY_OK(similar);
+        QCOMPARE(similar->size(), 1);
+        QCOMPARE(similar->first().id, old->id);
+        QCOMPARE(similar->first().body, old->body);
+        QCOMPARE(similar->first().rev, 1);
+        // Discard new drops only the suggestion.
+        VERIFY_OK(resolveConflict(f.db, p->id, old->id, "dismiss"));
+        QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Rejected);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Active);
+        // Keep both saves the suggestion beside the old note.
+        auto both = propose("The herb garden beside the kitchen door grows basil, thyme, rosemary and sage.");
+        VERIFY_OK(both);
+        auto kept = resolveConflict(f.db, both->id, old->id, "both", 1);
+        VERIFY_OK(kept);
+        QCOMPARE(kept->size(), 1);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Active);
+        // A note the card no longer matches (edited since it loaded) changes nothing.
+        auto stale = propose("The herb garden beside the kitchen door grows basil, thyme, rosemary and dill.");
+        VERIFY_OK(stale);
+        QVERIFY(stale->flags.contains(flags::similarTo(old->id)));
+        MemoryFields retitle;
+        retitle.title = "Herb garden";
+        VERIFY_OK(f.store->update(old->id, 1, retitle, theUser()));
+        QVERIFY(resolveConflict(f.db, stale->id, old->id, "replace", 1).outcome().isConflict());
+        QCOMPARE(f.store->proposal(stale->id)->status, ProposalStatus::Pending);
+        // Replace old saves the suggestion and archives the note it resembles.
+        auto saved = resolveConflict(f.db, stale->id, old->id, "replace", 2);
+        VERIFY_OK(saved);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
+        QCOMPARE(f.store->get(saved->first())->status, MemoryStatus::Active);
+        // An unflagged note can't be archived through this path.
+        auto other = f.store->create(draft("The compost bin sits behind the shed.", "project/garden"), theUser());
+        VERIFY_OK(other);
+        auto unrelated = propose("The rain barrel collects water from the greenhouse roof.");
+        VERIFY_OK(unrelated);
+        QVERIFY(resolveConflict(f.db, unrelated->id, other->id, "replace", 1).outcome().isConflict());
+        QCOMPARE(f.store->get(other->id)->status, MemoryStatus::Active);
     }
     void staleConflictCardChangesNothing()
     {

@@ -218,6 +218,19 @@ class BatchesTest : public QObject
         QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Active);
         QCOMPARE(f.store->get(*f.store->proposal(p->id)->resultMemoryId)->status, MemoryStatus::Archived);
     }
+    void undoBringsBackANoteReplacedOnASimilarCard()
+    {
+        TestStore f;
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        auto p = propose(f, addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.", "project/garden"));
+        VERIFY_OK(p);
+        VERIFY_OK(resolveConflict(f.db, p->id, old->id, "replace", 1));
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
+        VERIFY_OK(undoBatch(f.db, "session:codex/s1"));
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Active);
+        QCOMPARE(f.store->get(*f.store->proposal(p->id)->resultMemoryId)->status, MemoryStatus::Archived);
+    }
     void restoreKeepsOneActiveVersion()
     {
         TestStore f;
