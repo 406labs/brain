@@ -4,6 +4,7 @@
 #include <brain/reconcile.h>
 #include <brain/proposalflags.h>
 #include <brain/review.h>
+#include <brain/worddiff.h>
 using namespace brain;
 
 class ReconcileTest : public QObject
@@ -306,6 +307,63 @@ class ReconcileTest : public QObject
         VERIFY_OK(unrelated);
         QVERIFY(resolveConflict(f.db, unrelated->id, other->id, "replace", 1).outcome().isConflict());
         QCOMPARE(f.store->get(other->id)->status, MemoryStatus::Active);
+    }
+    void wordDiffMarksWordsOnlyOneNoteHas()
+    {
+        auto changed = [](const QList<DiffPiece> &pieces) {
+            QStringList out;
+            for (const auto &p : pieces)
+                if (p.changed)
+                    out << p.text.trimmed();
+            return out;
+        };
+        // Case and surrounding punctuation don't count as a difference.
+        auto d = wordDiff("The herb garden grows basil, Thyme and mint.", "the herb garden grows basil, thyme and sage");
+        QVERIFY(d.compared);
+        QCOMPARE(changed(d.mine), QStringList{"mint."});
+        QCOMPARE(changed(d.theirs), QStringList{"sage"});
+        QString rebuilt;
+        for (const auto &p : d.mine)
+            rebuilt += p.text;
+        QCOMPARE(rebuilt, "The herb garden grows basil, Thyme and mint.");
+        QVERIFY(wordDiff("Same words here.", "same words HERE").mine.size() == 3);
+        QVERIFY(changed(wordDiff("Same words here.", "same words HERE").mine).isEmpty());
+
+        // A long note keeps only the changed passage with its context; the rest becomes one gap each.
+        QStringList words;
+        for (int i = 0; i < 100; ++i)
+            words << QString("w%1").arg(i);
+        QString a = words.join(' '), b = a;
+        b.replace("w50", "changed");
+        auto longDiff = wordDiff(a, b);
+        auto shortened = aroundChanges(longDiff.mine, 2);
+        // gap, w48, w49, w50, w51, w52, w53, gap: w51 also marks where the other note's word goes.
+        QCOMPARE(shortened.size(), 8);
+        QVERIFY(shortened.first().gap && shortened.last().gap);
+        QCOMPARE(changed(shortened), QStringList{"w50"});
+        // A note with nothing of its own opens where the other note's extra words go.
+        QString longer = a;
+        longer.replace("w50", "w50 inserted");
+        auto inserted = wordDiff(longer, a);
+        auto plainSide = aroundChanges(inserted.theirs, 2);
+        QVERIFY(plainSide.first().gap && plainSide.last().gap);
+        QString around;
+        for (const auto &p : plainSide)
+            around += p.text;
+        QVERIFY(around.contains("w50 w51"));
+        QVERIFY(!around.contains("w10 "));
+        // With nothing changed, the opening words stay.
+        auto none = aroundChanges(wordDiff(a, a).mine, 2);
+        QCOMPARE(none.size(), 9);
+        QCOMPARE(none.first().text.trimmed(), "w0");
+        QVERIFY(none.last().gap);
+        // Notes too long to compare are shown unmarked.
+        QStringList many;
+        for (int i = 0; i < 1100; ++i)
+            many << QString("x%1").arg(i);
+        auto huge = wordDiff(many.join(' '), many.join(' ') + " extra");
+        QVERIFY(!huge.compared);
+        QVERIFY(changed(huge.theirs).isEmpty());
     }
     void staleConflictCardChangesNothing()
     {
