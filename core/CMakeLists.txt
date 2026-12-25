@@ -61,6 +61,8 @@ add_library(brain-core STATIC
     src/version.cpp
     include/brain/notifications.h
     src/notifications.cpp
+    include/brain/notechecks.h
+    src/notechecks.cpp
 )
 
 target_include_directories(brain-core

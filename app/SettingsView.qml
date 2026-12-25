@@ -22,6 +22,7 @@ Item {
     property int tab: 5
     property var notify: brain.notifications()
     property var stats: ({})
+    property bool noteChecks: brain.noteChecks()
     property var budget: brain.recallBudget()
     property int statsDays: 30
     function refreshStats() {
@@ -878,6 +879,20 @@ Item {
                     }
                 }
                 Line {}
+                SettingRow {
+                    name: "Check saved notes"
+                    description: "Finds notes that contradict or repeat each other, or went out of date, and asks you in Activity. Sends related Normal notes from any agent in small batches to Claude, or to Codex when Claude learning is off. Each chat’s own agent also rereads the notes that chat was shown. Runs only while learning is on and follows its limits."
+                    Toggle {
+                        objectName: "noteChecks"
+                        Accessible.name: "Check saved notes"
+                        value: view.noteChecks
+                        onRequested: on => {
+                            brain.setNoteChecks(on)
+                            view.noteChecks = brain.noteChecks()
+                        }
+                    }
+                }
+                Line {}
                 CopyText {
                     Layout.topMargin: 20
                     visible: !view.host.brainPaused
@@ -893,13 +908,15 @@ Item {
                 readonly property var sessions: totals.session || ({})
                 readonly property var lookups: totals.explicit || ({})
                 readonly property var library: view.stats.library || ({})
+                readonly property var tokens: view.stats.tokens || ({})
+                readonly property real learned: Object.values(tokens.learning || {}).reduce((sum, p) => sum + p.tokens, 0)
                 readonly property var timeline: view.stats.timeline || []
                 readonly property int busiest: Math.max(1, ...timeline.map(d => d.prompts))
-                readonly property bool empty: !(prompts.events || sessions.events || lookups.events)
+                readonly property bool empty: !(prompts.events || sessions.events || lookups.events || learned)
                 id: statsPanel
                 SettingRow {
                     name: "Keep recall statistics"
-                    description: "Count which memories Brain gives each agent and when. Only memory IDs, agent names and dates are kept, never your prompts. Turning this off deletes the counts."
+                    description: "Count which memories Brain gives each agent and when. Only memory IDs, agent names, sizes and dates are kept, never your prompts. Turning this off deletes the counts."
                     Layout.topMargin: 4
                     Toggle {
                         objectName: "keepRecallStats"
@@ -934,7 +951,9 @@ Item {
                                     ["Memories added to prompts", statsPanel.prompts.hits],
                                     ["Sessions started", statsPanel.sessions.events],
                                     ["Memories added at session start", statsPanel.sessions.hits],
-                                    ["Direct lookups", statsPanel.lookups.events]]
+                                    ["Direct lookups", statsPanel.lookups.events],
+                                    ["Tokens added to chats (estimate)", statsPanel.tokens.added?.total],
+                                    ["Tokens used by learning", statsPanel.learned]]
                             RowLayout {
                                 required property var modelData
                                 Layout.preferredWidth: 1
@@ -946,6 +965,13 @@ Item {
                                 }
                             }
                         }
+                    }
+                    CopyText {
+                        objectName: "tokenNote"
+                        Layout.topMargin: 14
+                        font.pixelSize: 13
+                        text: (statsPanel.tokens.since ? "Added tokens are counted since " + Qt.formatDate(new Date(statsPanel.tokens.since + "T12:00:00"), "MMM d") + ". " : "Added tokens are counted from now on. ") +
+                              "Agents also reread them from cache on each later request in the same chat, which isn’t counted here."
                     }
                     CopyText {
                         Layout.topMargin: 22
@@ -1007,7 +1033,7 @@ Item {
                 }
                 Repeater {
                     model: [["top_prompt", "Recalled for prompts", "Memories that matched what you asked. These show recall finding relevant notes."],
-                            ["top_session", "Added at session start", "Preferences load at the start of every session in every folder, so they are counted once per session."],
+                            ["top_session", "Added at session start", "Rules about how to work load once when a session starts."],
                             ["top_explicit", "Looked up directly", "Memories an agent or you fetched with search or get."]]
                     ColumnLayout {
                         id: ranking

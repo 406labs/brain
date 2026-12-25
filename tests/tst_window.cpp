@@ -1,6 +1,7 @@
 #include "testsupport.h"
 #include "window.h"
 #include <brain/batches.h>
+#include <brain/notechecks.h>
 #include <brain/proposalflags.h>
 #include <QRegularExpression>
 #include <QCryptographicHash>
@@ -2744,6 +2745,13 @@ class WindowTest : public QObject
         click("keepRecallStats");
         QTRY_VERIFY(RecallStats::enabled(f.db));
         QVERIFY(item("statsEmpty")->isVisible());
+        // Learning costs tokens even in a week without recall.
+        auto run = f.db.prepare("INSERT INTO learning_runs(started,resets,before_pct,charge,state,provider,tokens) "
+                                "VALUES(?1,0,-1,0,'Checked saved notes','claude',1200)");
+        QVERIFY(run.bind(1, QDateTime::currentSecsSinceEpoch()).run());
+        click("statsDays30");
+        QTRY_VERIFY(!item("statsEmpty")->isVisible());
+        QVERIFY(item("tokenNote")->isVisible());
     }
     void settingsNavigation()
     {
@@ -3554,6 +3562,87 @@ class WindowTest : public QObject
         click("conflictBoth");
         QTRY_COMPARE(w.pending(), 1);
         QCOMPARE(find("toastMessage")->property("text").toString(), "Saved both suggestions.");
+    }
+    void noteCheckCard()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto green = f.store->create(draft("Merge the orchard pull request when checks are green.", "prefs"), theUser());
+        auto asked = f.store->create(draft("Merge the orchard pull request only after the owner says so.", "project/orchard"), theUser());
+        VERIFY_OK(green);
+        VERIFY_OK(asked);
+        NoteChecks checks(f.db);
+        auto flag = [&](const QString &verdict) {
+            for (int read = 0; read < 2; ++read) {
+                auto pairs = checks.waiting(16);
+                VERIFY_OK(pairs);
+                QCOMPARE(pairs->size(), 1);
+                const auto &p = pairs->first();
+                VERIFY_OK(checks.record(*pairs, {{"checked", 1}, {"findings", QJsonArray{QJsonObject{{"pair", 1}, {"verdict", verdict},
+                    {"stale", "none"}, {"quote_a", p.a.body}, {"quote_b", p.b.body}, {"reason", "One merges when green, the other waits for the owner."}}}}},
+                    "claude", QDateTime::currentSecsSinceEpoch()));
+            }
+        };
+        flag("conflict");
+        QCOMPARE(w.pending(), 1);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find = [root](const QString &name) {
+            auto item = visualItem(root, name);
+            return item && item->isVisible() ? item : nullptr;
+        };
+        auto click = [&](QString name) {
+            QTRY_VERIFY(find(name));
+            QSignalSpy frames(root, &QQuickWindow::frameSwapped);
+            root->update();
+            QTRY_VERIFY(frames.count() > 0);
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, find(name)->mapToScene(find(name)->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "needs");
+        QTRY_VERIFY(find("noteCheckCard"));
+        QCOMPARE(find("noteCheckReason")->property("text").toString(), "One merges when green, the other waits for the owner.");
+        QVERIFY(find("noteCheckSide0") && find("noteCheckSide1") && !find("reviewList") && !find("noteCheckChat"));
+        // The suggestion keys act on proposals. They must not reach a pair of saved notes.
+        QVERIFY(!root->property("queueKeys").toBool());
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!shots.isEmpty()) {
+            QTest::qWait(150);
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheck.png")));
+        }
+        click("noteCheckBoth");
+        QTRY_COMPARE(w.pending(), 0);
+        QTRY_VERIFY(!find("noteCheckCard"));
+        QCOMPARE(f.store->get(green->id)->status, MemoryStatus::Active);
+        QCOMPARE(f.store->get(asked->id)->status, MemoryStatus::Active);
+
+        // An edit makes the pair new again. Keeping one side archives the other.
+        MemoryPatch patch;
+        patch.body = "Merge the orchard pull request when checks are green, without asking.";
+        VERIFY_OK(f.store->update(green->id, 1, patch, theUser()));
+        flag("conflict");
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(find("noteCheckKeep0"));
+        const auto kept = checks.open()->first().note.id, gone = checks.open()->first().other->id;
+        click("noteCheckKeep0");
+        QTRY_COMPARE(f.store->get(gone)->status, MemoryStatus::Archived);
+        QCOMPARE(f.store->get(kept)->status, MemoryStatus::Active);
+
+        // A chat can contradict a single note.
+        VERIFY_OK(checks.recordChat(*f.store->get(kept), "we stopped merging that way", "The merge rule changed.", "codex",
+                                    QDateTime::currentSecsSinceEpoch()));
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(find("noteCheckChat"));
+        QVERIFY(find("noteCheckChat")->property("text").toString().contains("we stopped merging that way"));
+        QVERIFY(!find("noteCheckSide1"));
+        click("noteCheckEdit0");
+        QTRY_VERIFY(root->property("editing").toBool());
+        QCOMPARE(root->property("current").toMap()["id"].toString(), kept);
     }
     void reviewQueueByKeyboard()
     {

@@ -22,12 +22,14 @@
 #include <QRegularExpression>
 #include <QThread>
 #include <QTimer>
+#include <QTimeZone>
 #include <atomic>
 #include <brain/imports.h>
 #include <brain/reconcile.h>
 #include <brain/review.h>
 #include <brain/batches.h>
 #include <brain/learning.h>
+#include <brain/notechecks.h>
 #include <brain/notifications.h>
 #include <brain/recallbudget.h>
 #include <brain/recallstats.h>
@@ -549,7 +551,24 @@ class Window : public QObject
     Q_INVOKABLE int pending()
     {
         auto p = store.proposals();
-        return p ? p->size() : 0;
+        auto found = NoteChecks(db).open();
+        return (p ? p->size() : 0) + (found ? found->size() : 0);
+    }
+    // A note check's decision: "keep" or the id of the note to archive.
+    Q_INVOKABLE bool settleCheck(QString id, QString choice, int noteRev, int otherRev)
+    {
+        auto done = NoteChecks(db).settle(id.section('/', 1).toLongLong(), choice, noteRev, otherRev);
+        if (!done)
+            fail(done.message());
+        return bool(done);
+    }
+    Q_INVOKABLE bool noteChecks() { return NoteChecks::enabled(db); }
+    Q_INVOKABLE bool setNoteChecks(bool on)
+    {
+        auto result = NoteChecks(db).setEnabled(on);
+        if (!result)
+            fail(result.message());
+        return bool(result);
     }
     Q_INVOKABLE QVariantMap notifications()
     {
@@ -670,6 +689,36 @@ class Window : public QObject
             p->deleteLater();
         });
         p->start(QCoreApplication::applicationDirPath() + "/brain-cli", {"learning", operation, "--agent",agent,"--json"});
+    }
+    // Saved notes that disagree, as rows for Activity's queue.
+    QVariantList noteFindings()
+    {
+        QVariantList list;
+        auto found = NoteChecks(db).open();
+        if (!ok(found))
+            return list;
+        for (const auto &f : *found) {
+            const auto side = [&](const Memory &m, const QString &quote) {
+                return QVariantMap{{"id", m.id}, {"rev", m.rev}, {"title", m.title}, {"body", m.body}, {"area", m.area},
+                                   {"date", m.updatedAt}, {"quote", quote}, {"stale", m.id == f.staleId}};
+            };
+            QVariantList sides{side(f.note, f.other ? f.quote : QString())};
+            if (f.other)
+                sides << side(*f.other, f.otherQuote);
+            const auto area = f.note.area.startsWith("project/") || !f.other ? f.note.area : f.other->area;
+            auto project = area.startsWith("project/") ? area.section('/', 1, 1) : QString("General");
+            project[0] = project.at(0).toUpper();
+            const auto title = f.other && f.other->title != f.note.title ? f.note.title + "  ↔  " + f.other->title : f.note.title;
+            const auto id = "check/" + QString::number(f.id);
+            list << QVariantMap{{"id", id}, {"groupKey", id}, {"title", title}, {"groupTitle", title}, {"body", f.reason},
+                                {"project", project}, {"area", area}, {"kind", toText(f.note.kind)}, {"sensitivity", "normal"},
+                                {"action", "check"}, {"source_agent", f.agent},
+                                {"created_at", formatTime(QDateTime::fromSecsSinceEpoch(f.at, QTimeZone::UTC))},
+                                {"needsReview", QStringList{"note-check"}},
+                                {"check", QVariantMap{{"verdict", f.verdict}, {"reason", f.reason}, {"sides", sides},
+                                                      {"chat", f.other ? QString() : f.quote}}}};
+        }
+        return list;
     }
     // Read the full batch in source order so a decided heading still labels its remaining children.
     QVariantList review(bool saved)
@@ -920,7 +969,8 @@ class Window : public QObject
         ++queryId;
         QVariantList rows;
         if (inbox) {
-            return review(status == "saved");
+            auto items = review(status == "saved");
+            return status == "saved" ? items : noteFindings() + items;
         }
         MemoryFilter f;
         auto parsed = parseMemoryStatus(status);

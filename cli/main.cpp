@@ -18,6 +18,7 @@
 #include <brain/batches.h>
 #include <brain/exporter.h>
 #include <brain/imports.h>
+#include <brain/notechecks.h>
 #include <brain/notifications.h>
 #include <brain/privacy.h>
 #include <brain/recallbudget.h>
@@ -48,6 +49,7 @@ const QMap<QString, QString> usage{
               "[--area A] [--agent NAME] — accept takes [--reviewed] [--on-behalf WHY] | reject ID... [--reason R] | "
               "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
+    {"checks", "[status|on|off]"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
     {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
     {"backup", ""},
@@ -513,6 +515,7 @@ QJsonValue run(QString cmd, Args &a)
             const auto saved = learning.status(now)["saved"].toInt();
             check(learning.process(extractorFor(*spec), now));
             announceSuggestions(db);
+            check(learning.checkNotes(extractorFor(*spec, LearningWork::Check), now));
             if (learning.enabled())
                 (void)maintainLibrary(db);
             if (learning.status(now)["saved"].toInt() > saved)
@@ -588,7 +591,7 @@ QJsonValue run(QString cmd, Args &a)
             require(a.has("dry-run") || !a.opt("preview").trimmed().isEmpty());
             const auto batch = a.one();
             const auto owner = take(importProvider(db, batch));
-            return take(refineImport(db, batch, extractorFor(*providerFor(owner), true), a.opt("preview")));
+            return take(refineImport(db, batch, extractorFor(*providerFor(owner), LearningWork::Import), a.opt("preview")));
         }
         if (!a.words.isEmpty()) {
             a.allow();
@@ -634,6 +637,16 @@ QJsonValue run(QString cmd, Args &a)
         require(op.isEmpty());
         take(stats.ingest());
         return take(stats.report(a.number("limit", 10), a.number("days", 30)));
+    }
+    if (cmd == "checks") {
+        a.allow();
+        NoteChecks checks(db);
+        const auto op = a.words.isEmpty() ? QString("status") : a.one();
+        if (op == "on" || op == "off")
+            check(checks.setEnabled(op == "on"));
+        else
+            require(op == "status");
+        return take(checks.status());
     }
     if (cmd == "backup" || cmd == "reindex" || cmd == "doctor") {
         a.allow();
@@ -711,6 +724,18 @@ int main(int argc, char **argv)
             return hook(a.one(), a.opt("agent"));
         }
         auto result = run(cmd, a);
+        QString text;
+        QTextStream shown(&text);
+        if (a.json)
+            shown << (result.isArray() ? QJsonDocument(result.toArray()) : QJsonDocument(result.toObject()))
+                         .toJson(QJsonDocument::Compact)
+                  << '\n';
+        else if (result.isArray()) {
+            for (auto item : result.toArray())
+                shown << line(item.toObject()) << '\n';
+        } else
+            shown << line(result.toObject()) << '\n';
+        shown.flush();
         if (cmd == "search" || cmd == "get") {
             QStringList hits;
             if (cmd == "get")
@@ -726,7 +751,8 @@ int main(int argc, char **argv)
             if (!hits.isEmpty() && db.open(paths.databasePath(), {Database::Mode::ReadOnly, 50}) &&
                 RecallStats::enabled(db))
                 RecallStats::enqueue(paths, {QDateTime::currentSecsSinceEpoch(),
-                                             providerFor(agent) ? agent : QString("cli"), RecallTrigger::Explicit, hits});
+                                             providerFor(agent) ? agent : QString("cli"), RecallTrigger::Explicit, hits,
+                                             text.toUtf8().size()});
         }
         if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && (args.value(0) == "accept" || args.value(0) == "undo"))) {
             Database db;
@@ -736,15 +762,7 @@ int main(int argc, char **argv)
                     err << "Saved. Indexing deferred. " << indexed.message() << '\n';
             }
         }
-        if (a.json)
-            out << (result.isArray() ? QJsonDocument(result.toArray()) : QJsonDocument(result.toObject()))
-                       .toJson(QJsonDocument::Compact)
-                << '\n';
-        else if (result.isArray()) {
-            for (auto item : result.toArray())
-                out << line(item.toObject()) << '\n';
-        } else
-            out << line(result.toObject()) << '\n';
+        out << text;
         return 0;
     } catch (const Usage &) {
         if (cmd == "hook")

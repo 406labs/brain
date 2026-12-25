@@ -1,4 +1,5 @@
 #pragma once
+#include <QHash>
 #include <QJsonObject>
 #include <brain/result.h>
 #include <brain/search.h>
@@ -9,6 +10,7 @@ Result<QJsonObject> configureHooks(QString agent, bool install, bool dry, bool l
                                    const std::function<Outcome()> &finish = {});
 QJsonObject hookStatus();
 bool canDeliver(Database &db, const QString &cwd, const QList<SearchResult> &results,
-                const QString &automaticAgent, bool includePrivate = false);
+                const QString &automaticAgent, bool includePrivate = false,
+                const QHash<QString, QString> &warnings = {});
 int hook(QString op, QString agent);
 } // namespace brain

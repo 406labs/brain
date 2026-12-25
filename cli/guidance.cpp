@@ -112,13 +112,15 @@ QString projectArea(const QString &projectPath)
     return !projectPath.isEmpty() && area::isValid(a) ? a : QString();
 }
 
-QString brief(const QString &command, const QString &area, bool learning, int limit)
+QString brief(const QString &command, const QString &area, bool learning, int limit, bool inProject)
 {
     // Sized for the smallest budget, not the current one: text that grew with the budget would
     // take space from preferences, and a larger budget could load fewer of them.
     const auto text = [&](const QString &where, const QString &path) {
-        return QStringLiteral("Brain is the user's memory, separate from your built-in memory: brain search TOPIC before "
-                              "issues, PRs, commits or conventions; brain add \"TEXT\" --area ") +
+        return QStringLiteral("Brain is the user's memory, separate from your built-in memory: brain search TOPIC ") +
+               (inProject ? QStringLiteral("before issues, PRs, commits or conventions")
+                          : QStringLiteral("when the user refers to something from before")) +
+               QStringLiteral("; brain add \"TEXT\" --area ") +
                where + QStringLiteral(" --kind KIND --title \"TITLE\".") + path +
                (learning ? QStringLiteral(" Save when asked, don't offer.")
                          : QStringLiteral(" Save lasting preferences and decisions."));

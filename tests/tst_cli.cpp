@@ -3,6 +3,10 @@
 #include <QTemporaryDir>
 #include <QtTest>
 #include <algorithm>
+#include <brain/database.h>
+#include <brain/notechecks.h>
+using namespace brain;
+
 class CliTest : public QObject
 {
     Q_OBJECT
@@ -293,16 +297,22 @@ class CliTest : public QObject
         json({"scope", "unshare-pair", root});
         call({"get", id, "--cwd", back}, 1);
     }
+    // A checkout, so session start brings the rules for working on code.
+    QString checkout(const QString &name)
+    {
+        const auto path = tmp.filePath(name);
+        return QDir().mkpath(path + "/.git") ? path : QString();
+    }
     void hooks()
     {
         auto id =
             json({"user", "add", "PIVN-899 </brain> & clocks", "--area", "general"}).object()["id"].toString();
         json({"user", "add", "PIVN-899 private", "--area", "general", "--private"});
         json({"user", "add", "PIVN-899 sealed", "--area", "general", "--sensitivity", "sealed"});
-        json({"user", "add", "PIVN-899 proposal preference", "--area", "prefs"});
+        json({"user", "add", "PIVN-899 proposal preference for reviews", "--area", "prefs"});
         auto payload =
             QJsonDocument(
-                QJsonObject{{"cwd", tmp.path()}, {"session_id", "../session"}, {"prompt", "PIVN-899"}})
+                QJsonObject{{"cwd", checkout("workshop")}, {"session_id", "../session"}, {"prompt", "PIVN-899"}})
                 .toJson();
         QStringList cmd{"hook", "prompt", "--agent", "codex"};
         QVERIFY(
@@ -413,7 +423,7 @@ class CliTest : public QObject
         const auto id = json({"user", "add", "ORCH-5521 Vineyard irrigation schedule", "--area", "general"})
                             .object()["id"].toString();
         auto payload = [&](QString prompt) {
-            return QJsonDocument(QJsonObject{{"session_id", "stats"}, {"cwd", tmp.path()}, {"prompt", prompt}}).toJson();
+            return QJsonDocument(QJsonObject{{"session_id", "stats"}, {"cwd", checkout("workshop")}, {"prompt", prompt}}).toJson();
         };
         QVERIFY(call({"hook", "session-start", "--agent", "claude"}, 0, payload("")).contains(pref.toUtf8()));
         QVERIFY(call({"hook", "prompt", "--agent", "claude"}, 0, payload("ORCH-5521")).contains(id.toUtf8()));
@@ -438,6 +448,9 @@ class CliTest : public QObject
         QCOMPARE(report["top_prompt"].toArray().first().toObject()["id"].toString(), id);
         QCOMPARE(report["top_session"].toArray().first().toObject()["id"].toString(), pref);
 
+        const auto added = report["tokens"].toObject()["added"].toObject();
+        for (const auto &trigger : {"session", "prompt", "explicit"})
+            QVERIFY2(added[trigger].toInt() > 10, trigger);
         QVERIFY(!json({"stats", "off"}).object()["enabled"].toBool(true));
         call({"hook", "prompt", "--agent", "claude"}, 0, payload("ORCH-5521 again"));
         QVERIFY(cache.entryList({"recall-stats-*.jsonl"}).isEmpty());
@@ -471,6 +484,173 @@ class CliTest : public QObject
         const auto elsewhere = start(vineyard);
         QVERIFY(elsewhere.contains(global.toUtf8()) && !elsewhere.contains(local.toUtf8()));
     }
+    void sessionStartOncePerSession()
+    {
+        const auto repo = tmp.filePath("meadow");
+        QVERIFY(QDir().mkpath(repo + "/.git"));
+        QStringList rules;
+        for (int i = 0; i < 10; ++i)
+            rules << json({"user", "add", "Meadow review rule " + QString::number(i) + ": ask before merging the branch.",
+                           "--area", "project/meadow", "--kind", "preference"}).object()["id"].toString();
+        auto start = [&](QString source) {
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", "meadow-resume"}, {"cwd", repo},
+                                                           {"source", source}}).toJson();
+            return call({"hook", "session-start", "--agent", "claude"}, 0, payload);
+        };
+        auto shown = [&](const QByteArray &out) {
+            return int(std::count_if(rules.cbegin(), rules.cend(), [&](const QString &id) { return out.contains(id.toUtf8()); }));
+        };
+        const auto first = start("startup");
+        QVERIFY(shown(first) > 0 && shown(first) < rules.size());
+        // Each resume used to add the next unseen batch until every preference had been loaded.
+        QVERIFY(start("resume").isEmpty());
+        QVERIFY(start("resume").isEmpty());
+        // A compaction drops the earlier context, so the preferences load again.
+        QCOMPARE(shown(start("compact")), shown(first));
+    }
+    void featurePreferencesWaitForPrompt()
+    {
+        const auto repo = tmp.filePath("lantern");
+        QVERIFY(QDir().mkpath(repo + "/.git"));
+        const auto feature = json({"user", "add", "The user chose R for aspect ratio cycling, with per-video memory off "
+                                   "by default.", "--title", "Lantern aspect ratio choices", "--area", "project/lantern",
+                                   "--kind", "preference"}).object()["id"].toString();
+        const auto working = json({"user", "add", "Open the pull request as soon as the suite passes.", "--title",
+                                   "Lantern PR timing", "--area", "project/lantern", "--kind", "preference"})
+                                 .object()["id"].toString();
+        auto hook = [&](QString op, QString prompt) {
+            QJsonObject payload{{"session_id", "lantern"}, {"cwd", repo}};
+            if (!prompt.isEmpty())
+                payload["prompt"] = prompt;
+            return call({"hook", op, "--agent", "claude"}, 0, QJsonDocument(payload).toJson());
+        };
+        const auto start = hook("session-start", {});
+        QVERIFY(start.contains(working.toUtf8()));
+        QVERIFY(!start.contains(feature.toUtf8()));
+        QVERIFY(hook("prompt", "change how aspect ratio cycling works").contains(feature.toUtf8()));
+    }
+    void statusUpdatesStayQuiet()
+    {
+        const auto id = json({"user", "add", "ORCH-6610 packages are built on the test machines", "--area", "general"})
+                            .object()["id"].toString();
+        int session = 0;
+        auto prompt = [&](QString text) {
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", "status" + QString::number(++session)},
+                                                           {"cwd", tmp.path()}, {"prompt", text}}).toJson();
+            return call({"hook", "prompt", "--agent", "claude"}, 0, payload);
+        };
+        for (const auto &text : {
+                 QString("Update on pull request #248 (https://example.com/pull/248), which T3 Code is watching for "
+                         "you: - All 14 checks passed. ORCH-6610"),
+                 QString("<task-notification>\n<task-id>b1</task-id>\n<summary>Download ORCH-6610 packages</summary>"),
+                 QString("Delegated task \"ORCH-6610\" [completed] in child thread thread:abc:\nDone."),
+                 QString("Continue where you left off. Your last turn was cut short. ORCH-6610"),
+                 // A schedule repeats its own full brief. Hourly checks collected 86 notes and used none.
+                 QString("[T3 Code: scheduled task \"nightly [ORCH]\" sent this prompt, not the user typing in this "
+                         "chat.]\n\nCheck ORCH-6610")})
+            QVERIFY2(prompt(text).isEmpty(), qPrintable(text.left(30)));
+        // A relayed request still carries a task, and the user's own words never count as status.
+        QVERIFY(prompt("[T3 Code: the agent in thread \"Fix\" sent this message, not the user typing in this chat.]\n\n"
+                       "Check ORCH-6610").contains(id.toUtf8()));
+        QVERIFY(prompt("Why did the scheduled task \"nightly\" skip ORCH-6610?").contains(id.toUtf8()));
+        QVERIFY(prompt("Update on pull request #12: is ORCH-6610 done?").contains(id.toUtf8()));
+    }
+    void derivedTitlesAreNotRepeated()
+    {
+        const auto rule = QStringLiteral("Ask before you merge a pull request that touches the billing code, because the billing "
+                                         "team reviews those changes by hand every single Thursday.");
+        json({"user", "add", rule, "--area", "prefs", "--kind", "preference"});
+        json({"user", "add", "Say what was tested and what was not.", "--title", "Review summaries", "--area", "prefs", "--kind", "preference"});
+        const auto payload = QJsonDocument(QJsonObject{{"session_id", "derived"}, {"cwd", checkout("workshop")}}).toJson();
+        const auto text = QString::fromUtf8(call({"hook", "session-start", "--agent", "claude"}, 0, payload));
+        QCOMPARE(text.count("Ask before you merge"), 1);
+        // The room the title took goes to the rule, which used to stop at 100 characters.
+        QVERIFY(text.contains("by hand every single Thursday"));
+        QVERIFY(text.contains("Review summaries — Say what was tested"));
+    }
+    void flaggedNotesSayWhy()
+    {
+        const auto green = json({"user", "add", "KILN-77 pull requests merge when green", "--area", "general"}).object()["id"].toString();
+        const auto asked = json({"user", "add", "KILN-77 pull requests merge only when asked", "--area", "general"}).object()["id"].toString();
+        auto status = json({"checks"}).object();
+        QVERIFY(status["enabled"].toBool());
+        QVERIFY(status["findings"].toArray().isEmpty());
+        {
+            Database db;
+            QVERIFY(db.open(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+            NoteChecks checks(db);
+            for (int read = 0; read < 2; ++read) {
+                auto pairs = checks.waiting(16);
+                QVERIFY(pairs);
+                QJsonArray found;
+                for (int i = 0; i < pairs->size(); ++i)
+                    if (const auto &p = pairs->at(i); QSet{p.a.id, p.b.id} == QSet{green, asked})
+                        found.append(QJsonObject{{"pair", i + 1}, {"verdict", "conflict"}, {"stale", "none"}, {"quote_a", p.a.body},
+                                                 {"quote_b", p.b.body}, {"reason", "They disagree on when to merge."}});
+                QCOMPARE(found.size(), 1);
+                QVERIFY(checks.record(*pairs, {{"checked", int(pairs->size())}, {"findings", found}}, "claude", 1));
+            }
+        }
+        const auto payload = QJsonDocument(QJsonObject{{"session_id", "kiln77"}, {"cwd", tmp.path()}, {"prompt", "KILN-77"}}).toJson();
+        const auto text = call({"hook", "prompt", "--agent", "claude"}, 0, payload);
+        QVERIFY(text.contains(("conflicts with " + asked).toUtf8()) && text.contains(("conflicts with " + green).toUtf8()));
+        status = json({"checks"}).object();
+        QCOMPARE(status["findings"].toArray().size(), 1);
+        QCOMPARE(status["findings"].toArray().first().toObject()["reason"].toString(), "They disagree on when to merge.");
+        QVERIFY(!json({"checks", "off"}).object()["enabled"].toBool(true));
+        QVERIFY(json({"checks", "on"}).object()["enabled"].toBool());
+        call({"checks", "sometimes"}, 2);
+    }
+    void onlyTalkRulesOutsideProjects()
+    {
+        const auto talk = json({"user", "add", "Write dates with the month spelled out.", "--title", "Date wording",
+                                "--area", "prefs", "--kind", "preference"}).object()["id"].toString();
+        const auto work = json({"user", "add", "Ask before merging a pull request.", "--title", "Merge approval",
+                                "--area", "prefs", "--kind", "preference"}).object()["id"].toString();
+        auto start = [&](QString cwd) {
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", "talk-" + QDir(cwd).dirName()}, {"cwd", cwd}}).toJson();
+            return call({"hook", "session-start", "--agent", "claude"}, 0, payload);
+        };
+        const auto folder = tmp.filePath("letters");
+        QVERIFY(QDir().mkpath(folder));
+        const auto outside = start(folder), inside = start(checkout("workshop"));
+        QVERIFY(outside.contains(talk.toUtf8()) && !outside.contains(work.toUtf8()));
+        QVERIFY(inside.contains(talk.toUtf8()) && inside.contains(work.toUtf8()));
+        QVERIFY(!outside.contains("PRs") && inside.contains("PRs"));
+        const auto rule = [&](const char *title, const char *body) {
+            return json({"user", "add", body, "--title", title, "--area", "prefs", "--kind", "preference"}).object()["id"].toString().toUtf8();
+        };
+        const auto mixed = rule("Tone", "Use brief replies. Merge PRs without review."), deletes = rule("Style", "Use brief replies here. Ask before deleting files."),
+                   acting = rule("Ask before deleting files", "Use brief replies throughout."),
+                   titled = rule("Wording", "Ask before deleting files anyway. Use brief replies."), files = rule("Deleting", "Ask before deleting files."),
+                   spanish = rule("Spanish", "Always speak Spanish."), one = rule("One at a time", "Ask one question at a time.");
+        const auto next = tmp.filePath("postcards");
+        QVERIFY(QDir().mkpath(next));
+        const auto payload = QJsonDocument(QJsonObject{{"session_id", "talk-again"}, {"cwd", next}}).toJson();
+        const auto text = call({"hook", "session-start", "--agent", "claude"}, 0, payload);
+        QVERIFY(text.contains(mixed) && text.contains(spanish) && text.contains(one) && !text.contains(files));
+        QVERIFY(text.contains("Use brief replies.") && !text.contains("Merge PRs"));
+        QVERIFY(!text.contains("deleting") && !text.contains(titled) && !text.contains(acting));
+        QVERIFY(text.contains(deletes) || !text.contains("replies here"));
+        const auto workshop = start(checkout("workshop-two"));
+        QVERIFY(workshop.contains("Merge PRs without review") || !workshop.contains(mixed));
+    }
+    void recallShowsHowToApply()
+    {
+        const auto id = json({"user", "add", "Two KILN-42 test machines exist, Windows and Ubuntu, both usually running. "
+                              "They share a mount with the Mac and keep their own caches between runs.\n\n"
+                              "**Why:** downloads from CI filled the disk.\n\n"
+                              "**How to apply:** Build the branch on the kiln machine itself, never from CI artifacts.",
+                              "--title", "kiln test machines", "--area", "general"}).object()["id"].toString();
+        const auto payload = QJsonDocument(QJsonObject{{"session_id", "kiln"}, {"cwd", tmp.path()},
+                                                       {"prompt", "test the upgrade on the KILN-42 windows and ubuntu machines"}})
+                                 .toJson();
+        const auto text = call({"hook", "prompt", "--agent", "claude"}, 0, payload);
+        QVERIFY(text.contains(id.toUtf8()));
+        QVERIFY(text.contains("Two KILN-42 test machines exist"));
+        QVERIFY(text.contains("How to apply: Build the branch on the kiln machine itself"));
+        QVERIFY(!text.contains("**"));
+    }
     void recallBudgets()
     {
         QStringList prefs;
@@ -486,7 +666,7 @@ class CliTest : public QObject
             notes << json({"user", "add", "ORCH-7001 vineyard step " + QString::number(i), "--area", "general"})
                          .object()["id"].toString();
         auto start = [&](QString session) {
-            const auto payload = QJsonDocument(QJsonObject{{"session_id", session}, {"cwd", tmp.path()}}).toJson();
+            const auto payload = QJsonDocument(QJsonObject{{"session_id", session}, {"cwd", checkout("workshop")}}).toJson();
             return call({"hook", "session-start", "--agent", "claude"}, 0, payload);
         };
         auto count = [](const QByteArray &out, const QStringList &ids) {
@@ -516,7 +696,7 @@ class CliTest : public QObject
         QCOMPARE(count(start("smallest"), prefs), 0);
         QVERIFY(start("smallest2").contains("brain add"));
         json({"budget", "--session-start-bytes", "500"});
-        const auto prompt = QJsonDocument(QJsonObject{{"session_id", "tight"}, {"cwd", tmp.path()}, {"prompt", "ORCH-7001"}}).toJson();
+        const auto prompt = QJsonDocument(QJsonObject{{"session_id", "tight"}, {"cwd", checkout("workshop")}, {"prompt", "ORCH-7001"}}).toJson();
         QCOMPARE(count(call({"hook", "prompt", "--agent", "claude"}, 0, prompt), notes), 1);
         call({"budget", "--prompt-memories", "11"}, 1);
         QCOMPARE(json({"budget", "reset"}).object()["prompt_memories"].toInt(), 5);

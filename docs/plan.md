@@ -136,6 +136,7 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
 
 - **SessionStart → `brain hook session-start`:**
   - ranked preferences (everything under `prefs`, plus `preference` notes in the project areas the folder can see), each with a short excerpt, up to a configurable budget (default 1,200 bytes), and a short note about background learning or manual search,
+  - outside a project, only preferences about how to talk to the user; rules about PRs, reviews, tests and similar work need a project folder,
   - when the session start comes from a compaction (Claude passes `source: "compact"`; Codex equivalent to be checked), it also resets the session's injection state.
 - **UserPromptSubmit → `brain hook prompt`:**
   1. keyword search runs first, from the database opened read-only,
@@ -144,6 +145,9 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
   4. at most 5 memories and 1,200 bytes per prompt, and 9,000 bytes per session until the next compaction. All four budgets are settings (`brain budget`, **Settings → Controls → Recall budget**) with bounded ranges,
   5. any error or timeout means the hook prints nothing and exits 0.
 - **Per-session state** (in the cache folder) is keyed by agent + session id + compaction generation + memory id + revision. An edited memory can be injected again, and everything can be injected again after compaction.
+- Scheduled tasks and automatic status updates get no recall on their prompts: an audit of 15 sessions found 86 notes added to three hourly checks and none used.
+- A note with an open finding (below) is marked "may be outdated" or "conflicts with ID" when recalled.
+- Hooks record the size of what they print, so `brain stats` can estimate the tokens Brain adds.
 - Prompts of 3 words or fewer, and slash commands, skip vector search but still get exact-identifier matching.
 
 **Codex setup (from the review):**
@@ -154,6 +158,17 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
 
 - **MVP:** the model runs `brain add` when something lasting comes up, or when the user says "save what's worth remembering" (a saved prompt for both agents). Everything lands in the inbox; you accept it in the window, individually or in bulk.
 - **After the MVP review:** consider auto-accepting agent writes in low-risk areas (for example `project/*` decisions). Automatic transcript capture (option 3) only if "I already told you" moments keep happening.
+
+**Note checks** (`NoteChecks`, table `note_checks`) find notes that contradict, repeat or outlive each other. The wording rules in `reconcile` cannot see a contradiction in different words, so the learner's model reads them:
+
+- *Chats:* extraction also receives the notes the session was shown and may report one as outdated, with a verbatim quote from the chat.
+- *Pairs:* each note is paired with its four nearest neighbours by embedding, if recall could show both together. A pair is read again only when a note's revision changes.
+- One flag gives `suspected`, a hint on the note's page. A second read that agrees gives `open`, a card in Activity; one that disagrees gives `doubtful`. A conflict and an outdated finding agree on the conflict; any other mix is a disagreement. A flag from a chat opens directly, because it comes with the user's words.
+- Findings never edit or archive a note. The user settles each one.
+- A reply without usable evidence leaves the pair `unread` with a doubling pause and smaller batches, so one bad pair cannot block the rest.
+- Eligibility is looked up again before sending, recording, showing and settling, because notes change while a model reads. The look before sending shares a write transaction with the run's reservation, so no other process can change a note in between.
+- Under a usage limit, a check runs only with no chat queued and a run to spare.
+- Only Normal notes without files or secrets are sent. Claude reads the pairs when its learning is on, otherwise Codex, whichever agent wrote them. The notes a chat was shown go to that chat's own provider.
 
 ## 10. Install and import
 

@@ -271,8 +271,8 @@ class LearningTest : public QObject
         QVERIFY(QDir().mkpath(folder + "/.git"));
         QVERIFY(QDir().mkpath(folder + "/src"));
         for (int i = 0; i < 35; ++i)
-            VERIFY_OK(f.store->create(draft("Generic guidance " + QString::number(i), "prefs"), theUser()));
-        auto fields = draft("Orchard editor defaults", "prefs");
+            VERIFY_OK(f.store->create(draft("Generic review guidance " + QString::number(i), "prefs"), theUser()));
+        auto fields = draft("Orchard code editor defaults", "prefs");
         fields.kind = Kind::Preference;
         VERIFY_OK(f.store->create(fields, theUser()));
         fields.body = "Claude formatting style";
@@ -283,10 +283,10 @@ class LearningTest : public QObject
         auto turn = payload();
         turn["cwd"] = folder + "/src";
         auto result = hook(f, "claude", "session-start", turn);
-        QVERIFY(result.contains("Orchard editor"));
-        QVERIFY(result.indexOf("Claude formatting") > result.indexOf("Orchard editor"));
+        QVERIFY(result.contains("Orchard code editor"));
+        QVERIFY(result.indexOf("Claude formatting") > result.indexOf("Orchard code editor"));
         QVERIFY(!result.contains("private details"));
-        QVERIFY(!hook(f, "claude", "session-start", turn).contains("Orchard editor"));
+        QVERIFY(!hook(f, "claude", "session-start", turn).contains("Orchard code editor"));
     }
     void followUpRecall()
     {
@@ -387,9 +387,9 @@ class LearningTest : public QObject
         QVERIFY(claudeResult(QJsonDocument(spoofed).toJson()).isEmpty());
         QVERIFY(claudeResult("[" + result + ",{\"type\":\"result\",\"is_error\":true}]").isEmpty());
         auto suggestions = QByteArray(result).replace("memories", "suggestions");
-        QVERIFY(claudeResult(suggestions, true)["memories"].isArray());
+        QVERIFY(claudeResult(suggestions, LearningWork::Import)["memories"].isArray());
         QVERIFY(claudeResult(suggestions).isEmpty());
-        QVERIFY(claudeResult(result, true).isEmpty());
+        QVERIFY(claudeResult(result, LearningWork::Import).isEmpty());
         QVERIFY(claudeResult(result.replace("structured_output", "result")).isEmpty());
     }
     void unknownProvider()
@@ -878,12 +878,12 @@ class LearningTest : public QObject
     void extractionPromptDoesNotInviteEmptyRuns()
     {
         // Short sessions still hold settled decisions; an "empty when unsure" rule made one extractor skip them.
-        const auto prompt = QString::fromUtf8(extractionPrompt(false));
+        const auto prompt = QString::fromUtf8(extractionPrompt(LearningWork::Chat));
         QVERIFY(prompt.startsWith("Extract up to six durable memories"));
         QVERIFY(!prompt.contains("empty list", Qt::CaseInsensitive));
         QVERIFY(prompt.contains("If unsupported, omit."));
         QVERIFY(prompt.contains("Skip secrets, guesses, task status"));
-        QVERIFY(QString::fromUtf8(extractionPrompt(true)).startsWith("You are editing a personal handbook."));
+        QVERIFY(QString::fromUtf8(extractionPrompt(LearningWork::Import)).startsWith("You are editing a personal handbook."));
     }
     void shortRepliesStayQuiet()
     {
@@ -1067,10 +1067,13 @@ class LearningTest : public QObject
             for (const auto &body : {first, second}) {
                 auto rule = draft(body, "prefs");
                 rule.kind = Kind::Preference;
+                // Session start shows only rules about how to work; the keyword makes these qualify.
+                rule.keywords = "deploy";
                 VERIFY_OK(g.store->create(rule, theUser()));
             }
             auto turn = payload();
-            turn["cwd"] = g.env.root();
+            turn["cwd"] = g.env.root() + "/site";
+            QVERIFY(QDir().mkpath(turn["cwd"].toString() + "/.git"));
             turn["session_id"] = "pair" + QString::number(++n);
             const auto start = QString::fromUtf8(hook(g, "codex", "session-start", turn));
             // The plain rule may hide behind its exception, which says everything it does.

@@ -288,6 +288,8 @@ ApplicationWindow {
     }
     function reviewLabels(m) {
         const reasons = m.needsReview || [];
+        if (m.check)
+            return [m.check.verdict === "duplicate" ? "Two notes say the same" : m.check.verdict === "outdated" ? "May be outdated" : "Two notes disagree"];
         return [reasons.includes("instruction-like") ? "Contains instructions" : "",
                 reasons.some(r => r.startsWith("conflict:")) ? "Contradicts another note" : "",
                 reasons.includes("changes-your-note") ? "Changes a note you wrote or confirmed" : ""].filter(Boolean);
@@ -460,6 +462,24 @@ ApplicationWindow {
             : "Saved. Both notes stay.";
         toast.open();
         refresh("", true);
+    }
+    function settleCheck(m, choice) {
+        const sides = m.check.sides;
+        if (brain.settleCheck(m.id, choice, sides[0].rev, sides[1]?.rev || 0)) {
+            toastText.text = choice !== "keep" ? "Moved to Archive. You can restore it there."
+                           : sides.length > 1 ? "Kept both notes. Brain won’t ask again unless one changes." : "Kept the note.";
+            toast.open();
+        }
+        refresh("", true);
+    }
+    function editNote(id) {
+        navigate(0);
+        refresh(id);
+        if (current.id !== id)
+            return;
+        detailOpen = true;
+        editing = true;
+        body.forceActiveFocus();
     }
     function undoSave(id) {
         if (brain.apply("undoSave", id, 1, {})) {
@@ -815,7 +835,7 @@ ApplicationWindow {
     readonly property bool typingFocus: !!activeFocusItem && (activeFocusItem instanceof TextInput ||
         (activeFocusItem instanceof TextEdit && !activeFocusItem.readOnly) || activeFocusItem instanceof ComboBox)
     readonly property bool queueKeys: page === 1 && reviewMode === 1 && activityTab === 0 && !editing && !dialog.visible &&
-                                      !typingFocus && session.items.length === 1 && !savedView
+                                      !typingFocus && session.items.length === 1 && !savedView && !session.items[0].check
     // S is for what needs no closer look: "Needs you" items and comparison cards get a deliberate click.
     readonly property bool canQuickSave: queueKeys && session.section === "ready" && !(session.items[0]?.similar || []).length
     // A held key must not decide several suggestions, so decisions don't repeat.
@@ -1858,7 +1878,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap
                                 text: savedView ? (session.project || "") + "  ·  " + receipt(session)
-                                      : (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
+                                      : (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : session.items[0]?.check ? " compared your saved notes" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
                             }
                             Btn {
                                 visible: !!session.items[0]?.import_batch_id && (savedView || session.imported)
@@ -1879,6 +1899,7 @@ ApplicationWindow {
                             text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need."
                                 : savedView ? (session.acceptedBy === "agent" && session.items[0]?.decidedReason ? caption(session.items[0].decidedReason) + ". " : "") +
                                               (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.")
+                                : session.items[0]?.check ? "Agents keep using " + (session.items[0].check.sides.length > 1 ? "both notes" : "this note") + " until you decide."
                                 : session.section === "needs" ? "This needs your own decision before agents can use it."
                                 : session.imported ? "Agents can’t use these until you save them."
                                 : ""
@@ -1940,9 +1961,126 @@ ApplicationWindow {
                             }
                         }
                         Rule {}
+                        Flickable {
+                            id: checkCard
+                            readonly property var m: session.items[0] || ({})
+                            readonly property var check: m.check || ({})
+                            objectName: "noteCheckCard"
+                            visible: !!m.check
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            contentHeight: checkBody.implicitHeight
+                            ScrollBar.vertical: ScrollBar {}
+                            ColumnLayout {
+                                id: checkBody
+                                width: checkCard.width - 12
+                                spacing: 12
+                                Txt {
+                                    objectName: "noteCheckReason"
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 9
+                                    wrapMode: Text.Wrap
+                                    font.weight: Font.DemiBold
+                                    color: win.warningInk
+                                    text: checkCard.check.reason || ""
+                                }
+                                Txt {
+                                    objectName: "noteCheckChat"
+                                    visible: !!checkCard.check.chat
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    text: "From a chat with " + caption(checkCard.m.source_agent) + ": “" + (checkCard.check.chat || "") + "”"
+                                }
+                                GridLayout {
+                                    Layout.fillWidth: true
+                                    columns: width >= 620 ? 2 : 1
+                                    columnSpacing: 12
+                                    rowSpacing: 12
+                                    Repeater {
+                                        model: checkCard.check.sides || []
+                                        Rectangle {
+                                            id: checked
+                                            required property var modelData
+                                            required property int index
+                                            readonly property var other: (checkCard.check.sides || [])[1 - index]
+                                            objectName: "noteCheckSide" + index
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            Layout.preferredWidth: 1
+                                            implicitHeight: checkedText.implicitHeight + 28
+                                            radius: 10
+                                            color: win.subtle
+                                            border.color: edge
+                                            ColumnLayout {
+                                                id: checkedText
+                                                anchors { fill: parent; margins: 14 }
+                                                spacing: 6
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    Hint {
+                                                        Layout.fillWidth: true
+                                                        text: [checked.modelData.stale ? (checkCard.check.verdict === "duplicate" ? "Adds nothing" : "Probably outdated") : "",
+                                                               reach(checked.modelData.area),
+                                                               Qt.formatDateTime(new Date(checked.modelData.date), "MMM d")].filter(Boolean).join("  ·  ")
+                                                    }
+                                                    Btn {
+                                                        objectName: "noteCheckEdit" + checked.index
+                                                        quiet: true
+                                                        text: "Edit"
+                                                        onClicked: editNote(checked.modelData.id)
+                                                    }
+                                                }
+                                                Txt {
+                                                    // Derived titles repeat the body's opening words.
+                                                    visible: !checked.modelData.body.startsWith(text.replace(/…$/, ""))
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    text: checked.modelData.title
+                                                    font.pixelSize: 15
+                                                    font.weight: Font.DemiBold
+                                                }
+                                                // The passage in question first: a long note can bury it.
+                                                Txt {
+                                                    visible: !!checked.modelData.quote && checked.modelData.body.length > 300
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    text: "“" + checked.modelData.quote + "”"
+                                                }
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
+                                                    wrapMode: Text.Wrap
+                                                    maximumLineCount: 14
+                                                    elide: Text.ElideRight
+                                                    color: muted
+                                                    font.pixelSize: 14
+                                                    text: checked.modelData.body
+                                                }
+                                                Item { Layout.fillHeight: true }
+                                                Btn {
+                                                    objectName: "noteCheckKeep" + checked.index
+                                                    Layout.topMargin: 6
+                                                    text: checked.other ? "Keep only this" : "Archive note"
+                                                    onClicked: settleCheck(checkCard.m, checked.other ? checked.other.id : checked.modelData.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Btn {
+                                    objectName: "noteCheckBoth"
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.bottomMargin: 12
+                                    text: (checkCard.check.sides || []).length > 1 ? "Both are right" : "Still right"
+                                    onClicked: settleCheck(checkCard.m, "keep")
+                                }
+                            }
+                        }
                         ListView {
                             id: reviewList
                             objectName: "reviewList"
+                            visible: !checkCard.visible
                             clip: true
                             Layout.fillWidth: true
                             Layout.fillHeight: true
@@ -2345,9 +2483,10 @@ ApplicationWindow {
                                     if (h.expired) lines.push("Expired. Excluded from automatic recall.")
                                     if (h.aging) lines.push("This version or status may be out of date.")
                                     if (h.project) lines.push("This project ID looks temporary. Recall may miss this note in your usual folder.")
-                                    if (h.kind === "conflict") lines.push("Another note may contradict this one.")
-                                    if (h.kind === "duplicate") lines.push("Another note has matching text.")
-                                    if (h.kind === "overlap") lines.push("Another note has similar wording.")
+                                    if (h.check) lines.push(h.check)
+                                    else if (h.kind === "conflict") lines.push("Another note may contradict this one.")
+                                    else if (h.kind === "duplicate") lines.push("Another note has matching text.")
+                                    else if (h.kind === "overlap") lines.push("Another note has similar wording.")
                                     return lines.join(" ")
                                 }
                             }
