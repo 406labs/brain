@@ -3561,11 +3561,19 @@ class WindowTest : public QObject
             QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
         };
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
-        // The suggestion shows the saved note it resembles, with the choice beside it.
+        // The suggestion and the saved note it resembles sit side by side, each labelled, with the
+        // choice under both. Save and Dismiss would repeat Keep both and Discard new, so they hide.
         QTRY_VERIFY(find("similarCard"));
+        QCOMPARE(find("similarMine")->property("text").toString(),
+                 "The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.");
         QCOMPARE(find("similarTheirs")->property("text").toString(),
-                 "Saved note says: The herb garden beside the kitchen door grows basil, thyme and rosemary.");
+                 "The herb garden beside the kitchen door grows basil, thyme and rosemary.");
+        auto mine = find("similarMinePanel"), theirs = find("similarTheirsPanel");
+        QVERIFY(mine && theirs);
+        QVERIFY(mine->mapToScene({0, 0}).x() < theirs->mapToScene({0, 0}).x());
+        QVERIFY(!find("dismiss-" + q->id) && !find("preview-" + q->id));
         QVERIFY(find("similarReplace") && find("similarBoth") && find("similarDismiss"));
+        QCOMPARE(find("similarReplace")->property("text").toString(), "Replace saved note");
         click("similarReplace");
         QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
