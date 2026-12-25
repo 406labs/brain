@@ -3,8 +3,6 @@ add_library(brain-core STATIC
     src/documents.cpp
     include/brain/maplinks.h
     src/maplinks.cpp
-    include/brain/worddiff.h
-    src/worddiff.cpp
     include/brain/area.h
     include/brain/backup.h
     include/brain/clock.h

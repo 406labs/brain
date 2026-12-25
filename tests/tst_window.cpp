@@ -3566,25 +3566,12 @@ class WindowTest : public QObject
         // The suggestion and the saved note it resembles sit side by side, each labelled, with the
         // choice under both. Save and Dismiss would repeat Keep both and Discard new, so they hide.
         QTRY_VERIFY(find("similarCard"));
-        auto plain = [&](QString name) {
-            QString out;
-            auto item = find(name);
-            QMetaObject::invokeMethod(item, "getText", Q_RETURN_ARG(QString, out), Q_ARG(int, 0),
-                                      Q_ARG(int, item->property("length").toInt()));
-            return out;
-        };
-        QCOMPARE(plain("similarMine"), "The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.");
-        QCOMPARE(plain("similarTheirs"), "The herb garden beside the kitchen door grows basil, thyme and rosemary.");
-        // Only the differing words are marked, and short notes need no expanding.
-        const auto marked = w.compareNotes("Basil and mint.", "Basil and sage.", "#111111", "#222222");
-        QCOMPARE(marked["mineFull"].toString(), "Basil and <span style=\"color:#111111; font-weight:600\">mint.</span>");
-        QCOMPARE(marked["theirsFull"].toString(), "Basil and <span style=\"color:#222222; font-weight:600\">sage.</span>");
-        QVERIFY(!marked["long"].toBool());
-        QVERIFY(find("similarMine")->property("text").toString().contains("mint.</span>"));
-        // "rosemary" only moved, so neither side marks it.
-        QVERIFY(!find("similarMine")->property("text").toString().contains("rosemary</span>"));
-        QVERIFY(!find("similarTheirs")->property("text").toString().contains("</span>"));
-        QVERIFY(!find("similarExpand"));
+        // Both notes show as plain text; short ones need no expanding.
+        QCOMPARE(find("similarMine")->property("text").toString(), "The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.");
+        QCOMPARE(find("similarTheirs")->property("text").toString(), "The herb garden beside the kitchen door grows basil, thyme and rosemary.");
+        QCOMPARE(find("similarMine")->property("textFormat").toInt(), int(Qt::PlainText));
+        QTRY_VERIFY(!find("similarMine")->property("truncated").toBool());
+        QTRY_VERIFY(!find("similarExpand"));
         auto mine = find("similarMinePanel"), theirs = find("similarTheirsPanel");
         QVERIFY(mine && theirs);
         QVERIFY(mine->mapToScene({0, 0}).x() < theirs->mapToScene({0, 0}).x());
@@ -3615,7 +3602,7 @@ class WindowTest : public QObject
         QTRY_COMPARE(f.store->proposal(r->id)->status, ProposalStatus::Rejected);
         QCOMPARE(f.store->get(*f.store->proposal(q->id)->resultMemoryId)->status, MemoryStatus::Active);
 
-        // Long notes open cut to the passage that differs, and expand together.
+        // Long notes open at their first lines, and expand together.
         QStringList beds;
         // No numbers: numbered sentences read as one claim with competing values.
         for (int i = 0; i < 40; ++i)
@@ -3630,15 +3617,15 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
         QTRY_VERIFY(find("similarExpand"));
         QCOMPARE(find("similarExpand")->property("text").toString(), "Show full notes");
-        const QString cut = plain("similarMine");
-        QVERIFY(cut.contains("The shed key hangs by the door."));
-        QVERIFY(cut.startsWith("… ") && cut.trimmed().endsWith("…"));
-        QVERIFY(!cut.contains("The ab bed") && !cut.contains("The bn bed"));
-        QVERIFY(plain("similarTheirs").contains("The av bed grows greens."));
+        auto mineBody = find("similarMine"), theirsBody = find("similarTheirs");
+        QVERIFY(mineBody->property("truncated").toBool() && theirsBody->property("truncated").toBool());
+        QTRY_COMPARE(mineBody->property("lineCount").toInt(), 8);
+        const auto shortHeight = mineBody->height();
         click("similarExpand");
-        QTRY_COMPARE(plain("similarMine"), changedText);
-        QCOMPARE(plain("similarTheirs"), longText);
-        QCOMPARE(find("similarExpand")->property("text").toString(), "Show changes only");
+        QTRY_VERIFY(!mineBody->property("truncated").toBool());
+        QVERIFY(!theirsBody->property("truncated").toBool());
+        QVERIFY(mineBody->height() > shortHeight);
+        QCOMPARE(find("similarExpand")->property("text").toString(), "Show less");
     }
     void modelVerification()
     {

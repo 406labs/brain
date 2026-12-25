@@ -26,7 +26,6 @@
 #include <brain/imports.h>
 #include <brain/reconcile.h>
 #include <brain/review.h>
-#include <brain/worddiff.h>
 #include <brain/batches.h>
 #include <brain/learning.h>
 #include <brain/notifications.h>
@@ -523,36 +522,6 @@ class Window : public QObject
         if (!ok(scan))
             return {};
         return scan->pairs.toVariantList();
-    }
-    // A similar card's two panels as rich text, the words only one note has in that note's colour.
-    // "short" versions keep just the changed passages; "long" says whether they leave anything out.
-    Q_INVOKABLE QVariantMap compareNotes(QString mine, QString theirs, QString mineColor, QString theirsColor)
-    {
-        const auto diff = wordDiff(mine, theirs);
-        const auto html = [](const QList<DiffPiece> &pieces, const QString &color) {
-            QString out;
-            for (const auto &p : pieces) {
-                QString text = p.text.toHtmlEscaped().replace('\n', "<br>");
-                if (p.changed)
-                    text = QStringLiteral("<span style=\"color:%1; font-weight:600\">%2</span>").arg(color, text);
-                out += text;
-            }
-            return out;
-        };
-        // Short notes read whole; past this many words a note is cut to its changes.
-        constexpr int kContext = 8, kLongWords = 60;
-        const bool longNotes = diff.mine.size() > kLongWords || diff.theirs.size() > kLongWords;
-        const auto mineShort = longNotes ? aroundChanges(diff.mine, kContext) : diff.mine;
-        const auto theirsShort = longNotes ? aroundChanges(diff.theirs, kContext) : diff.theirs;
-        const auto gap = [](const DiffPiece &p) { return p.gap; };
-        const bool shortened = std::any_of(mineShort.cbegin(), mineShort.cend(), gap) ||
-                               std::any_of(theirsShort.cbegin(), theirsShort.cend(), gap);
-        return {{"mineFull", html(diff.mine, mineColor)},
-                {"theirsFull", html(diff.theirs, theirsColor)},
-                {"mineShort", html(mineShort, mineColor)},
-                {"theirsShort", html(theirsShort, theirsColor)},
-                {"long", shortened},
-                {"compared", diff.compared}};
     }
     // A conflict card's decision: "replace", "both" or "dismiss". -1 on failure, else notes saved.
     Q_INVOKABLE int resolveConflict(QString proposalId, QString otherId, QString choice, int otherRev)
