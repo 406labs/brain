@@ -1415,6 +1415,25 @@ class WindowTest : public QObject
         for (const auto &corner : {QPoint(2, 2), QPoint(idle.width() - 3, 2), QPoint(2, idle.height() - 3)})
             QCOMPARE(idle.pixelColor(corner).alpha(), 0);
         capture(pip, "floatingIdle");
+        // Faint until pointed at, and faint again once the pointer leaves, even after
+        // a press, which also counts as pointing at it.
+        const auto closeMap = pip->findChild<QQuickItem *>("closeFloatingMap");
+        QVERIFY(closeMap && !closeMap->isVisible());
+        QTRY_COMPARE(pip->opacity(), .62);
+        const QPointF inside(120, 120);
+        QEnterEvent enter(inside, inside, pip->mapToGlobal(inside));
+        QCoreApplication::sendEvent(pip, &enter);
+        QTRY_COMPARE(pip->opacity(), 1.0);
+        QVERIFY(closeMap->isVisible());
+        QTest::mousePress(pip, Qt::LeftButton, Qt::NoModifier, inside.toPoint());
+        QTest::qWait(400);
+        QTest::mouseRelease(pip, Qt::LeftButton, Qt::NoModifier, inside.toPoint());
+        QCOMPARE(pip->opacity(), 1.0);
+        QEvent leave(QEvent::Leave);
+        QCoreApplication::sendEvent(pip, &leave);
+        QTRY_COMPARE(pip->opacity(), .62);
+        QVERIFY(!closeMap->isVisible());
+        QTRY_VERIFY(!pill->isVisible());
         emit w.recalled("claude", {note->id});
         QCOMPARE(pip->findChild<QQuickItem *>("floatingStatus")->property("text").toString(), "Claude recalled 1 memory");
         QTRY_COMPARE(pip->opacity(), 1.0);

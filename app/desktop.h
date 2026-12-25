@@ -7,6 +7,9 @@
 #include <QStringList>
 
 class QWindow;
+#ifdef __OBJC__
+@class NSView;
+#endif
 
 namespace desktop {
 
@@ -64,6 +67,10 @@ inline QPoint keepReachable(const QRect &window, const QList<QRect> &screens, in
 QWindow *floatAboveApps(QWindow *window);
 // The panel's NSWindowCollectionBehavior flags.
 unsigned long floatingPanelBehavior();
+#ifdef __OBJC__
+// The panel's content view. It tells window when the pointer enters or leaves.
+NSView *floatingPanelView(QWindow *window);
+#endif
 // Brain shows no Dock icon while the floating map is its only window.
 void showInDock(bool shown);
 // Calls reopen when Brain is opened again while it runs: from Finder, Spotlight or the Dock.

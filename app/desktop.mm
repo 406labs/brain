@@ -1,13 +1,46 @@
 #include "desktop.h"
+#include <QEnterEvent>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QWindow>
 #import <AppKit/AppKit.h>
 
 // Match Qt's top-left origin for pointer coordinates in the embedded view.
+// Qt drops enter and leave while another app is active, which is nearly always
+// for a panel that never activates Brain, so this view reports them itself.
 @interface BrainPanelView : NSView
+- (instancetype)initWithFrame:(NSRect)frame window:(QWindow *)window;
 @end
-@implementation BrainPanelView
+@implementation BrainPanelView {
+    QPointer<QWindow> _window;
+}
+- (instancetype)initWithFrame:(NSRect)frame window:(QWindow *)window
+{
+    if ((self = [super initWithFrame:frame])) {
+        _window = window;
+        const auto options = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:options owner:self userInfo:nil]];
+    }
+    return self;
+}
 - (BOOL)isFlipped { return YES; }
+- (void)mouseEntered:(NSEvent *)event
+{
+    if (!_window)
+        return;
+    const auto point = [self convertPoint:event.locationInWindow fromView:nil];
+    const QPointF local(point.x, point.y);
+    QEnterEvent enter(local, local, _window->mapToGlobal(local));
+    QCoreApplication::sendEvent(_window, &enter);
+}
+- (void)mouseExited:(NSEvent *)event
+{
+    Q_UNUSED(event);
+    if (!_window)
+        return;
+    QEvent leave(QEvent::Leave);
+    QCoreApplication::sendEvent(_window, &leave);
+}
 @end
 
 @interface BrainReopenHandler : NSObject
@@ -52,6 +85,11 @@ unsigned long floatingPanelBehavior()
     return NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorIgnoresCycle;
 }
 
+NSView *floatingPanelView(QWindow *window)
+{
+    return [[BrainPanelView alloc] initWithFrame:NSMakeRect(0, 0, window->width(), window->height()) window:window];
+}
+
 QWindow *floatAboveApps(QWindow *window)
 {
     if (!window || !native())
@@ -68,7 +106,7 @@ QWindow *floatAboveApps(QWindow *window)
     panel.becomesKeyOnlyIfNeeded = YES;
     panel.title = window->title().toNSString();
     panel.releasedWhenClosed = NO;
-    panel.contentView = [[BrainPanelView alloc] initWithFrame:panel.contentView.bounds];
+    panel.contentView = floatingPanelView(window);
     panel.hidesOnDeactivate = NO;
     panel.level = NSFloatingWindowLevel;
     panel.collectionBehavior = floatingPanelBehavior();
