@@ -12,6 +12,7 @@
 #include <brain/embedder.h>
 #include <brain/paths.h>
 #include <brain/learning.h>
+#include <brain/notechecks.h>
 #include <brain/reconcile.h>
 #include <brain/scopes.h>
 
@@ -456,6 +457,7 @@ Result<QByteArray> maintenanceKey(Database &db, const Clock &clock)
         "UNION ALL SELECT 'p',id,content_hash FROM proposals WHERE status='pending' "
         "UNION ALL SELECT DISTINCT 'd',memory_id,0 FROM documents "
         "UNION ALL SELECT 's',key,value FROM settings WHERE key='model' OR key LIKE 'compared/%' "
+        "UNION ALL SELECT 'n',id,state FROM note_checks WHERE state NOT IN ('settled','unread') "
         "UNION ALL SELECT 'e',memory_id,content_hash FROM embeddings WHERE "
         "model_id=(SELECT value||'-q8-v1' FROM settings WHERE key='model') ORDER BY 1,2");
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -639,6 +641,28 @@ Result<Reconciliation> reconcile(Database &db, const QString &focus, const Memor
                                             {"right", right},
                                             {"extra", extra}});
         }
+    }
+    if (focus.isEmpty()) {
+        // What the learning model said about saved notes outranks a guess from their wording.
+        auto findings = NoteChecks(db).open(true);
+        if (!findings)
+            return findings.outcome();
+        for (const auto &f : *findings)
+            for (const auto *side : {&f.note, f.other ? &*f.other : nullptr}) {
+                if (!side)
+                    continue;
+                auto hint = report.hints.value(side->id).toObject();
+                if (hint.contains("check") && !f.confirmed)
+                    continue;
+                hint["kind"] = f.verdict;
+                hint["check"] = f.reason;
+                hint.remove("pair");
+                if (f.other)
+                    hint["other"] = side == &f.note ? f.other->id : f.note.id;
+                else
+                    hint.remove("other");
+                report.hints[side->id] = hint;
+            }
     }
     report.counts = {{"active", active},
                      {"expired", expired},

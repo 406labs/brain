@@ -70,6 +70,9 @@ private slots:
                                  "--area project/player", "--kind", "--title", "commits", "Save when asked, don't offer"})
             QVERIFY2(learning.contains(part), part);
         QVERIFY(!learning.contains("`brain` is"));
+        const auto outside = guidance::brief("brain", {}, true, 1200, false);
+        QVERIFY(outside.contains("brain search") && outside.contains("brain add"));
+        QVERIFY(!outside.contains("PRs") && !outside.contains("commits") && !outside.contains("issues"));
         const auto manual = guidance::brief("brain", {}, false, 1200);
         QVERIFY(manual.contains("--area AREA") && manual.contains("Save lasting preferences and decisions"));
         QVERIFY(!manual.contains("don't offer"));
@@ -86,6 +89,8 @@ private slots:
                     QVERIFY(smallest.contains("brain search") && smallest.contains("brain add") && smallest.contains("--kind"));
                     QVERIFY(smallest.contains(learns ? "don't offer" : "Save lasting preferences"));
                     QVERIFY(smallest.toUtf8().size() + 10 <= least);
+                    QCOMPARE(guidance::brief(command, {}, learns, most, false), guidance::brief(command, {}, learns, least, false));
+                    QVERIFY(guidance::brief(command, {}, learns, least, false).contains("brain add"));
                     const auto cue = guidance::cueText(guidance::classify("remember it in the brain"), command, area);
                     QVERIFY(cue.contains(" add ") && cue.contains(" supersede ") && cue.contains("inbox"));
                     QVERIFY(cue.toUtf8().size() + 10 <= RecallBudget::Prompt.minimum);

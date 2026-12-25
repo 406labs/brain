@@ -625,8 +625,36 @@ QString snippet(const QString &body, const QList<KeywordTerm> &terms, const QLis
     return out;
 }
 
+static QString matchingSnippet(const QString &body, const QList<KeywordTerm> &terms,
+                               const QList<IdentifierTerm> &identifiers, int maxChars);
+
 QString recallSnippet(const QString &body, const QList<KeywordTerm> &terms,
                       const QList<IdentifierTerm> &identifiers, int maxChars)
+{
+    const auto found = matchingSnippet(body, terms, identifiers, maxChars);
+    // A note's best match is often its description ("Two test VMs exist"). Its "How to apply"
+    // line is what the agent should do, so it comes along when the match left it out.
+    static const QRegularExpression marker(R"(\*{0,2}How to apply:\*{0,2}\s*)",
+                                           QRegularExpression::CaseInsensitiveOption);
+    const auto at = marker.match(body);
+    if (!at.hasMatch())
+        return found;
+    static const QRegularExpression boundary(R"((?<=[.!?])\s+|\n+)");
+    auto rule = body.mid(at.capturedEnd()).split(boundary, Qt::SkipEmptyParts).value(0).simplified();
+    rule.remove(QStringLiteral("**"));
+    if (rule.size() < 12 || found.contains(rule.left(40)))
+        return found;
+    const int room = 160;
+    if (rule.size() > room) {
+        const auto space = rule.lastIndexOf(QLatin1Char(' '), room - 1);
+        rule = rule.left(space > room / 2 ? space : room - 1);
+        appendEllipsis(rule, false);
+    }
+    return found + QStringLiteral(" How to apply: ") + rule;
+}
+
+static QString matchingSnippet(const QString &body, const QList<KeywordTerm> &terms,
+                               const QList<IdentifierTerm> &identifiers, int maxChars)
 {
     const auto plain = body.simplified();
     if (plain.size() <= maxChars)

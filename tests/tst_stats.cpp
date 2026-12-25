@@ -1,4 +1,5 @@
 #include "testsupport.h"
+#include <QLockFile>
 #include <QFile>
 #include <QJsonArray>
 #include <brain/recallbudget.h>
@@ -91,6 +92,68 @@ class StatsTest : public QObject
         QCOMPARE(timeline.last().toObject()["prompts"].toInt(), 4);
         QCOMPARE(timeline.last().toObject()["prompts_with_hits"].toInt(), 3);
         QCOMPARE((*report)["areas"].toArray().first().toObject()["area"].toString(), "project/orchard");
+    }
+    void tokens()
+    {
+        TestStore f;
+        const auto id = save(f, "Sign the build before upload.");
+        const auto add = [&](const QString &agent, RecallTrigger trigger, qint64 bytes, int daysAgo = 0) {
+            QVERIFY(RecallStats::enqueue(f.env.paths(), {now(f, daysAgo), agent, trigger, {id}, bytes}));
+        };
+        add("claude", RecallTrigger::Session, 700);
+        add("claude", RecallTrigger::Prompt, 350);
+        add("codex", RecallTrigger::Explicit, 3500, 1);
+        add("codex", RecallTrigger::Explicit, 3500, 20);
+        {   // A hook from the previous version may still have an event waiting, and anyone can write here.
+            QFile file(RecallStats::queuePath(f.env.paths()));
+            QVERIFY(file.open(QIODevice::Append));
+            const auto at = QByteArray::number(now(f));
+            file.write("[" + at + ",\"claude\",\"prompt\",[\"" + id.toUtf8() + "\"]]\n");
+            file.write("[" + at + ",\"claude\",\"prompt\",[],-5000]\n");
+        }
+        auto run = f.db.prepare("INSERT INTO learning_runs(started,resets,before_pct,charge,state,provider,tokens) "
+                                "VALUES(?1,0,-1,0,'Completed','claude',?2)");
+        for (const auto &[daysAgo, used] : {std::pair{0, 1200}, std::pair{1, 800}, std::pair{20, 5000}}) {
+            QVERIFY(run.bind(1, now(f, daysAgo)).bind(2, used).run());
+            run.reset();
+        }
+        RecallStats stats(f.db, f.env.paths(), f.clock);
+        QCOMPARE(*stats.ingest(), 6);
+        auto week = stats.report(10, 7);
+        VERIFY_OK(week);
+        const auto tokens = (*week)["tokens"].toObject(), added = tokens["added"].toObject();
+        QCOMPARE(added["session"].toInt(), 200);
+        QCOMPARE(added["prompt"].toInt(), 100);
+        QCOMPARE(added["explicit"].toInt(), 1000);
+        QCOMPARE(added["total"].toInt(), 1300);
+        QCOMPARE(tokens["agents"]["claude"].toInt(), 300);
+        QCOMPARE(tokens["learning"]["claude"]["runs"].toInt(), 2);
+        QCOMPARE(tokens["learning"]["claude"]["tokens"].toInt(), 2000);
+        QCOMPARE(tokens["since"].toString(), f.clock.now().toLocalTime().date().addDays(-20).toString(Qt::ISODate));
+        QCOMPARE((*week)["timeline"].toArray().last()["tokens"].toInt(), 300);
+        QCOMPARE((*stats.report(10, 30))["tokens"]["added"]["total"].toInt(), 2300);
+        VERIFY_OK(stats.reset());
+        QCOMPARE((*stats.report(10, 30))["tokens"]["added"]["total"].toInt(), 0);
+    }
+    void onlyOneReaderAtATime()
+    {
+        TestStore f;
+        const auto id = save(f, "Sign the build before upload.");
+        QVERIFY(RecallStats::enqueue(f.env.paths(), {now(f), "claude", RecallTrigger::Prompt, {id}, 350}));
+        RecallStats stats(f.db, f.env.paths(), f.clock);
+        {   // Another process is between reading the batch and committing it.
+            QLockFile other(RecallStats::queuePath(f.env.paths()) + ".ingesting.lock");
+            QVERIFY(other.tryLock());
+            QVERIFY(stats.ingest().outcome().isBusy());
+            QVERIFY(stats.reset().isBusy());
+            // Hooks do not wait for it.
+            QVERIFY(RecallStats::enqueue(f.env.paths(), {now(f), "claude", RecallTrigger::Prompt, {id}, 350}));
+        }
+        QCOMPARE(*stats.ingest(), 2);
+        QCOMPARE((*stats.report(10, 7))["tokens"]["added"]["total"].toInt(), 200);
+        // Cache folders get cleared. The counts are in the library.
+        QVERIFY(QDir(f.env.paths().cacheDir()).removeRecursively());
+        QCOMPARE(*stats.ingest(), 0);
     }
     void dormantAndWindow()
     {

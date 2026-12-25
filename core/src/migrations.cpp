@@ -252,6 +252,24 @@ CREATE TABLE recall_days(
   PRIMARY KEY(day, agent, trigger)
 ) WITHOUT ROWID;
 )sql"},
+        {8, R"sql(
+-- How much text each kind of recall put into an agent's context. Days before this stay 0.
+ALTER TABLE recall_days ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;
+-- What the learning model said about saved notes: a pair of notes it compared, or one note a chat
+-- contradicted (no other_id). The hashes tie a row to the text it judged, so an edit invalidates it.
+CREATE TABLE note_checks(
+  id INTEGER PRIMARY KEY,
+  note_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, note_hash TEXT NOT NULL,
+  other_id TEXT REFERENCES memories(id) ON DELETE CASCADE, other_hash TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL CHECK(verdict IN ('fine','conflict','outdated','duplicate')),
+  stale_id TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+  quote TEXT NOT NULL DEFAULT '', other_quote TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('unread','suspected','doubtful','open','settled')),
+  attempts INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX note_checks_pair ON note_checks(note_id, coalesce(other_id, ''));
+CREATE INDEX note_checks_other ON note_checks(other_id);
+)sql"},
     };
     return list;
 }

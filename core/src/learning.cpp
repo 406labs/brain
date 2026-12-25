@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
@@ -10,7 +11,9 @@
 #include <QUuid>
 #include <brain/area.h>
 #include <brain/documents.h>
+#include <brain/ids.h>
 #include <brain/learning.h>
+#include <brain/notechecks.h>
 #include <brain/paths.h>
 #include <brain/privacy.h>
 #include <brain/review.h>
@@ -83,6 +86,17 @@ bool validLearningNote(const QJsonObject &note)
            !note["title"].toString().trimmed().isEmpty() && !note["body"].toString().trimmed().isEmpty() &&
            note["sensitive"].isBool() && note["review"].isBool() && note["change"].isBool() &&
            note["quote"].isString();
+}
+
+// Shown notes the model says no longer hold. Older schemas had no such list.
+bool validOutdated(const QJsonValue &value)
+{
+    const auto list = value.toArray();
+    return value.isUndefined() ||
+           (value.isArray() && list.size() <= 6 && std::all_of(list.cbegin(), list.cend(), [](const QJsonValue &item) {
+                const auto o = item.toObject();
+                return o.size() == 3 && o["note"].isDouble() && o["quote"].isString() && o["reason"].isString();
+            }));
 }
 
 bool globalPreference(const QString &body)
@@ -356,10 +370,27 @@ static QString ownWords(const QString &text)
     return Learning::splitQuotes(text).own;
 }
 
+bool Learning::statusUpdate(const QString &text)
+{
+    const auto s = QStringView(text).trimmed();
+    return s.startsWith(u"<task-notification>") ||
+           (s.startsWith(u"Delegated task \"") && firstLine(s).contains(u" in child thread ")) ||
+           s.startsWith(u"Continue where you left off. Your last turn was cut short") ||
+           (s.startsWith(u"Update on pull request #") && s.left(400).contains(u"which T3 Code is watching for you"));
+}
+
+bool Learning::scheduledTask(const QString &text)
+{
+    // The task's name can hold anything, so match T3's own wording around it, on the first line only.
+    static const QRegularExpression sent(R"(^\[T3 Code: scheduled task ".*" sent this (?:message|prompt), not the user)");
+    const auto s = QStringView(text).trimmed();
+    return s.startsWith(u"[T3 Code: scheduled task \"scheduled-task:") || sent.match(firstLine(s)).hasMatch();
+}
+
 bool Learning::notFromUser(const QString &text)
 {
-    // Automated or relayed text can still use recalled context, but it is not a user statement.
-    if (internalPrompt(text))
+    // Relayed requests can still use recalled context, but they are not user statements.
+    if (internalPrompt(text) || statusUpdate(text) || scheduledTask(text))
         return true;
     const auto s = QStringView(text).trimmed();
     // T3 states in the first line when a message came from a tool, thread or schedule, in its own
@@ -367,11 +398,7 @@ bool Learning::notFromUser(const QString &text)
     const auto first = firstLine(s);
     static const QRegularExpression attribution(
         R"(^\[T3 Code: .*(?:sent this (?:message|prompt), not the user|not (?:from )?the user typing in this chat)\.?\]$)");
-    return s.startsWith(u"[T3 Code: scheduled task \"scheduled-task:") || attribution.match(first).hasMatch() ||
-           s.startsWith(u"<task-notification>") ||
-           (s.startsWith(u"Delegated task \"") && first.contains(u" in child thread ")) ||
-           s.startsWith(u"Continue where you left off. Your last turn was cut short") ||
-           (s.startsWith(u"Update on pull request #") && s.left(400).contains(u"which T3 Code is watching for you")) ||
+    return attribution.match(first).hasMatch() ||
            s.startsWith(u"## Memory Writing Agent:") ||
            (s.startsWith(u"[assistant-quote-") && ownWords(text).isEmpty());
 }
@@ -569,8 +596,8 @@ Result<QJsonArray> Learning::extractImport(Extractor provider, qint64 now, const
     if (!enabled())
         return Outcome::error(spec->name + " learning must be enabled for provider extraction.");
     QJsonArray notes;
-    BRAIN_TRY(metered(provider, now, input, true, [&](qint64, const QJsonArray &items) {
-        notes = items;
+    BRAIN_TRY(metered(provider, now, [&] { return Result<QJsonArray>(input); }, LearningWork::Import, [&](qint64, const QJsonObject &reply) {
+        notes = reply["memories"].toArray();
         return Outcome::success();
     }));
     if (notes.isEmpty()) {
@@ -581,9 +608,10 @@ Result<QJsonArray> Learning::extractImport(Extractor provider, qint64 now, const
     return notes;
 }
 
-Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &input, bool importing,
+Outcome Learning::metered(Extractor &provider, qint64 now, const Prepare &prepare, LearningWork work,
                           OnSuccess save)
 {
+    const bool importing = work == LearningWork::Import, checking = work == LearningWork::Check;
     if (!spec || provider.agent != agent || (importing && !spec->canRefine))
         return Outcome::error("Provider mismatch.");
     auto s = status(now);
@@ -629,6 +657,16 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
                        : known ? before.reset
                                : (s["reset"].toInteger() > now ? s["reset"].toInteger() : now + 7 * 86400);
     const double hold = runBased ? 0 : weekly ? weekly - spent : minimum;
+    // The last look at what may be sent happens under the write lock. Otherwise a note being made
+    // private in another process could be read here as it was, and the insert would then wait for it.
+    Transaction last(db);
+    BRAIN_TRY(last.status());
+    if (!enabled() || status(now)["limits"].toObject() != limits)
+        return {};
+    const auto request = prepare();
+    if (!request || request->isEmpty())
+        return request ? Outcome() : request.outcome();
+    const auto &input = *request;
     auto reserve = db.prepare("INSERT INTO learning_runs(started,resets,before_pct,charge,state,provider) "
                               "VALUES(?,?,?,?,'Running',?) RETURNING id");
     if (!reserve.bind(1, now)
@@ -641,6 +679,8 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
     const qint64 run = reserve.int64Value(0);
     reserve.next();
     BRAIN_TRY(reserve.outcome());
+    reserve.reset();
+    BRAIN_TRY(last.commit());
     auto reply = provider.extract(input);
     const auto after = runBased || !enabled() ? Allowance{} : provider.quota();
     const bool measured =
@@ -669,10 +709,12 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
         return finish(run, charge, "Paused during extraction", 0);
     const auto memories = reply.value("memories");
     const auto notes = memories.toArray();
-    bool malformed = !memories.isArray() || notes.size() > (importing ? 32 : 6);
-    if (!importing && (reply.size() != 1 || (!usage.isUndefined() && !usage.isObject())))
+    bool malformed = checking ? !NoteChecks::valid(reply, int(input.size()))
+                              : !memories.isArray() || notes.size() > (importing ? 32 : 6);
+    if (!importing && !usage.isUndefined() && !usage.isObject())
         malformed = true;
-    if (!importing && !malformed) {
+    if (work == LearningWork::Chat && !malformed) {
+        malformed = reply.size() != (reply.contains("outdated") ? 2 : 1) || !validOutdated(reply.value("outdated"));
         for (auto item : notes) {
             if (!validLearningNote(item.toObject())) {
                 malformed = true;
@@ -682,8 +724,11 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
     }
     if (malformed)
         return finish(run, charge,
-                      importing ? "Import extraction failed" : "Extraction failed. Retrying later.",
-                      importing ? 0 : now + retry);
+                      importing  ? "Import extraction failed"
+                      : checking ? "Note check failed. Retrying later."
+                                 : "Extraction failed. Retrying later.",
+                      // A failed note check sets its own delay. It must not hold up conversations.
+                      importing || checking ? 0 : now + retry);
 
     // One transaction per batch: notifications never see half a batch, or a suggestion that is
     // about to be auto-saved.
@@ -694,13 +739,14 @@ Outcome Learning::metered(Extractor &provider, qint64 now, const QJsonArray &inp
         return tx.commit();
     }
 
-    BRAIN_TRY(save(run, notes));
+    BRAIN_TRY(save(run, reply));
     const bool waitForReset =
         !measured && weekly && policyUnchanged && status(now)["limits"].toObject() == limits;
     BRAIN_TRY(finish(run, charge,
                      waitForReset           ? "Usage uncertain. Waiting for reset."
                      : !measured && !runBased ? "Completed. Usage unavailable."
                      : importing            ? "Import extraction"
+                     : checking             ? "Checked saved notes"
                                             : "Completed",
                      waitForReset ? reset : 0));
     return tx.commit();
@@ -809,7 +855,32 @@ Outcome Learning::process(Extractor provider, qint64 now)
     };
     if (input.isEmpty())
         return consume();
-    return metered(provider, now, input, false, [&](qint64 run, const QJsonArray &memories) -> Outcome {
+    // The notes this session was shown are the ones its conversation can prove wrong.
+    QList<Memory> shown;
+    const auto prepare = [&]() -> Result<QJsonArray> {
+        shown = recalledNotes(session);
+        auto request = input;
+        if (!shown.isEmpty()) {
+            QJsonArray list;
+            for (const auto &m : std::as_const(shown))
+                list.append(QJsonObject{{"note", list.size() + 1}, {"title", m.title}, {"text", m.body.left(600)}});
+            request.append(QJsonObject{{"saved_notes", list}});
+        }
+        return request;
+    };
+    return metered(provider, now, prepare, LearningWork::Chat, [&](qint64 run, const QJsonObject &extracted) -> Outcome {
+        const auto memories = extracted["memories"].toArray();
+        for (const auto &item : extracted["outdated"].toArray()) {
+            const auto o = item.toObject();
+            const auto quote = o["quote"].toString().trimmed();
+            const int index = o["note"].toInt() - 1;
+            // As with new memories, only words that are really in the conversation count as evidence.
+            const bool said = quote.size() >= 15 && std::any_of(input.cbegin(), input.cend(), [&](const QJsonValue &turn) {
+                return turn["question"].toString().contains(quote) || turn["reply"].toString().contains(quote);
+            });
+            if (said && index >= 0 && index < shown.size())
+                BRAIN_TRY(NoteChecks(db).recordChat(shown[index], quote, o["reason"].toString(), agent, now));
+        }
         const auto batch = "learn_" + QUuid::createUuid().toString(QUuid::Id128).left(14);
         const auto policy = status(now)["save_policy"].toString();
         int saved = 0, pending = 0, duplicates = 0;
@@ -941,5 +1012,122 @@ Outcome Learning::process(Extractor provider, qint64 now)
             return stats.outcome();
         return consume();
     });
+}
+
+QString Learning::recallStatePath(const Paths &paths, const QString &agent, const QString &session)
+{
+    return paths.cacheDir() + "/" +
+           QCryptographicHash::hash((agent + session + paths.databasePath()).toUtf8(), QCryptographicHash::Sha256).toHex() +
+           ".json";
+}
+
+QList<Memory> Learning::recalledNotes(const QString &session)
+{
+    QList<Memory> notes;
+    if (!NoteChecks::enabled(db))
+        return notes;
+    QFile file(recallStatePath(Paths::fromEnvironment(), agent, session));
+    if (!file.open(QIODevice::ReadOnly))
+        return notes;
+    const auto state = QJsonDocument::fromJson(file.readAll()).object();
+    int size = 0;
+    for (auto it = state.constBegin(); it != state.constEnd() && notes.size() < 12; ++it) {
+        if (!ids::isMemoryId(it.key()))
+            continue;
+        // Revoked, private, edited or given a file since: what the session saw is no longer what is saved.
+        const auto m = store.getForAgent(it.key(), false);
+        if (!m || m->rev != it.value().toInt() || !NoteChecks::unchanged(db, *m))
+            continue;
+        size += m->title.size() + qMin(m->body.size(), qsizetype(600));
+        if (size > 5000)
+            break;
+        notes.append(*m);
+    }
+    return notes;
+}
+
+Outcome Learning::checkNotes(Extractor provider, qint64 now)
+{
+    if (!spec || provider.agent != agent)
+        return Outcome::error("Provider mismatch.");
+    if (!enabled() || !NoteChecks::enabled(db))
+        return {};
+    const auto due = store.setting("checks/after");
+    if (!due)
+        return due.outcome();
+    const auto s = status(now);
+    // Conversations come first: their text is kept for a day, while saved notes can wait.
+    if (due->toLongLong() > now || s["after"].toInteger() > now || (s["queued"].toInt() && s["due"].toInteger() <= now))
+        return {};
+    // Claude's model flagged about twice as many real conflicts as Codex's in the same pairs, so it
+    // reads them whenever its learning is on. A limit or a failed sign-in does not hand the notes to
+    // the other provider: Settings promises that only switching Claude learning off does.
+    const auto chosen = [&] {
+        return spec->protocol == Protocol::ClaudePrint ||
+               std::none_of(providers().cbegin(), providers().cend(), [&](const Provider &other) {
+                   return other.protocol == Protocol::ClaudePrint && Learning(db, other.id).enabled();
+               });
+    };
+    const auto limited = [](const QJsonObject &s) {
+        const auto limits = s["limits"].toObject();
+        return limits["daily_enabled"].toBool() || limits["weekly_enabled"].toBool() ||
+               limits["weekly_runs_enabled"].toBool() || limits["reserve_enabled"].toBool();
+    };
+    // Under a limit, a check must leave a run for the next conversation, including one that is still
+    // waiting for its idle time.
+    const auto spare = [&](const QJsonObject &s) {
+        const auto limits = s["limits"].toObject();
+        return !limited(s) ||
+               !(s["queued"].toInt() ||
+                 (limits["daily_enabled"].toBool() && s["today"].toInt() + 2 > limits["daily"].toInt()) ||
+                 (limits["weekly_runs_enabled"].toBool() && s["runs"].toInt() + 2 > limits["weekly_runs"].toInt()) ||
+                 (limits["weekly_enabled"].toBool() && s["estimate"].toDouble() + 2 * minimum > limits["weekly"].toDouble()));
+    };
+    if (!chosen() || !spare(s))
+        return {};
+    // Both agents' workers run at once. One reads the notes; the other would only repeat it.
+    QLockFile checks(db.path() + ".checks.lock"), lock(db.path() + spec->lockSuffix);
+    checks.setStaleLockTime(0);
+    lock.setStaleLockTime(0);
+    if (!checks.tryLock() || !lock.tryLock())
+        return {};
+    // The other worker may have finished between the first look and the lock.
+    if (const auto again = store.setting("checks/after"); !again || again->toLongLong() > now)
+        return again.outcome();
+    NoteChecks library(db);
+    auto pairs = library.waiting(16, nullptr, now);
+    if (!pairs)
+        return pairs.outcome();
+    int size = 0, count = 0;
+    for (; count < pairs->size(); ++count) {
+        const auto &pair = pairs->at(count);
+        size += pair.a.title.size() + pair.b.title.size() + qMin(pair.a.body.size(), qsizetype(900)) +
+                qMin(pair.b.body.size(), qsizetype(900));
+        if (count && size > 14000)
+            break;
+    }
+    auto batch = pairs->mid(0, count);
+    bool sent = false, read = false;
+    Outcome result;
+    if (!batch.isEmpty())
+        result = metered(provider, now, [&]() -> Result<QJsonArray> {
+            // Any of these may have changed since: settings, limits, runs used and conversations queued.
+            if (!NoteChecks::enabled(db) || !chosen() || !spare(status(now)))
+                return QJsonArray();
+            batch.removeIf([&](const NotePair &p) { return !NoteChecks::unchanged(db, p.a) || !NoteChecks::unchanged(db, p.b); });
+            sent = !batch.isEmpty();
+            return NoteChecks::input(batch);
+        }, LearningWork::Check, [&](qint64, const QJsonObject &reply) {
+            read = true;
+            return library.record(batch, reply, agent, now);
+        });
+    // The first pass over a library takes many batches. With a limit set, they must not use up what
+    // conversations need, so one a day is enough.
+    const auto wait = sent && limited(status(now)) ? 86400 : batch.isEmpty() || read ? idle : 2 * retry;
+    BRAIN_TRY(store.setSetting("checks/after", QString::number(now + wait)));
+    // Otherwise the same pairs would come first again next time, and every time after that.
+    if (sent && (!read || !result) && enabled())
+        BRAIN_TRY(library.missed(batch, agent, now));
+    return result;
 }
 } // namespace brain

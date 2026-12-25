@@ -51,6 +51,12 @@ bool isAtOrUnder(const QString &area, const QString &ancestor)
     return area.size() == ancestor.size() || area.at(ancestor.size()) == QLatin1Char('/');
 }
 
+bool recalledTogether(const QString &a, const QString &b)
+{
+    const QLatin1String project("project/");
+    return isAtOrUnder(a, b) || isAtOrUnder(b, a) || !a.startsWith(project) || !b.startsWith(project);
+}
+
 QStringList parseList(const QString &commaSeparated)
 {
     QStringList out;

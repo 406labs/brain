@@ -165,14 +165,14 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
 
     const auto version = db.schemaVersion();
     VERIFY_OK(version);
-    QCOMPARE(*version, 7);
-    QCOMPARE(Database::latestSchemaVersion(), 7);
+    QCOMPARE(*version, 8);
+    QCOMPARE(Database::latestSchemaVersion(), 8);
     QCOMPARE(count(db, "SELECT count(*) FROM settings"), 0);
 
     const QStringList tables = names(db, "table");
     for (const char *table : {"memories", "revisions", "proposals", "embeddings", "scope_rules", "import_batches",
                               "settings", "memories_fts", "documents", "document_text", "recall_counts",
-                              "recall_days"}) {
+                              "recall_days", "note_checks"}) {
         QVERIFY2(tables.contains(QLatin1String(table)), table);
     }
 
@@ -865,7 +865,7 @@ void MigrationsTest::upgradeKeepsExistingSuggestionsOutOfNotifications()
 
     Database db;
     VERIFY_OK(db.open(env.databasePath()));
-    QCOMPARE(*db.schemaVersion(), 7);
+    QCOMPARE(*db.schemaVersion(), 8);
     QCOMPARE(pragmaText(db, "SELECT value FROM settings WHERE key = 'notify/cursor'"), QStringLiteral("2"));
 }
 

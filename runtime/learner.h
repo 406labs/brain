@@ -3,10 +3,10 @@
 namespace brain
 {
 Allowance weeklyAllowance(const QJsonObject &limits);
-Extractor extractorFor(const Provider &provider, bool importing = false);
-// What the extractor is asked to do with turns (or, when importing, with notes).
-QByteArray extractionPrompt(bool importing);
-QJsonObject claudeResult(const QByteArray &output, bool importing = false);
+Extractor extractorFor(const Provider &provider, LearningWork work = LearningWork::Chat);
+// What the model is asked to do with the turns, imported notes or note pairs that follow.
+QByteArray extractionPrompt(LearningWork work);
+QJsonObject claudeResult(const QByteArray &output, LearningWork work = LearningWork::Chat);
 using FinishSetup = std::function<Outcome()>;
 Outcome installScheduler(const QString &path, const QByteArray &bytes, bool loaded,
                          const std::function<bool(bool)> &setLoaded, const FinishSetup &finish);

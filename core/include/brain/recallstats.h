@@ -23,10 +23,11 @@ struct RecallEvent {
     QString agent;
     RecallTrigger trigger = RecallTrigger::Prompt;
     QStringList ids; // empty when a prompt or session recalled nothing
+    qint64 bytes = 0; // text handed to the agent, Brain's own instructions included
 };
 
 // Counts of what Brain recalled, per memory and per day. No prompts, excerpts or session ids
-// are kept: only memory ids, agent names, triggers and dates.
+// are kept: only memory ids, agent names, triggers, sizes and dates.
 //
 // Hooks open the database read-only and have a few hundred milliseconds, so they never write
 // counts themselves. They append events to a small queue in the cache folder, and a process
@@ -48,6 +49,7 @@ public:
     Result<int> ingest();
     // Totals, rankings and activity for the last `days` days. Lists hold at most `limit` items.
     // Without `owner`, lists name only Normal memories; others appear only in counts.
+    // "tokens" estimates what recall added from its size, next to what learning runs reported.
     Result<QJsonObject> report(int limit = 10, int days = 30, bool owner = false);
     // Turning statistics off also discards the counts and anything still queued.
     Outcome setEnabled(bool on);

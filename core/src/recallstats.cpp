@@ -20,6 +20,10 @@ const QString kEnabledKey = QStringLiteral("stats/enabled");
 // Days of hook events with nobody ingesting them stay well under this.
 constexpr qint64 kQueueLimit = 1024 * 1024;
 constexpr int kIdsPerEvent = 50;
+// More than any hook or lookup prints. A larger number in the queue is damage, not recall.
+constexpr qint64 kBytesPerEvent = 4 * 1024 * 1024;
+// Notes are mostly English prose with ids and paths, which tokenizers split at about this rate.
+constexpr double kBytesPerToken = 3.5;
 
 std::optional<RecallTrigger> parseTrigger(const QString &text)
 {
@@ -40,6 +44,11 @@ QString dayOf(qint64 at)
 QString isoTime(qint64 at)
 {
     return formatTime(QDateTime::fromSecsSinceEpoch(at, QTimeZone::UTC));
+}
+
+qint64 estimate(qint64 bytes)
+{
+    return qRound64(double(bytes) / kBytesPerToken);
 }
 
 void discard(const QString &queue)
@@ -97,7 +106,7 @@ bool RecallStats::enqueue(const Paths &paths, const RecallEvent &event)
         return false;
     file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
     const QJsonArray line{event.at, event.agent, toText(event.trigger),
-                          QJsonArray::fromStringList(event.ids.mid(0, kIdsPerEvent))};
+                          QJsonArray::fromStringList(event.ids.mid(0, kIdsPerEvent)), event.bytes};
     const auto bytes = QJsonDocument(line).toJson(QJsonDocument::Compact) + '\n';
     return file.write(bytes) == bytes.size();
 }
@@ -106,6 +115,15 @@ Result<int> RecallStats::ingest()
 {
     const auto queue = queuePath(m_paths);
     const auto pending = queue + ".ingesting";
+    // The window and `brain stats` can both ingest. The batch stays in one file until it is committed,
+    // so whoever comes second must wait or it would count the same events again. Hooks never take
+    // this lock.
+    if (!m_paths.ensureCacheDir())
+        return Outcome::error(QStringLiteral("cannot open the cache folder"));
+    QLockFile reading(pending + ".lock");
+    reading.setStaleLockTime(0);
+    if (!reading.tryLock(2000))
+        return Outcome::busy(QStringLiteral("recall statistics are being read"));
     if (!enabled(m_db)) {
         discard(queue);
         return 0;
@@ -143,21 +161,28 @@ Result<int> RecallStats::ingest()
     const qint64 latest = m_clock.now().toSecsSinceEpoch() + 86400;
     Transaction tx(m_db);
     BRAIN_TRY(tx.status());
+    // Switched off since the first look: its counts were just deleted and must not come back.
+    if (!enabled(m_db)) {
+        discard(queue);
+        return 0;
+    }
     auto count = m_db.prepare(
         "INSERT INTO recall_counts(memory_id, agent, trigger, count, first_at, last_at) "
         "SELECT ?1, ?2, ?3, 1, ?4, ?4 WHERE EXISTS (SELECT 1 FROM memories WHERE id = ?1) "
         "ON CONFLICT(memory_id, agent, trigger) DO UPDATE SET count = count + 1, "
         "first_at = min(first_at, excluded.first_at), last_at = max(last_at, excluded.last_at)");
     auto day = m_db.prepare(
-        "INSERT INTO recall_days(day, agent, trigger, events, with_hits, hits) VALUES(?1, ?2, ?3, 1, ?4, ?5) "
+        "INSERT INTO recall_days(day, agent, trigger, events, with_hits, hits, bytes) VALUES(?1, ?2, ?3, 1, ?4, ?5, ?6) "
         "ON CONFLICT(day, agent, trigger) DO UPDATE SET events = events + 1, "
-        "with_hits = with_hits + excluded.with_hits, hits = hits + excluded.hits");
+        "with_hits = with_hits + excluded.with_hits, hits = hits + excluded.hits, bytes = bytes + excluded.bytes");
     int applied = 0;
     for (const auto &raw : lines) {
         // Anything malformed is skipped. The queue lives in a folder other programs can write to.
         const auto event = QJsonDocument::fromJson(raw).array();
-        if (event.size() != 4)
+        // Hooks from before sizes were counted wrote four fields. Theirs may still be queued.
+        if (event.size() != 4 && event.size() != 5)
             continue;
+        const auto bytes = std::clamp(qint64(event.at(4).toDouble()), qint64(0), kBytesPerEvent);
         const auto at = qint64(event.at(0).toDouble());
         const auto agent = event.at(1).toString();
         const auto trigger = parseTrigger(event.at(2).toString());
@@ -176,7 +201,8 @@ Result<int> RecallStats::ingest()
             hits += m_db.changes() > 0;
         }
         day.reset();
-        if (!day.bind(1, dayOf(at)).bind(2, agent).bind(3, toText(*trigger)).bind(4, hits ? 1 : 0).bind(5, hits).run())
+        if (!day.bind(1, dayOf(at)).bind(2, agent).bind(3, toText(*trigger)).bind(4, hits ? 1 : 0).bind(5, hits)
+                 .bind(6, bytes).run())
             return day.outcome();
         ++applied;
     }
@@ -212,8 +238,9 @@ Result<QJsonObject> RecallStats::report(int limit, int days, bool owner)
     for (const auto &name : {"session", "prompt", "explicit"})
         totals[name] = QJsonObject{{"events", 0}, {"with_hits", 0}, {"hits", 0}};
     QMap<QString, QJsonObject> perDay;
+    QMap<QString, qint64> addedBytes, agentBytes, dayBytes;
     QJsonObject agents;
-    auto activity = m_db.prepare("SELECT day, agent, trigger, events, with_hits, hits FROM recall_days "
+    auto activity = m_db.prepare("SELECT day, agent, trigger, events, with_hits, hits, bytes FROM recall_days "
                                  "WHERE day >= ?1 ORDER BY day");
     activity.bind(1, first);
     while (activity.next()) {
@@ -230,6 +257,9 @@ Result<QJsonObject> RecallStats::report(int limit, int days, bool owner)
         auto agent = agents[activity.text(1)].toObject();
         agent[trigger] = agent[trigger].toInt() + activity.intValue(5);
         agents[activity.text(1)] = agent;
+        addedBytes[trigger] += activity.int64Value(6);
+        agentBytes[activity.text(1)] += activity.int64Value(6);
+        dayBytes[activity.text(0)] += activity.int64Value(6);
     }
     if (activity.failed())
         return activity.outcome();
@@ -244,9 +274,39 @@ Result<QJsonObject> RecallStats::report(int limit, int days, bool owner)
                                     {"prompts_with_hits", entry["prompt_with_hits"].toInt()},
                                     {"sessions", entry["session_events"].toInt()},
                                     {"lookups", entry["explicit_events"].toInt()},
-                                    {"hits", entry["hits"].toInt()}});
+                                    {"hits", entry["hits"].toInt()},
+                                    {"tokens", estimate(dayBytes.value(date))}});
     }
     out["timeline"] = timeline;
+
+    // What Brain cost. Recall is an estimate of the text it added once; agents read that text again
+    // from cache on later requests, which only their own transcripts can show.
+    QJsonObject added, byAgent;
+    qint64 all = 0;
+    for (const auto &name : {"session", "prompt", "explicit"}) {
+        added[name] = estimate(addedBytes.value(name));
+        all += addedBytes.value(name);
+    }
+    added["total"] = estimate(all);
+    for (auto it = agentBytes.cbegin(); it != agentBytes.cend(); ++it)
+        byAgent[it.key()] = estimate(it.value());
+    QJsonObject tokens{{"added", added}, {"agents", byAgent}};
+    auto measured = m_db.prepare("SELECT min(day) FROM recall_days WHERE bytes > 0");
+    if (measured.next() && !measured.isNull(0))
+        tokens["since"] = measured.text(0);
+    if (measured.failed())
+        return measured.outcome();
+    // The providers report these, so they are counts rather than estimates.
+    auto learning = m_db.prepare("SELECT provider, count(*), coalesce(sum(tokens), 0) FROM learning_runs "
+                                 "WHERE started >= ?1 GROUP BY provider ORDER BY provider");
+    learning.bind(1, QDateTime(today.addDays(1 - days), QTime(0, 0)).toSecsSinceEpoch());
+    QJsonObject learned;
+    while (learning.next())
+        learned[learning.text(0)] = QJsonObject{{"runs", learning.intValue(1)}, {"tokens", learning.int64Value(2)}};
+    if (learning.failed())
+        return learning.outcome();
+    tokens["learning"] = learned;
+    out["tokens"] = tokens;
 
     // Rankings cover everything since statistics began.
     const QString visible = owner ? QStringLiteral("1") : QStringLiteral("m.sensitivity = 'normal'");
@@ -343,6 +403,11 @@ Outcome RecallStats::setEnabled(bool on)
 
 Outcome RecallStats::reset()
 {
+    // An ingest under way would put its counts back after they are deleted.
+    QLockFile reading(queuePath(m_paths) + ".ingesting.lock");
+    reading.setStaleLockTime(0);
+    if (m_paths.ensureCacheDir() && !reading.tryLock(2000))
+        return Outcome::busy(QStringLiteral("recall statistics are being read"));
     Transaction tx(m_db);
     BRAIN_TRY(tx.status());
     if (auto done = m_db.exec("DELETE FROM recall_counts; DELETE FROM recall_days;"); !done)

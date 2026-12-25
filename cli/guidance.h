@@ -17,7 +17,8 @@ QString command();
 // "project/<name>" for a project folder, else empty.
 QString projectArea(const QString &projectPath);
 // Session-start text: the same for every allowed session-start budget, empty if it exceeds `limit`.
-QString brief(const QString &command, const QString &area, bool learning, int limit);
+// Outside a project there are no PRs or conventions to look up, so the text does not mention them.
+QString brief(const QString &command, const QString &area, bool learning, int limit, bool inProject = true);
 Cue classify(const QString &prompt);
 QString cueText(const Cue &cue, const QString &command, const QString &area);
 } // namespace brain::guidance

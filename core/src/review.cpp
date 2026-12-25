@@ -1,5 +1,6 @@
 #include "brain/review.h"
 
+#include "brain/area.h"
 #include "brain/database.h"
 #include "brain/proposalflags.h"
 #include "brain/store.h"
@@ -88,13 +89,7 @@ Result<QList<Conflict>> conflicts(Database &db, const Proposal &p)
     const auto mine = claims(*p.fields.body);
     if (mine.isEmpty())
         return found;
-    // Notes that can be recalled together: one project (including its sub-areas, which recall under
-    // the parent), or a project and the global areas.
-    const auto within = [](const QString &a, const QString &b) { return a == b || a.startsWith(b + "/"); };
-    const auto together = [&](const QString &other) {
-        return within(other, area) || within(area, other) || !other.startsWith(QLatin1String("project/")) ||
-               !area.startsWith(QLatin1String("project/"));
-    };
+    const auto together = [&](const QString &other) { return area::recalledTogether(other, area); };
     MemoryFilter filter;
     filter.status = MemoryStatus::Active;
     auto saved = store.list(filter);
