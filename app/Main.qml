@@ -400,6 +400,12 @@ ApplicationWindow {
         });
     }
     function many(items, dismiss, acrossGroups) {
+        // A suggestion like a saved note waits for its own card's choice, even in a group save.
+        const alike = dismiss ? 0 : items.filter(m => (m.similar || []).length).length;
+        if (alike)
+            items = items.filter(m => !(m.similar || []).length);
+        if (!items.length)
+            return;
         const ids = items.map(m => m.id);
         const count = ids.length;
         const verb = dismiss ? "Dismiss" : "Save";
@@ -412,6 +418,8 @@ ApplicationWindow {
                                 "Save every match in " + scope + ", including those out of view.";
         if (!dismiss && changes)
             message += " " + changes + (changes === 1 ? " change affects an existing memory." : " changes affect existing memories.");
+        if (alike)
+            message += " " + alike + (alike === 1 ? " suggestion is like a saved note and stays for you to compare." : " suggestions are like saved notes and stay for you to compare.");
         const instructions = items.filter(m => (m.flags || []).includes("instruction-like")).length;
         const conflicts = items.filter(m => (m.needsReview || []).some(r => r.startsWith("conflict:"))).length;
         const warning = dismiss || !flagged ? "" : instructions === flagged
@@ -495,9 +503,10 @@ ApplicationWindow {
         if (updated && !editing && (inbox || page === 0))
             refresh(current.id, inbox);
     }
-    // After a search or filter change. Text fields have their own select(), hence win.
+    // After a search or filter change. Text fields have their own select(), hence win; and the
+    // handler runs before the filtered rows update, hence later.
     function selectFirst() {
-        win.select(inbox ? session.items[0] : filtered[0]);
+        Qt.callLater(() => win.select(inbox ? session.items[0] : filtered[0]));
     }
     function select(m) {
         if (m && (m.activityKey || m.groupKey))
@@ -581,6 +590,7 @@ ApplicationWindow {
         if (!current.id || searching) detailOpen = false
         if (keepPlace) {
             restoreAnchor(groupList, groups, "key", sidebar);
+            if (sessionIndex >= 0) groupList.positionViewAtIndex(sessionIndex, ListView.Contain);
             if (groupKey === session.key)
                 restoreAnchor(reviewList, session.items, "id", notes);
         }
@@ -1580,6 +1590,8 @@ ApplicationWindow {
                             // Follows the selection, so keyboard moves scroll it into view and Space opens it.
                             currentIndex: sessionIndex
                             onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+                            // Replacing the model resets currentIndex and breaks the binding above.
+                            onModelChanged: Qt.callLater(() => currentIndex = Qt.binding(() => sessionIndex))
                             clip: true
                             model: groups
                             ScrollBar.vertical: ScrollBar {}
