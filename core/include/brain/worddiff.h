@@ -19,7 +19,8 @@ struct WordDiff {
     bool compared = true; // false when the notes were too long to compare; nothing is marked then
 };
 
-// Marks the words each note has that the other lacks, ignoring case and surrounding punctuation.
+// Marks the words each note has that the other lacks, ignoring case, surrounding punctuation and
+// word order (a moved word is not marked).
 WordDiff wordDiff(const QString &mine, const QString &theirs);
 
 // The changed and anchor words with `context` words either side, other stretches replaced by gap

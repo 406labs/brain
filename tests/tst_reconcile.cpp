@@ -326,6 +326,13 @@ class ReconcileTest : public QObject
         for (const auto &p : d.mine)
             rebuilt += p.text;
         QCOMPARE(rebuilt, "The herb garden grows basil, Thyme and mint.");
+        // A word that only moved is in both notes, so neither side marks it.
+        auto reordered = wordDiff("grows basil, thyme, rosemary and mint.", "grows basil, thyme and rosemary.");
+        QCOMPARE(changed(reordered.mine), QStringList{"mint."});
+        QVERIFY(changed(reordered.theirs).isEmpty());
+        // Repeats count: a second copy the other note lacks stays marked.
+        auto twice = wordDiff("mint and mint", "and mint");
+        QCOMPARE(changed(twice.mine), QStringList{"mint"});
         QVERIFY(wordDiff("Same words here.", "same words HERE").mine.size() == 3);
         QVERIFY(changed(wordDiff("Same words here.", "same words HERE").mine).isEmpty());
 

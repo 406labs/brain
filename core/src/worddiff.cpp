@@ -1,5 +1,6 @@
 #include "brain/worddiff.h"
 
+#include <QHash>
 #include <QRegularExpression>
 
 #include <vector>
@@ -73,6 +74,21 @@ WordDiff wordDiff(const QString &mine, const QString &theirs)
         d.theirs[j].changed = true;
         if (n > 0)
             d.mine[n - 1].anchor = true;
+    }
+    // A word that only moved falls outside the in-order match on both sides; pair those up so
+    // just the words one note lacks stay marked.
+    QHash<QString, QList<qsizetype>> moved;
+    for (qsizetype k = 0; k < m; ++k)
+        if (d.theirs[k].changed)
+            moved[b[k]].append(k);
+    for (qsizetype k = 0; k < n; ++k) {
+        if (!d.mine[k].changed)
+            continue;
+        auto spot = moved.find(a[k]);
+        if (spot == moved.end() || spot->isEmpty())
+            continue;
+        d.mine[k].changed = false;
+        d.theirs[spot->takeFirst()].changed = false;
     }
     return d;
 }
