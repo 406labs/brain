@@ -1845,6 +1845,8 @@ ApplicationWindow {
                                 objectName: "suggestion-" + m.id
                                 required property var modelData
                                 property var m: modelData
+                                // A similar note shows the two side by side, with its own choices.
+                                readonly property bool comparing: !savedView && (m.similar || []).length > 0
                                 width: ListView.view.width - 12
                                 spacing: 9
                                 RowLayout {
@@ -1856,7 +1858,7 @@ ApplicationWindow {
                                         font.weight: Font.DemiBold
                                         Layout.fillWidth: true
                                         wrapMode: Text.Wrap
-                                        visible: text !== session.title
+                                        visible: text !== session.title && !suggestion.comparing
                                     }
                                     Hint {
                                         color: accent
@@ -1887,29 +1889,81 @@ ApplicationWindow {
                                         required property var modelData
                                         objectName: "similarCard"
                                         Layout.fillWidth: true
-                                        spacing: 8
+                                        Layout.topMargin: 4
+                                        spacing: 10
                                         Txt {
                                             Layout.fillWidth: true
                                             wrapMode: Text.Wrap
                                             font.weight: Font.DemiBold
                                             color: win.warningInk
-                                            text: "Similar to a saved note" + (alike.modelData.otherTitle ? ": " + alike.modelData.otherTitle : "")
+                                            text: "This suggestion is similar to a saved note"
                                         }
-                                        TextEdit {
-                                            objectName: "similarTheirs"
+                                        // New on the left (top when narrow), saved on the right, so the
+                                        // choice below reads against two clearly labelled sides.
+                                        GridLayout {
                                             Layout.fillWidth: true
-                                            readOnly: true
-                                            selectByMouse: true
-                                            textFormat: TextEdit.PlainText
-                                            wrapMode: Text.Wrap
-                                            color: muted
-                                            font.pixelSize: 13
-                                            text: "Saved note says: " + alike.modelData.theirs
+                                            columns: width >= 620 ? 2 : 1
+                                            columnSpacing: 12
+                                            rowSpacing: 12
+                                            Repeater {
+                                                model: [
+                                                    {name: "similarMine", label: "New suggestion", fresh: true,
+                                                     title: suggestion.m.title || "", body: excerpt(suggestion.m)},
+                                                    {name: "similarTheirs", label: "Saved note", fresh: false,
+                                                     title: alike.modelData.otherTitle || "", body: alike.modelData.theirs || ""}
+                                                ]
+                                                Rectangle {
+                                                    id: side
+                                                    required property var modelData
+                                                    objectName: modelData.name + "Panel"
+                                                    Layout.fillWidth: true
+                                                    Layout.fillHeight: true
+                                                    Layout.preferredWidth: 1
+                                                    implicitHeight: sideText.implicitHeight + 28
+                                                    radius: 10
+                                                    color: side.modelData.fresh ? "transparent" : win.subtle
+                                                    border.color: side.modelData.fresh ? accent : edge
+                                                    border.width: side.modelData.fresh ? 1.5 : 1
+                                                    ColumnLayout {
+                                                        id: sideText
+                                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                                                        spacing: 6
+                                                        Txt {
+                                                            text: side.modelData.label.toUpperCase()
+                                                            font.pixelSize: 11
+                                                            font.weight: Font.Bold
+                                                            font.letterSpacing: .8
+                                                            color: side.modelData.fresh ? accent : muted
+                                                        }
+                                                        Txt {
+                                                            // Derived titles repeat the body's opening words.
+                                                            visible: !!text && !side.modelData.body.startsWith(text.replace(/…$/, ""))
+                                                            Layout.fillWidth: true
+                                                            wrapMode: Text.Wrap
+                                                            text: side.modelData.title
+                                                            font.pixelSize: 15
+                                                            font.weight: Font.DemiBold
+                                                        }
+                                                        TextEdit {
+                                                            objectName: side.modelData.name
+                                                            Layout.fillWidth: true
+                                                            readOnly: true
+                                                            selectByMouse: true
+                                                            textFormat: TextEdit.PlainText
+                                                            wrapMode: Text.Wrap
+                                                            color: side.modelData.fresh ? ink : muted
+                                                            font.pixelSize: 14
+                                                            text: side.modelData.body
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         RowLayout {
+                                            Layout.fillWidth: true
                                             Btn {
                                                 objectName: "similarReplace"
-                                                text: "Replace old"
+                                                text: "Replace saved note"
                                                 onClicked: settleConflict(suggestion.m, alike.modelData, "replace")
                                             }
                                             Btn {
@@ -1929,7 +1983,7 @@ ApplicationWindow {
                                 }
                                 Txt {
                                     objectName: "preview-" + suggestion.m.id
-                                    visible: !details.visible && text !== suggestion.m.title && text !== session.title
+                                    visible: !details.visible && !suggestion.comparing && text !== suggestion.m.title && text !== session.title
                                     text: excerpt(suggestion.m).replace(/\s+/g, " ")
                                     maximumLineCount: 2
                                     wrapMode: Text.Wrap
@@ -1938,7 +1992,7 @@ ApplicationWindow {
                                 }
                                 TextEdit {
                                     objectName: "full-" + suggestion.m.id
-                                    visible: details.visible
+                                    visible: details.visible && !suggestion.comparing
                                     readOnly: true
                                     selectByMouse: true
                                     text: visible ? excerpt(suggestion.m) : ""
@@ -1971,7 +2025,7 @@ ApplicationWindow {
                                         text: "Dismiss"
                                         objectName: "dismiss-" + suggestion.m.id
                                         quiet: true
-                                        visible: !savedView
+                                        visible: !savedView && !suggestion.comparing
                                         onClicked: decide(suggestion.m, "reject")
                                     }
                                     Btn {
@@ -1982,7 +2036,7 @@ ApplicationWindow {
                                     }
                                     Btn {
                                         // A forget's receipt shows a note that is now in Archive, not the library.
-                                        visible: !(savedView && suggestion.m.status === "archived")
+                                        visible: !(savedView && suggestion.m.status === "archived") && !suggestion.comparing
                                         text: savedView ? "Open in library" : suggestion.m.action === "forget" ? "Archive" : suggestion.m.action === "update" ? "Apply edit" : suggestion.m.action === "supersede" ? "Replace" : "Save"
                                         primary: !savedView && reviewMode !== 2 && session.items.length === 1 && !(suggestion.m.conflicts || []).length && !(suggestion.m.similar || []).length
                                         onClicked: {
