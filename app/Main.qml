@@ -1872,12 +1872,60 @@ ApplicationWindow {
                                 }
                                 Txt {
                                     visible: !!text
-                                    text: [suggestion.m.reviewReason, ...(suggestion.m.flags || []).map(x => x === "instruction-like" ? "Contains instructions" : x.startsWith("similar:") ? "Similar to an existing memory" : x),
+                                    // Similar notes still in the library get their own card below.
+                                    text: [suggestion.m.reviewReason, ...(suggestion.m.flags || []).filter(x => !x.startsWith("similar:") || !suggestion.m.similar).map(x => x === "instruction-like" ? "Contains instructions" : x.startsWith("similar:") ? "Similar to an existing memory" : x),
                                            ...((suggestion.m.needsReview || []).some(r => r.startsWith("conflict:")) ? ["Contradicts another note"] : []),
                                            ...((suggestion.m.needsReview || []).includes("changes-your-note") ? ["Changes a note you wrote or confirmed"] : [])].filter(Boolean).join("  ·  ")
                                     color: win.warningInk
                                     Layout.fillWidth: true
                                     wrapMode: Text.Wrap
+                                }
+                                Repeater {
+                                    model: savedView ? [] : (suggestion.m.similar || [])
+                                    ColumnLayout {
+                                        id: alike
+                                        required property var modelData
+                                        objectName: "similarCard"
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        Txt {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.Wrap
+                                            font.weight: Font.DemiBold
+                                            color: win.warningInk
+                                            text: "Similar to a saved note" + (alike.modelData.otherTitle ? ": " + alike.modelData.otherTitle : "")
+                                        }
+                                        TextEdit {
+                                            objectName: "similarTheirs"
+                                            Layout.fillWidth: true
+                                            readOnly: true
+                                            selectByMouse: true
+                                            textFormat: TextEdit.PlainText
+                                            wrapMode: Text.Wrap
+                                            color: muted
+                                            font.pixelSize: 13
+                                            text: "Saved note says: " + alike.modelData.theirs
+                                        }
+                                        RowLayout {
+                                            Btn {
+                                                objectName: "similarReplace"
+                                                text: "Replace old"
+                                                onClicked: settleConflict(suggestion.m, alike.modelData, "replace")
+                                            }
+                                            Btn {
+                                                objectName: "similarBoth"
+                                                text: "Keep both"
+                                                onClicked: settleConflict(suggestion.m, alike.modelData, "both")
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                            Btn {
+                                                objectName: "similarDismiss"
+                                                text: "Discard new"
+                                                quiet: true
+                                                onClicked: settleConflict(suggestion.m, alike.modelData, "dismiss")
+                                            }
+                                        }
+                                    }
                                 }
                                 Txt {
                                     objectName: "preview-" + suggestion.m.id
@@ -1936,7 +1984,7 @@ ApplicationWindow {
                                         // A forget's receipt shows a note that is now in Archive, not the library.
                                         visible: !(savedView && suggestion.m.status === "archived")
                                         text: savedView ? "Open in library" : suggestion.m.action === "forget" ? "Archive" : suggestion.m.action === "update" ? "Apply edit" : suggestion.m.action === "supersede" ? "Replace" : "Save"
-                                        primary: !savedView && reviewMode !== 2 && session.items.length === 1 && !(suggestion.m.conflicts || []).length
+                                        primary: !savedView && reviewMode !== 2 && session.items.length === 1 && !(suggestion.m.conflicts || []).length && !(suggestion.m.similar || []).length
                                         onClicked: {
                                             if (savedView) {
                                                 let id = suggestion.m.id;

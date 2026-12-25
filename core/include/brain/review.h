@@ -32,11 +32,18 @@ struct Conflict {
 };
 Result<QList<Conflict>> conflicts(Database &db, const Proposal &p);
 
-// Settles a conflict as the user decided. "replace" saves the proposal and archives the other note
-// (or dismisses it when pending), "both" saves the proposal and a pending other unless the other
-// needs review for another reason, "dismiss" drops the proposal. otherRev is the saved note's
-// revision the user saw; a changed note or a conflict that no longer holds fails with Conflict.
-// Returns the ids of the memories saved.
+// One saved note a proposal's "similar:<id>" flag names, still active and not sealed.
+struct SimilarNote {
+    QString id, title, body;
+    int rev = 0;
+};
+Result<QList<SimilarNote>> similarNotes(Database &db, const Proposal &p);
+
+// Settles a conflict, or a similar note, as the user decided. "replace" saves the proposal and
+// archives the other note (or dismisses it when pending), "both" saves the proposal and a pending
+// other unless the other needs review for another reason, "dismiss" drops the proposal. otherRev
+// is the saved note's revision the user saw; a changed note, or a conflict or similarity that no
+// longer holds, fails with Conflict. Returns the ids of the memories saved.
 Result<QStringList> resolveConflict(Database &db, const QString &proposalId, const QString &otherId,
                                     const QString &choice, int otherRev = 0);
 

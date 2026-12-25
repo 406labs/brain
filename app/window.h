@@ -754,6 +754,17 @@ class Window : public QObject
                             m["conflicts"] = list;
                         }
                 }
+            if (!saved)
+                if (auto similar = similarNotes(db, p)) {
+                    // A note already on a conflict card is settled there.
+                    const auto onCard = m.value("conflicts").toList();
+                    QVariantList list;
+                    for (const auto &s : *similar)
+                        if (std::none_of(onCard.cbegin(), onCard.cend(), [&](const QVariant &c) { return c.toMap()["otherId"] == s.id; }))
+                            list << QVariantMap{{"otherId", s.id}, {"otherTitle", s.title}, {"theirs", s.body},
+                                                {"otherRev", s.rev}, {"otherPending", false}};
+                    m["similar"] = list;
+                }
             if (saved) {
                 if (!p.resultMemoryId)
                     continue;
