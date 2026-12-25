@@ -3587,12 +3587,21 @@ class WindowTest : public QObject
         QVERIFY(mine->mapToScene({0, 0}).x() < theirs->mapToScene({0, 0}).x());
         QVERIFY(!find("dismiss-" + q->id) && !find("preview-" + q->id));
         QVERIFY(find("similarReplace") && find("similarBoth") && find("similarDismiss"));
-        QCOMPARE(find("similarReplace")->property("text").toString(), "Replace saved note");
+        // Each side's "Keep only this" sits inside that side's panel; Keep both sits below both.
+        const auto inside = [&](QQuickItem *button, QQuickItem *panel) {
+            const auto c = button->mapToScene(button->boundingRect().center());
+            return panel->mapRectToScene(panel->boundingRect()).contains(c);
+        };
+        QVERIFY(inside(find("similarReplace"), mine) && !inside(find("similarReplace"), theirs));
+        QVERIFY(inside(find("similarDismiss"), theirs) && !inside(find("similarDismiss"), mine));
+        QCOMPARE(find("similarReplace")->property("text").toString(), "Keep only this");
+        QVERIFY(find("similarBoth")->mapToScene({0, 0}).y() > mine->mapRectToScene(mine->boundingRect()).bottom());
+        QVERIFY(inside(find("similarEdit"), mine));
         click("similarReplace");
         QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);
         QTRY_VERIFY(find("toastMessage"));
-        QCOMPARE(find("toastMessage")->property("text").toString(), "Saved. The old note moved to Archive.");
+        QCOMPARE(find("toastMessage")->property("text").toString(), "Kept the new note. The saved one moved to Archive.");
 
         // Discard new drops the suggestion and leaves the saved note alone.
         auto again = addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary, mint and sage.", "project/garden");

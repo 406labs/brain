@@ -413,13 +413,16 @@ ApplicationWindow {
             refresh("", true);
         }, true);
     }
-    function settleConflict(m, c, choice) {
+    function settleConflict(m, c, choice, similar) {
         const saved = brain.resolveConflict(m.id, c.otherId, choice, c.otherRev || 0);
         if (saved < 0) {
             refresh("", true);
             return;
         }
-        toastText.text = choice === "dismiss" ? "Dismissed the suggestion."
+        toastText.text = similar ? (choice === "replace" ? "Kept the new note. The saved one moved to Archive."
+                                    : choice === "dismiss" ? "Kept the saved note. The suggestion was dismissed."
+                                    : "Saved. Both notes stay.")
+            : choice === "dismiss" ? "Dismissed the suggestion."
             : choice === "replace" ? (c.otherPending ? "Saved this one and dismissed the other." : "Saved. The old note moved to Archive.")
             : saved === 2 ? "Saved both suggestions."
             : c.otherPending ? "Saved this one. The other suggestion still needs your review."
@@ -1951,14 +1954,26 @@ ApplicationWindow {
                                                     border.width: side.modelData.fresh ? 1.5 : 1
                                                     ColumnLayout {
                                                         id: sideText
-                                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                                                        anchors { fill: parent; margins: 14 }
                                                         spacing: 6
-                                                        Txt {
-                                                            text: side.modelData.label.toUpperCase()
-                                                            font.pixelSize: 11
-                                                            font.weight: Font.Bold
-                                                            font.letterSpacing: .8
-                                                            color: side.modelData.fresh ? accent : muted
+                                                        RowLayout {
+                                                            Layout.fillWidth: true
+                                                            Txt {
+                                                                Layout.fillWidth: true
+                                                                text: side.modelData.label.toUpperCase()
+                                                                font.pixelSize: 11
+                                                                font.weight: Font.Bold
+                                                                font.letterSpacing: .8
+                                                                color: side.modelData.fresh ? accent : muted
+                                                            }
+                                                            Btn {
+                                                                // Only the suggestion can be edited here.
+                                                                objectName: "similarEdit"
+                                                                visible: side.modelData.fresh
+                                                                quiet: true
+                                                                text: "Edit"
+                                                                onClicked: decide(suggestion.m, "edit")
+                                                            }
                                                         }
                                                         Txt {
                                                             // Derived titles repeat the body's opening words.
@@ -1980,29 +1995,24 @@ ApplicationWindow {
                                                             font.pixelSize: 14
                                                             text: side.modelData.body
                                                         }
+                                                        Item { Layout.fillHeight: true }
+                                                        // Each side's button keeps that note: the choice sits on the note it is about.
+                                                        Btn {
+                                                            objectName: side.modelData.fresh ? "similarReplace" : "similarDismiss"
+                                                            Layout.topMargin: 6
+                                                            text: "Keep only this"
+                                                            onClicked: settleConflict(suggestion.m, alike.modelData,
+                                                                                      side.modelData.fresh ? "replace" : "dismiss", true)
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            Btn {
-                                                objectName: "similarReplace"
-                                                text: "Replace saved note"
-                                                onClicked: settleConflict(suggestion.m, alike.modelData, "replace")
-                                            }
-                                            Btn {
-                                                objectName: "similarBoth"
-                                                text: "Keep both"
-                                                onClicked: settleConflict(suggestion.m, alike.modelData, "both")
-                                            }
-                                            Item { Layout.fillWidth: true }
-                                            Btn {
-                                                objectName: "similarDismiss"
-                                                text: "Discard new"
-                                                quiet: true
-                                                onClicked: settleConflict(suggestion.m, alike.modelData, "dismiss")
-                                            }
+                                        Btn {
+                                            objectName: "similarBoth"
+                                            Layout.alignment: Qt.AlignHCenter
+                                            text: "Keep both"
+                                            onClicked: settleConflict(suggestion.m, alike.modelData, "both", true)
                                         }
                                     }
                                 }
@@ -2056,7 +2066,7 @@ ApplicationWindow {
                                     Btn {
                                         text: "Edit"
                                         quiet: true
-                                        visible: !savedView && suggestion.m.action !== "forget"
+                                        visible: !savedView && suggestion.m.action !== "forget" && !suggestion.comparing
                                         onClicked: decide(suggestion.m, "edit")
                                     }
                                     Btn {
