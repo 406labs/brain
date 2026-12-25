@@ -3799,6 +3799,176 @@ class WindowTest : public QObject
         QTRY_COMPARE(f.store->proposal(forget->id)->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->proposal(ready[2])->status, ProposalStatus::Pending);
     }
+    void reviewQueueFollowsChanges()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QStringList ids;
+        for (int i = 0; i < 31; ++i) {
+            auto p = f.store->propose(addRequest(QString("Garden bed %1%2 grows %3.").arg(QChar('a' + i / 26)).arg(QChar('a' + i % 26))
+                                                     // Every other row wraps, so a dismissed row's successor can be taller.
+                                                     .arg(i % 2 ? "beans along the whole southern fence beside the greenhouse and the old potting shed" : "kale"),
+                                                 "project/garden"), Actor::forAgent("claude", "garden"));
+            VERIFY_OK(p);
+            ids << p->id;
+        }
+        auto wiki = f.store->create(draft("The old wiki lives on the intranet.", "project/garden"), theUser());
+        VERIFY_OK(wiki);
+        VERIFY_OK(f.store->archive(wiki->id, 1, theUser()));
+        auto tool = f.store->create(draft("The tool shed key hangs on the porch.", "project/garden"), theUser());
+        VERIFY_OK(tool);
+        VERIFY_OK(f.store->archive(tool->id, 1, theUser()));
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto currentId = [&] { return root->property("current").toMap()["id"].toString(); };
+        auto rowIds = [&] {
+            QStringList out;
+            for (const auto &g : root->property("groups").toList())
+                out << g.toMap()["items"].toList().first().toMap()["id"].toString();
+            return out;
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_COMPARE(root->property("groups").toList().size(), 31);
+        auto list = find("groupList");
+        QVERIFY(list);
+
+        // A refresh that adds a row above keeps the list's current row on the selection, in view.
+        for (int i = 0; i < 14; ++i)
+            QTest::keyClick(root, Qt::Key_Down);
+        QTRY_COMPARE(root->property("sessionIndex").toInt(), 14);
+        const QString chosen = currentId();
+        VERIFY_OK(f.store->propose(addRequest("Apple trees need pruning in winter.", "project/aaa"), Actor::forAgent("claude", "orchard")));
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(QString())), Q_ARG(QVariant, QVariant(true))));
+        QTRY_COMPARE(root->property("groups").toList().size(), 32);
+        QCOMPARE(currentId(), chosen);
+        QCOMPARE(root->property("sessionIndex").toInt(), 15);
+        QTRY_COMPARE(list->property("currentIndex").toInt(), 15);
+        auto inView = [&] {
+            QQuickItem *row = nullptr;
+            QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, list->property("currentIndex").toInt()));
+            if (!row) return false;
+            const qreal top = list->property("contentY").toReal();
+            return row->y() >= top - 0.5 && row->y() + row->height() <= top + list->height() + 0.5;
+        };
+        QTRY_VERIFY(inView());
+        // Dismissing keeps the next row whole on screen too, short or tall.
+        for (int i = 0; i < 3; ++i) {
+            const QString gone = currentId();
+            QTest::keyClick(root, Qt::Key_D);
+            QTRY_COMPARE(f.store->proposal(gone)->status, ProposalStatus::Rejected);
+            QTRY_VERIFY(currentId() != gone && !currentId().isEmpty());
+            QTest::qWait(100);
+            QCOMPARE(list->property("currentIndex").toInt(), root->property("sessionIndex").toInt());
+            QVERIFY2(inView(), qPrintable(QString("after dismiss %1").arg(i)));
+        }
+
+        // A search that narrows the queue opens what it found, and nothing when nothing matches.
+        auto search = root->findChild<QQuickItem *>("query");
+        QVERIFY(search);
+        auto type = [&](const char *text) {
+            for (const char *c = text; *c; ++c)
+                QTest::keyClick(root, *c);
+        };
+        search->forceActiveFocus();
+        type("beans");
+        QTRY_VERIFY(f.store->proposal(currentId()) && f.store->proposal(currentId())->fields.body->contains("beans"));
+        // It stays on a suggestion still listed (the open one if it matches), never one filtered out.
+        QVERIFY(rowIds().contains(currentId()));
+        QCOMPARE(currentId(), root->property("session").toMap()["items"].toList().first().toMap()["id"].toString());
+        search->setProperty("text", "");
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(QString())), Q_ARG(QVariant, QVariant(true))));
+        QTRY_VERIFY(!currentId().isEmpty());
+        type("#");
+        QTest::qWait(100);
+        QVERIFY(root->property("groups").toList().isEmpty());
+        QVERIFY(currentId().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(search, "clear"));
+
+        // In Archive, the open memory follows the search as well.
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(2))));
+        QTRY_VERIFY(!currentId().isEmpty());
+        QVariantMap wikiRow;
+        for (const auto &row : root->property("filtered").toList())
+            if (row.toMap()["id"].toString() == wiki->id)
+                wikiRow = row.toMap();
+        QVERIFY(QMetaObject::invokeMethod(root, "select", Q_ARG(QVariant, QVariant(wikiRow))));
+        QCOMPARE(currentId(), wiki->id);
+        search->forceActiveFocus();
+        type("p"); // only "porch" has a p
+        QTest::qWait(100);
+        QCOMPARE(root->property("filtered").toList().size(), 1);
+        QCOMPARE(currentId(), tool->id);
+    }
+    void groupSaveLeavesSimilarSuggestions()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        QStringList ids;
+        int i = 0;
+        for (QString text : {"The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.",
+                             "The compost bin sits behind the shed."}) {
+            auto p = addRequest(text, "project/garden");
+            p.importBatchId = "shared";
+            auto ref = f.env.root() + "/projects/garden/memory/" + QString::number(i++) + ".md";
+            auto item = f.store->propose(p, Actor::forImport(ref, "claude"));
+            VERIFY_OK(item);
+            ids << item->id;
+        }
+        QVERIFY(f.store->proposal(ids[0])->flags.contains(flags::similarTo(old->id)));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain",&w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root=qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find=[root](QString name)->QQuickItem*{
+            QList<QQuickItem*> tree{root->contentItem()};
+            while(!tree.isEmpty()){
+                auto item=tree.takeLast();
+                if(item->objectName()==name && item->isVisible())return item;
+                tree.append(item->childItems());
+            }
+            return nullptr;
+        };
+        auto click=[&](QString name){
+            QTRY_VERIFY(find(name));
+            auto item=find(name);
+            QTest::mouseClick(root,Qt::LeftButton,Qt::NoModifier,item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        // The import stays one group; saving it leaves the similar suggestion for its card.
+        QTRY_COMPARE(root->property("session").toMap()["items"].toList().size(), 2);
+        {
+            QSignalSpy frames(root, &QQuickWindow::frameSwapped);
+            root->update();
+            QTRY_VERIFY(frames.count() > 0);
+        }
+        click("saveGroup");
+        QTRY_VERIFY(find("acceptConfirmation"));
+        QCOMPARE(find("acceptConfirmation")->property("text").toString(), "Save 1");
+        QVERIFY(find("confirmationMessage")->property("text").toString().contains("stays for you to compare"));
+        click("acceptConfirmation");
+        QTRY_COMPARE(f.store->proposal(ids[1])->status, ProposalStatus::Accepted);
+        QCOMPARE(f.store->proposal(ids[0])->status, ProposalStatus::Pending);
+    }
     void similarCard()
     {
         TestStore f;
