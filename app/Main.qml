@@ -116,7 +116,8 @@ ApplicationWindow {
         : ["#125ad4", "#9145cb", "#008579", "#d66018", "#be386e",
         "#547c24", "#83573e", "#4265a3", "#b54436", "#08759b", "#69458b", "#ad7310"]
     readonly property var mapTopics: rankTopics(library)
-    readonly property var clusters: groupsForMap(mapTopics)
+    property var mapSlots: brain.mapSlots()
+    readonly property var clusters: groupsForMap(mapTopics, mapSlots)
     // Maps draw at most 700 memories. Keep the ones in first, such as a recall, in view.
     function mapClusters(first, narrowed) {
         if (library.length<=700) return clusters
@@ -167,16 +168,35 @@ ApplicationWindow {
         }
         return all.concat(collections).sort((a,b) => b.weight - a.weight || a.name.localeCompare(b.name))
     }
+    // A note's collection is keyed by its ID, so renaming or sealing its folder keeps the color.
+    function colorKey(group) { return group.files ? "files:" + group.ids[0] : "topic:" + group.name }
+    // Known topics keep their slot. New ones take a free one: topics from the front of the
+    // palette and collections from the back, then both continue past its end.
+    function assignColors(ranked, known) {
+        const slots = Object.assign({}, known), used = new Set(Object.values(slots)), n = mapColors.length
+        const next = () => { let i = 0; while (used.has(i)) ++i; return i }
+        const last = () => { let i = n - 1; while (i >= 0 && used.has(i)) --i; return i < 0 ? next() : i }
+        for (const files of [false, true])
+            for (const g of ranked) {
+                const key = colorKey(g)
+                if (!!g.files !== files || slots[key] !== undefined) continue
+                slots[key] = files ? last() : next()
+                used.add(slots[key])
+            }
+        return slots
+    }
     // Every topic gets its own color. Past the palette, hues follow the golden angle.
-    function groupsForMap(ranked) {
-        const n = mapColors.length
-        const projects = Math.min(n, ranked.filter(g => !g.files).length)
-        let project = 0, collection = n - 1, extra = 0
-        const extraColor = () => Qt.hsla((.09 + .618034 * extra++) % 1, dark ? .78 : .62, dark ? .7 : .4, 1).toString()
-        // Collections take colors from the end, so project colors stay put when one appears.
-        return ranked.map(g => ({name:g.name, ids:g.ids, files:g.files || 0,
-            color: g.files ? (collection >= projects ? mapColors[collection--] : extraColor())
-                           : (project < n ? mapColors[project++] : extraColor())}))
+    function groupsForMap(ranked, known) {
+        const slots = assignColors(ranked, known || {}), n = mapColors.length
+        const color = i => i < n ? mapColors[i]
+            : Qt.hsla((.09 + .618034 * (i - n)) % 1, dark ? .78 : .62, dark ? .7 : .4, 1).toString()
+        return ranked.map(g => ({name:g.name, ids:g.ids, files:g.files || 0, color:color(slots[colorKey(g)])}))
+    }
+    // Saved, so a project keeps its color when another one outgrows it.
+    function keepColors(rows) {
+        const slots = assignColors(rankTopics(rows), mapSlots)
+        if (Object.keys(slots).length === Object.keys(mapSlots).length) return
+        if (brain.addMapSlots(slots)) mapSlots = brain.mapSlots()
     }
     readonly property var topicById: {
         let result = {}
@@ -590,7 +610,9 @@ ApplicationWindow {
         if (inbox)
             pending = brain.pending();
         if (page === 0 && !searching) {
-            library = brain.browse(false,"active","")
+            const rows = brain.browse(false,"active","")
+            keepColors(rows)
+            library = rows
             scanDelay.restart()
             picked = picked.filter(id => library.some(m => m.id===id && m.sensitivity!=="sealed"))
             if (!prefer) detailOpen = false
