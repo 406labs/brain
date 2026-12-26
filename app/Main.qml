@@ -2029,15 +2029,19 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        Rule {}
+                        Rule { objectName: "sessionRule" }
                         Flickable {
                             id: checkCard
                             readonly property var m: session.items[0] || ({})
                             readonly property var check: m.check || ({})
+                            readonly property string finding: m.id || ""
+                            onFindingChanged: { contentY = 0; adviceBody.room = 0; }
                             objectName: "noteCheckCard"
                             visible: !!m.check
                             Layout.fillWidth: true
                             Layout.fillHeight: true
+                            // The scroll bar sits in the pane's margin, so the cards line up with the rules.
+                            Layout.rightMargin: -12
                             clip: true
                             contentHeight: checkBody.implicitHeight
                             ScrollBar.vertical: ScrollBar {}
@@ -2148,47 +2152,42 @@ ApplicationWindow {
                                     text: (checkCard.check.sides || []).length > 1 ? "Both are right" : "Still right"
                                     onClicked: settleCheck(checkCard.m, "keep")
                                 }
-                            }
-                        }
-                        // A recommendation can arrive or change while the owner is about to click. It sits outside
-                        // the scrolling part in a space of fixed height, so it never moves a choice.
-                        Rule { visible: checkCard.visible }
-                        Flickable {
-                            id: adviceBox
-                            objectName: "noteCheckFooter"
-                            visible: checkCard.visible
-                            Layout.fillWidth: true
-                            Layout.minimumHeight: 104
-                            Layout.maximumHeight: 104
-                            clip: true
-                            contentHeight: adviceBody.implicitHeight
-                            ScrollBar.vertical: ScrollBar {}
-                            ColumnLayout {
-                                id: adviceBody
-                                width: adviceBox.width - 12
-                                spacing: 6
-                                Hint {
-                                    visible: !checkCard.check.advice
+                                Rule {}
+                                // A recommendation can arrive or change while the owner is about to click. It comes after
+                                // every choice and keeps the most room it has needed, so it never moves one.
+                                ColumnLayout {
+                                    id: adviceBody
+                                    property real room: 0
+                                    onImplicitHeightChanged: room = Math.max(room, implicitHeight)
+                                    objectName: "noteCheckFooter"
                                     Layout.fillWidth: true
-                                    wrapMode: Text.Wrap
-                                    text: "Not sure? Copy the review prompt and paste it into an agent in this project. Its recommendation appears here."
-                                }
-                                Txt {
-                                    objectName: "noteCheckAdvice"
-                                    visible: !!checkCard.check.advice
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.Wrap
-                                    maximumLineCount: 2
-                                    elide: Text.ElideRight
-                                    font.weight: Font.DemiBold
-                                    text: checkCard.visible ? adviceText(checkCard.check) : ""
-                                }
-                                Txt {
-                                    objectName: "noteCheckAdviceWhy"
-                                    visible: !!checkCard.check.advice
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.Wrap
-                                    text: checkCard.check.adviceWhy || ""
+                                    Layout.minimumHeight: room
+                                    Layout.alignment: Qt.AlignTop
+                                    spacing: 6
+                                    Hint {
+                                        visible: !checkCard.check.advice
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        text: "Not sure? Copy the review prompt and paste it into an agent in this project. Its recommendation appears here."
+                                    }
+                                    Txt {
+                                        objectName: "noteCheckAdvice"
+                                        visible: !!checkCard.check.advice
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 2
+                                        elide: Text.ElideRight
+                                        font.weight: Font.DemiBold
+                                        text: checkCard.visible ? adviceText(checkCard.check) : ""
+                                    }
+                                    Txt {
+                                        objectName: "noteCheckAdviceWhy"
+                                        visible: !!checkCard.check.advice
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.Wrap
+                                        text: checkCard.check.adviceWhy || ""
+                                    }
+                                    Item { Layout.fillHeight: true }
                                 }
                             }
                         }
@@ -2198,6 +2197,7 @@ ApplicationWindow {
                             visible: !checkCard.visible
                             clip: true
                             Layout.fillWidth: true
+                            Layout.rightMargin: -12
                             Layout.fillHeight: true
                             model: session.items
                             ScrollBar.vertical: ScrollBar {}
@@ -2320,7 +2320,10 @@ ApplicationWindow {
                                                         spacing: 6
                                                         RowLayout {
                                                             Layout.fillWidth: true
+                                                            // As tall as Edit, so both sides' text starts level.
+                                                            Layout.minimumHeight: sideEdit.implicitHeight
                                                             Txt {
+                                                                objectName: side.modelData.name + "Label"
                                                                 Layout.fillWidth: true
                                                                 text: side.modelData.label.toUpperCase()
                                                                 font.pixelSize: 11
@@ -2329,6 +2332,7 @@ ApplicationWindow {
                                                                 color: side.modelData.fresh ? accent : muted
                                                             }
                                                             Btn {
+                                                                id: sideEdit
                                                                 // Only the suggestion can be edited here.
                                                                 objectName: "similarEdit"
                                                                 visible: side.modelData.fresh

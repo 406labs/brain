@@ -3799,6 +3799,52 @@ class WindowTest : public QObject
         QTRY_VERIFY(root->property("editing").toBool());
         QCOMPARE(root->property("current").toMap()["id"].toString(), kept);
     }
+    void noteCheckUsesTheWholePane()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const QString tail = " The orchard keeps a list of merge rules for every pull request, and each rule names who may merge.";
+        auto green = f.store->create(draft("Merge the orchard pull request when checks are green." + tail, "project/orchard"), theUser());
+        auto asked = f.store->create(draft("Merge the orchard pull request only after the owner says so." + tail, "project/orchard"), theUser());
+        VERIFY_OK(green);
+        VERIFY_OK(asked);
+        NoteChecks checks(f.db);
+        for (int read = 0; read < 2; ++read) {
+            auto pairs = checks.waiting(16);
+            VERIFY_OK(pairs);
+            QCOMPARE(pairs->size(), 1);
+            VERIFY_OK(checks.record(*pairs, {{"checked", 1}, {"findings", QJsonArray{QJsonObject{{"pair", 1}, {"verdict", "conflict"},
+                {"stale", "none"}, {"quote_a", pairs->first().a.body.left(50)}, {"quote_b", pairs->first().b.body.left(50)},
+                {"reason", "One merges as soon as the checks are green, but the other waits until the owner has said so in the "
+                           "pull request; neither note says which wins."}}}}}, "claude", QDateTime::currentSecsSinceEpoch()));
+        }
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        auto find = [root](const QString &name) {
+            auto item = visualItem(root, name);
+            return item && item->isVisible() ? item : nullptr;
+        };
+        const auto box = [&](const QString &name) { return find(name)->mapRectToScene(find(name)->boundingRect()); };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(find("noteCheckCard"));
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        for (const QSize size : {QSize(1280, 720), QSize(1100, 740)}) {
+            root->resize(size);
+            QTest::qWait(200);
+            if (!shots.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(shots).filePath(QString("noteCheckPane%1.png").arg(size.width()))));
+            // No choice is cut off while the pane has room for it, and nothing scrolls without need.
+            QVERIFY2(box("noteCheckBoth").bottom() <= box("noteCheckCard").bottom(), qPrintable(QString::number(size.width())));
+            QVERIFY(find("noteCheckCard")->property("contentHeight").toDouble() <= find("noteCheckCard")->height());
+            // The cards end where the lines above and below them end.
+            QCOMPARE(box("noteCheckSide1").right(), box("sessionRule").right());
+        }
+    }
     void adviceNeverMovesAChoice()
     {
         TestStore f;
@@ -3846,8 +3892,6 @@ class WindowTest : public QObject
             return list;
         };
         const auto before = places();
-        const auto footer = find("noteCheckFooter")->mapRectToScene(find("noteCheckFooter")->boundingRect());
-        QVERIFY(footer.height() >= 100 && footer.bottom() <= root->height());
         const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
         for (const auto &why : {QString("The code merges on green. ").repeated(11).trimmed(), QString("It merges."),
                                 QString("The owner decides here. ").repeated(12).trimmed()}) {
@@ -3858,12 +3902,18 @@ class WindowTest : public QObject
             if (!shots.isEmpty())
                 QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheckScrolled.png")));
         }
-        // Dropping it again leaves everything in place too.
+        // All of it can be read. Dropping it while scrolled to its end leaves everything in place too.
+        card->setProperty("contentY", card->property("contentHeight").toDouble() - card->height());
+        QTest::qWait(100);
+        const auto why = find("noteCheckAdviceWhy");
+        QVERIFY(why->mapRectToScene(why->boundingRect()).bottom() <= before[3].bottom());
+        const auto read = places();
         VERIFY_OK(f.db.exec("UPDATE note_checks SET advice=''"));
         QTRY_VERIFY_WITH_TIMEOUT(!find("noteCheckAdvice"), 6000);
         QTest::qWait(150);
-        QCOMPARE(places(), before);
-        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, before[2].center().toPoint());
+        QCOMPARE(places(), read);
+        QVERIFY(read[3].contains(read[2]));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, read[2].center().toPoint());
         QTRY_COMPARE(w.pending(), 0);
         QCOMPARE(f.store->get(green->id)->status, MemoryStatus::Active);
         QCOMPARE(f.store->get(asked->id)->status, MemoryStatus::Active);
@@ -4551,6 +4601,10 @@ class WindowTest : public QObject
         QCOMPARE(find("similarReplace")->property("text").toString(), "Keep only this");
         QVERIFY(find("similarBoth")->mapToScene({0, 0}).y() > mine->mapRectToScene(mine->boundingRect()).bottom());
         QVERIFY(inside(find("similarEdit"), mine));
+        // Only one side has Edit. Both labels still sit level, and the cards end where the line above them ends.
+        const auto box = [&](const QString &name) { return find(name)->mapRectToScene(find(name)->boundingRect()); };
+        QTRY_COMPARE(box("similarMineLabel").center().y(), box("similarTheirsLabel").center().y());
+        QCOMPARE(box("similarTheirsPanel").right(), box("sessionRule").right());
         if (const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS"); !shots.isEmpty())
             QVERIFY(root->grabWindow().save(QDir(shots).filePath("similarCard.png")));
         click("similarReplace");
