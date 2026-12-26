@@ -1,6 +1,7 @@
 #include "brain/search.h"
 
 #include "brain/area.h"
+#include "brain/learning.h"
 #include "brain/provider.h"
 #include "brain/reconcile.h"
 #include "searchterms_p.h"
@@ -158,8 +159,8 @@ Result<bool> restrictProject(Database &db, Filter &filter, const QString &name)
         auto project = memoryProject(areaName, st.text(4), ref, folders).section('/', 0, 0);
         const bool preference = area::isAtOrUnder(areaName, "prefs")
                                 || (areaName == "general" && st.text(2) == "preference");
-        if (project.isEmpty() && areaName == "general" && !preference && ref.startsWith("Learning / "))
-            project = ref.mid(11);
+        if (project.isEmpty() && areaName == "general" && !preference)
+            project = Learning::sourceProject(ref);
         project = projectKey(project);
         const auto provider = providerFor(st.text(4));
         if (areaName.startsWith("project/") && st.text(3) == "import" && provider

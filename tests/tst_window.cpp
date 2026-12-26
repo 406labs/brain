@@ -3121,7 +3121,7 @@ class WindowTest : public QObject
         // The queue: what needs a decision first, then each suggestion ready to save. Receipts sit
         // under History.
         QCOMPARE(root->property("reviewMode").toInt(), 1);
-        QTRY_VERIFY(find("activityCount"));
+        QTRY_VERIFY(find("tabReview") && find("tabReview")->property("text").toString().startsWith("To review ("));
         QVERIFY(find("activityButtonCount"));
         QVERIFY(!find("activity-Suggestions"));
         auto sections=[&]{
@@ -3306,6 +3306,29 @@ class WindowTest : public QObject
         for (const auto &item : corrected)
             QCOMPARE(item.toMap()["project"].toString(), "Orchard-app");
     }
+    void agentThreadNotes()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const auto learn = [&](const QString &body, const QString &ref) {
+            auto request = addRequest(body, "project/orchard");
+            request.importBatchId = "learn_" + body.left(4);
+            auto proposal = f.store->propose(request, Actor::forAgent("claude", body.left(4), ref));
+            VERIFY_OK(proposal);
+            VERIFY_OK(f.store->accept(proposal->id, theUser()));
+        };
+        learn("Pump relays open before the valve.", "Learning (agent thread) / orchard");
+        learn("Rows are pruned from the north.", "Learning / orchard");
+        const auto saved = w.review(true);
+        QCOMPARE(saved.size(), 2);
+        for (const auto &item : saved) {
+            const auto row = item.toMap();
+            // Activity says when agents ran the thread, and still groups the note under its project.
+            QCOMPARE(row["agentThread"].toBool(), row["body"].toString().startsWith("Pump"));
+            QCOMPARE(row["project"].toString(), "Orchard");
+        }
+    }
     void throwawaySessionTopics()
     {
         TestStore f;
@@ -3375,7 +3398,7 @@ class WindowTest : public QObject
         QVERIFY(w.open());
         QStringList ids;
         for (int i = 0; i < 30; ++i) {
-            auto p = addRequest(QString("Entry %1. ").arg(i) + QString("Topic%1 detail%1 example%1.\n").arg(i).repeated(1+i%6), "general");
+            auto p = addRequest(QString("Entry %1. ").arg(i) + QString("Topic%1 detail%1 example%1.\n").arg(i).repeated(i ? 1+i%6 : 9), "general");
             p.fields.title = QString("Note %1").arg(i);
             p.importBatchId = "shared";
             auto ref = f.env.root() + "/projects/library/memory/" + QString::number(i) + ".md";
@@ -4259,6 +4282,154 @@ class WindowTest : public QObject
         QTRY_COMPARE(f.store->proposal(ids[1])->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->proposal(ids[0])->status, ProposalStatus::Pending);
     }
+    void foldsOnlyLongText()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const auto suggest = [&](const QString &title, const QString &body, const QString &target = {}) {
+            auto r = addRequest(body, "project/garden");
+            r.fields.title = title;
+            r.importBatchId = "shared";
+            if (!target.isEmpty()) {
+                r.action = ProposalAction::Supersede;
+                r.targetId = target;
+            }
+            return f.store->propose(r, Actor::forImport(f.env.root() + "/projects/library/memory/" + title + ".md", "claude"))->id;
+        };
+        QStringList steps;
+        for (int i = 0; i < 14; ++i)
+            steps << QString("Step %1 waters the row marked %1.").arg(QChar('a' + i));
+        auto old = f.store->create(draft("Tomatoes ripen under the south window.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        const auto brief = suggest("Compost", "The compost bin sits behind the shed.\nTurn it weekly.");
+        const auto lengthy = suggest("Watering", steps.join('\n'));
+        const auto swap = suggest("Tomatoes", "Peppers took the south window; tomatoes moved to the greenhouse.", old->id);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        root->resize(1200, 1400);
+        auto find = [root](const QString &name) {
+            auto item = visualItem(root, name);
+            return item && item->isVisible() ? item : nullptr;
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        // The user's own note is decided by itself. What it would replace is in view without a click.
+        const auto open = [&](const QString &id) {
+            for (const auto &v : root->property("groups").toList())
+                for (const auto &item : v.toMap()["items"].toList())
+                    if (item.toMap()["id"].toString() == id)
+                        QMetaObject::invokeMethod(root, "chooseGroup", Q_ARG(QVariant, v));
+        };
+        QTRY_VERIFY(!root->property("groups").toList().isEmpty());
+        open(swap);
+        QTRY_VERIFY(find("before-" + swap));
+        QVERIFY(find("before-" + swap)->property("text").toString().contains("Tomatoes ripen under the south window."));
+        QVERIFY(find("full-" + swap) && !find("details-" + swap));
+        open(brief);
+        QTRY_VERIFY(find("full-" + brief));
+        QVERIFY(find("full-" + brief)->property("text").toString().endsWith("Turn it weekly."));
+        QVERIFY(!find("details-" + brief) && !find("preview-" + brief) && !find("before-" + brief));
+        open(lengthy);
+        QTRY_VERIFY(find("preview-" + lengthy));
+        auto more = find("details-" + lengthy);
+        QVERIFY(more && !find("full-" + lengthy));
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!shots.isEmpty())
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("folds.png")));
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, more->mapToScene(more->boundingRect().center()).toPoint());
+        QTRY_VERIFY(find("full-" + lengthy));
+        QVERIFY(!find("preview-" + lengthy));
+    }
+    void similarAdviceNeverMovesAChoice()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        QStringList beds;
+        for (int i = 0; i < 20; ++i)
+            beds << QString("The %1 bed grows leafy greens.").arg(QChar('a' + i));
+        const QString plan = "The vegetable garden layout. " + beds.join(' ');
+        auto old = f.store->create(draft(plan, "project/garden"), theUser());
+        VERIFY_OK(old);
+        auto p = f.store->propose(addRequest(plan + " The shed key hangs by the door.", "project/garden"), Actor::forAgent("claude", "garden"));
+        VERIFY_OK(p);
+        QVERIFY(p->flags.contains(flags::similarTo(old->id)));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        root->resize(1100, 650);
+        auto find = [root](const QString &name) {
+            auto item = visualItem(root, name);
+            return item && item->isVisible() ? item : nullptr;
+        };
+        const auto click = [&](const QString &name) {
+            QTRY_VERIFY(find(name));
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, find(name)->mapToScene(find(name)->boundingRect().center()).toPoint());
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(find("similarCard"));
+        click("copyReviewPrompt");
+        const auto prompt = QGuiApplication::clipboard()->text();
+        QVERIFY(prompt.contains("inbox show ID") && prompt.contains("do not accept or reject any suggestion"));
+        // Opened to the full text and scrolled down: an answer must not fold the notes or lose the place.
+        click("similarExpand");
+        QTRY_VERIFY(!find("similarMine")->property("truncated").toBool());
+        auto list = find("reviewList");
+        QTest::qWait(150);
+        const double bottom = list->property("contentHeight").toDouble() - list->height();
+        QVERIFY(bottom > 20);
+        list->setProperty("contentY", list->property("originY").toDouble() + bottom);
+        QTest::qWait(100);
+        const QStringList choices{"similarReplace", "similarDismiss", "similarBoth"};
+        const auto places = [&] {
+            QList<QRectF> rects;
+            for (const auto &name : choices)
+                rects << find(name)->mapRectToScene(find(name)->boundingRect());
+            return rects;
+        };
+        const auto highlighted = [&] {
+            QStringList names;
+            for (const auto &name : choices)
+                if (find(name)->property("primary").toBool())
+                    names << name;
+            return names;
+        };
+        const auto before = places();
+        QVERIFY(!find("similarAdvice") && highlighted().isEmpty());
+        const auto check = similarCheck(p->id, similarNotes(f.db, *p)->first());
+        const struct { QString choice, agent, why, text, button; } answers[] = {
+            {"replace", "claude", QString("The new one has the key. ").repeated(12).trimmed(), "Claude recommends keeping only the new suggestion.", "similarReplace"},
+            {"dismiss", "codex", "The key moved.", "Codex recommends keeping only the saved note.", "similarDismiss"},
+            {"both", "helper", "They cover two sheds.", "An agent recommends keeping both.", "similarBoth"}};
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        for (const auto &a : answers) {
+            VERIFY_OK(adviseSimilar(f.db, check, a.choice, a.why, a.agent));
+            QTRY_VERIFY_WITH_TIMEOUT(find("similarAdviceWhy") && find("similarAdviceWhy")->property("text").toString() == a.why, 6000);
+            QCOMPARE(find("similarAdvice")->property("text").toString(), a.text);
+            QCOMPARE(highlighted(), QStringList{a.button});
+            QTest::qWait(150);
+            QCOMPARE(places(), before);
+            QVERIFY(!find("similarMine")->property("truncated").toBool());
+            if (!shots.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(shots).filePath("similar-" + a.choice + ".png")));
+        }
+        // Dropped with the note's next edit, still in place.
+        VERIFY_OK(f.db.exec("DELETE FROM similar_advice"));
+        QTRY_VERIFY_WITH_TIMEOUT(!find("similarAdvice"), 6000);
+        QTest::qWait(150);
+        QCOMPARE(places(), before);
+        QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
+        click("similarBoth");
+        QTRY_COMPARE(f.store->proposal(p->id)->status, ProposalStatus::Accepted);
+        QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Active);
+    }
     void similarCard()
     {
         TestStore f;
@@ -4306,6 +4477,8 @@ class WindowTest : public QObject
         QVERIFY(mine->mapToScene({0, 0}).x() < theirs->mapToScene({0, 0}).x());
         QVERIFY(!find("dismiss-" + q->id) && !find("preview-" + q->id));
         QVERIFY(find("similarReplace") && find("similarBoth") && find("similarDismiss"));
+        // Nothing left to unfold, so no toggle.
+        QVERIFY(!find("details-" + q->id));
         // Each side's "Keep only this" sits inside that side's panel; Keep both sits below both.
         const auto inside = [&](QQuickItem *button, QQuickItem *panel) {
             const auto c = button->mapToScene(button->boundingRect().center());
@@ -4316,6 +4489,8 @@ class WindowTest : public QObject
         QCOMPARE(find("similarReplace")->property("text").toString(), "Keep only this");
         QVERIFY(find("similarBoth")->mapToScene({0, 0}).y() > mine->mapRectToScene(mine->boundingRect()).bottom());
         QVERIFY(inside(find("similarEdit"), mine));
+        if (const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS"); !shots.isEmpty())
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("similarCard.png")));
         click("similarReplace");
         QTRY_COMPARE(f.store->proposal(q->id)->status, ProposalStatus::Accepted);
         QCOMPARE(f.store->get(old->id)->status, MemoryStatus::Archived);

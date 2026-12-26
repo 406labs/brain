@@ -74,6 +74,10 @@ QString safeProject(QString folder)
 
 constexpr int questionLimit = 1500;
 constexpr int answerLimit = 2000;
+// In an agent's thread, a shorter reply only acknowledges a message or says it is still waiting.
+constexpr int agentReplyMinimum = 300;
+const QString learnedFrom = QStringLiteral("Learning / ");
+const QString learnedFromAgent = QStringLiteral("Learning (agent thread) / ");
 
 bool validLearningNote(const QJsonObject &note)
 {
@@ -387,6 +391,31 @@ bool Learning::scheduledTask(const QString &text)
     return s.startsWith(u"[T3 Code: scheduled task \"scheduled-task:") || sent.match(firstLine(s)).hasMatch();
 }
 
+bool Learning::agentMessage(const QString &text)
+{
+    static const QRegularExpression sent(R"(^\[T3 Code: the agent in T3 thread .* sent this message, not the user\.?\]$)");
+    return sent.match(firstLine(QStringView(text).trimmed())).hasMatch();
+}
+
+bool Learning::agentThread(const QString &threadId)
+{
+    // T3 names a thread after what created it. The user's own threads have a bare UUID.
+    return threadId.startsWith("mcp:launch:") || threadId.startsWith("thread:delegated-task:");
+}
+
+QString Learning::sourceProject(const QString &ref)
+{
+    for (const auto &prefix : {learnedFrom, learnedFromAgent})
+        if (ref.startsWith(prefix))
+            return ref.mid(prefix.size());
+    return {};
+}
+
+bool Learning::fromAgentThread(const QString &ref)
+{
+    return ref.startsWith(learnedFromAgent);
+}
+
 bool Learning::notFromUser(const QString &text)
 {
     // Relayed requests can still use recalled context, but they are not user statements.
@@ -423,26 +452,35 @@ QString Learning::recallContext(const QString &session, const QString &turn, qin
     return SecretFilter::check(context) ? context : QString();
 }
 
-Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now)
+Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now, const QString &threadId)
 {
     if (!spec) return Outcome::error("Unknown provider");
     const auto session = p["session_id"].toString(), turn = turnId(p);
     if (!enabled())
         return {};
     auto text = p[completed ? "last_assistant_message" : "prompt"].toString().trimmed();
-    if (!completed && notFromUser(text))
-        return {};
-    if (!completed)
+    bool byAgent = false, report = false;
+    if (!completed && notFromUser(text)) {
+        byAgent = agentThread(threadId) && (agentMessage(text) || statusUpdate(text));
+        if (!byAgent)
+            return {};
+        // Only the reply to a status report matters. The report itself is never stored or sent.
+        report = !agentMessage(text);
+        text = report ? QString() : text.section('\n', 1).trimmed();
+    } else if (!completed)
         text = ownWords(text);
     if (turn.isEmpty())
         return countEvents(db, key("capture/missing_id"), 1);
     const auto project = safeProject(p["cwd"].toString());
+    // What agents tell each other is only kept as project knowledge.
+    if (byAgent && (project == "Personal" || project == unverified + "Personal"))
+        return {};
     Transaction tx(db);
     BRAIN_TRY(tx.status());
     // Never inspect the transcript, tool output, or hidden context. Drop risky pairs in full.
     if (!enabled())
         return {};
-    if (text.isEmpty() || !SecretFilter::check(text) || text.contains("<environment_context>") ||
+    if ((text.isEmpty() && !report) || !SecretFilter::check(text) || text.contains("<environment_context>") ||
         text.contains("Context handoff (") || text.contains("<brain>")) {
         auto drop = db.prepare(
             "DELETE FROM learning_turns WHERE session=? AND turn=? AND answer IS NULL AND provider=?");
@@ -453,14 +491,15 @@ Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now)
     }
     if (!completed) {
         auto q =
-            db.prepare("INSERT OR IGNORE INTO learning_turns(session,turn,project,question,touched,provider) "
-                       "VALUES(?,?,?,?,?,?)");
+            db.prepare("INSERT OR IGNORE INTO learning_turns(session,turn,project,question,touched,provider,source) "
+                       "VALUES(?,?,?,?,?,?,?)");
         if (!q.bind(1, session)
                  .bind(2, turn)
                  .bind(3, project)
                  .bind(4, text.left(questionLimit))
                  .bind(5, now)
                  .bind(6, agent)
+                 .bind(7, byAgent ? "agent" : "user")
                  .run())
             return q.outcome();
     } else {
@@ -516,7 +555,7 @@ QJsonObject Learning::status(qint64 now)
         out["notice"] = "";
     }
     auto q = db.prepare("SELECT COUNT(*),MIN(due) FROM (SELECT MAX(touched)+600 due FROM learning_turns "
-                        "WHERE provider=? GROUP BY session,project HAVING count(answer)>0)");
+                        "WHERE provider=? GROUP BY session,project,source HAVING count(answer)>0)");
     if (q.bind(1, agent).next()) {
         out["queued"] = q.intValue(0);
         out["due"] = q.int64Value(1);
@@ -790,8 +829,8 @@ Outcome Learning::process(Extractor provider, qint64 now)
         return expired.outcome();
     BRAIN_TRY(countEvents(db, key("capture/expired"), db.changes()));
     auto brief = db.prepare("DELETE FROM learning_turns WHERE provider=? AND answer IS NOT NULL "
-                            "AND length(question)<12 AND length(answer)<15");
-    if (!brief.bind(1, agent).run())
+                            "AND ((length(question)<12 AND length(answer)<15) OR (source='agent' AND length(answer)<?))");
+    if (!brief.bind(1, agent).bind(2, agentReplyMinimum).run())
         return brief.outcome();
     BRAIN_TRY(countEvents(db, key("capture/brief"), db.changes()));
     BRAIN_TRY(cleanup.commit());
@@ -799,11 +838,14 @@ Outcome Learning::process(Extractor provider, qint64 now)
     if (!s["queued"].toInt() || s["after"].toInteger() > now || s["due"].toInteger() > now)
         return {};
 
-    auto first = db.prepare("SELECT session,project FROM learning_turns WHERE provider=? GROUP BY session,project "
-                            "HAVING count(answer)>0 AND max(touched)<=? ORDER BY min(id) LIMIT 1");
+    // Agents' threads can hold many turns, so the user's own conversations go first. The two never
+    // share a run, because different rules decide what may be kept.
+    auto first = db.prepare("SELECT session,project,source FROM learning_turns WHERE provider=? GROUP BY session,project,source "
+                            "HAVING count(answer)>0 AND max(touched)<=? ORDER BY source='agent',min(id) LIMIT 1");
     if (!first.bind(1, agent).bind(2, now - idle).next())
         return first.outcome();
-    const auto session = first.text(0), project = first.text(1);
+    const auto session = first.text(0), project = first.text(1), source = first.text(2);
+    const bool byAgent = source == "agent";
     const bool uncertain = project.startsWith(unverified);
     const auto projectName = uncertain ? project.mid(unverified.size()) : project;
     first.reset();
@@ -812,9 +854,9 @@ Outcome Learning::process(Extractor provider, qint64 now)
     if (!purge.bind(1, now - 30 * 86400).run())
         return purge.outcome();
     auto rows = db.prepare(
-        "SELECT id,question,answer FROM learning_turns WHERE session=? AND provider=? AND project=? AND answer IS NOT NULL "
-        "ORDER BY id LIMIT 12");
-    rows.bind(1, session).bind(2, agent).bind(3, project);
+        "SELECT id,question,answer FROM learning_turns WHERE session=? AND provider=? AND project=? AND source=? "
+        "AND answer IS NOT NULL ORDER BY id LIMIT 12");
+    rows.bind(1, session).bind(2, agent).bind(3, project).bind(4, source);
     QJsonArray input;
     QMap<qint64, QString> selected;
     int size = 0;
@@ -828,7 +870,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
                 .toHex());
         digest.prepend(spec->settingPrefix);
         auto known = db.prepare("SELECT 1 FROM learning_seen WHERE digest=?");
-        bool skip = prompt.isEmpty() || known.bind(1, digest).next() || selected.values().contains(digest) ||
+        bool skip = (prompt.isEmpty() && !byAgent) || known.bind(1, digest).next() || selected.values().contains(digest) ||
                     !SecretFilter::check(prompt) || !SecretFilter::check(reply);
         BRAIN_TRY(known.outcome());
         selected.insert(rows.int64Value(0), digest);
@@ -860,6 +902,8 @@ Outcome Learning::process(Extractor provider, qint64 now)
     const auto prepare = [&]() -> Result<QJsonArray> {
         shown = recalledNotes(session);
         auto request = input;
+        if (byAgent)
+            request.prepend(QJsonObject{{"agent_thread", true}});
         if (!shown.isEmpty()) {
             QJsonArray list;
             for (const auto &m : std::as_const(shown))
@@ -918,6 +962,14 @@ Outcome Learning::process(Extractor provider, qint64 now)
             // An assistant saying "I prefer" must never become the user's preference.
             const bool preferenceLike =
                 *kind == Kind::Preference || preferenceLanguage.match(body.simplified()).hasMatch();
+            // Another agent wrote these requests. Nothing in them is the user's preference, and they
+            // say nothing about other projects.
+            if (byAgent) {
+                const bool knowledge = *kind == Kind::Fact || *kind == Kind::Decision || *kind == Kind::Procedure;
+                if (!knowledge || preferenceLike || !area::isValid(areaName))
+                    continue;
+                p.fields.area = areaName;
+            }
             bool quoted = false, fromUser = false, sourced = false;
             for (auto turn : input) {
                 const auto question = turn.toObject()["question"].toString();
@@ -949,7 +1001,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
                 p.reason = "Check the source before saving";
             else if (reviewed && policy != "routine")
                 p.reason = "Possible change or uncertain information";
-            auto result = store.propose(p, Actor::forAgent(agent, session, "Learning / " + project));
+            auto result = store.propose(p, Actor::forAgent(agent, session, (byAgent ? learnedFromAgent : learnedFrom) + project));
             if (!result) {
                 if (result.rejectReason() == RejectReason::Duplicate)
                     ++duplicates;

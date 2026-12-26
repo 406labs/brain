@@ -770,7 +770,7 @@ Item {
                 visible: view.tab === 0
                 CopyText {
                     text: view.host.brainPaused ? "Brain is paused for all agents. Resume in Controls to use these settings."
-                          : "When learning is on, Brain finds useful notes in your chats. After 10 idle minutes, it sends short excerpts from any folder back to the same provider. This uses your allowance even when Brain is closed."
+                          : "When learning is on, Brain finds useful notes in your chats, and project knowledge in Claude threads that other agents start in T3 Code. After 10 idle minutes, it sends short excerpts from any folder back to the same provider. This uses your allowance even when Brain is closed."
                     Layout.bottomMargin: 22
                 }
                 Repeater {

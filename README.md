@@ -164,6 +164,8 @@ In both cases, only active, current Normal notes without files or detected crede
 
 The checks make mistakes. On a real library of about 460 notes, a single read was right about roughly 60% of the conflicts it flagged and all of the duplicates, which is why a second read is required and nothing changes without you.
 
+A new suggestion that resembles a saved note asks the same kind of question, so **Copy review prompt** covers those cards too. The agent recommends the new suggestion, the saved note or both. The pick appears below the choices, and editing the saved note discards it.
+
 ### Learning and project attribution
 
 Brain skips known next-message prediction requests, context handoffs and T3 agent relays. Scheduled T3 tasks and automatic status updates get no recall on their prompts, and Brain excludes them from learning. An agent in a scheduled task can still run `brain search`. The next enabled worker run also clears recognized automated entries from the temporary queue. Saved notes and suggestions are unaffected. Recognition uses specific message prefixes and can miss future formats.

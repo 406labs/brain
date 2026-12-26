@@ -476,7 +476,12 @@ int hook(QString op, QString agent)
     const bool omittedFolder = op == "stop" && !payload.contains("cwd");
     if (session.isEmpty() || (!omittedFolder && !QDir::isAbsolutePath(cwd)) || !providerFor(agent))
         return 0;
-    if (op == "prompt" && Learning::internalPrompt(payload["prompt"].toString()))
+    const auto &threadEnv = providerFor(agent)->threadEnv;
+    const auto thread = threadEnv.isEmpty() ? QString() : qEnvironmentVariable(threadEnv.toLatin1().constData());
+    const auto request = op == "prompt" ? payload["prompt"].toString() : QString();
+    const bool internal = Learning::internalPrompt(request);
+    // Learning reads what an agent asks for in a thread it runs. Recall stays quiet either way.
+    if (internal && !(Learning::agentThread(thread) && Learning::agentMessage(request)))
         return 0;
     bool start = op == "session-start";
     if (!start && op != "prompt" && op != "compact" && op != "stop")
@@ -491,15 +496,14 @@ int hook(QString op, QString agent)
     if (learning && (op == "prompt" || op == "stop")) {
         Database writer;
         if (writer.open(paths.databasePath(), {Database::Mode::ReadWrite, 45}))
-            (void)Learning(writer, agent).capture(payload, op == "stop", QDateTime::currentSecsSinceEpoch());
+            (void)Learning(writer, agent).capture(payload, op == "stop", QDateTime::currentSecsSinceEpoch(), thread);
     }
-    if (op == "stop" || !learner.recallConfigured())
+    if (op == "stop" || internal || !learner.recallConfigured())
         return 0;
     // A finished task or a PR check result is about work already under way. Its wording matched
     // unrelated notes, and a rule it surfaced came after the agent had acted.
-    if (op == "prompt")
-        if (const auto text = payload["prompt"].toString(); Learning::statusUpdate(text) || Learning::scheduledTask(text))
-            return 0;
+    if (Learning::statusUpdate(request) || Learning::scheduledTask(request))
+        return 0;
     if (!paths.ensureCacheDir())
         return 0;
     const QString key = Learning::recallStatePath(paths, agent, session);

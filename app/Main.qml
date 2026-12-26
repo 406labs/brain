@@ -265,6 +265,9 @@ ApplicationWindow {
     property int pending: 0
     // The agents' recommendations Activity shows now.
     property string recommendations: ""
+    // The same for suggestions beside a similar note, by the card's check.
+    property string similarAdvice: "{}"
+    readonly property var similarPicks: JSON.parse(similarAdvice)
     // Suggestions waiting for a decision, for the Activity header.
     property int suggestionCount: 0
     property bool editing: false
@@ -335,7 +338,7 @@ ApplicationWindow {
     function receipt(g) {
         const count = g.items.length + (g.items.length === 1 ? " note" : " notes");
         const by = g.acceptedBy === "auto" ? "Auto-saved" : g.acceptedBy === "agent" ? "Saved for you by " + caption(g.agent) : "Saved by you";
-        return by + "  ·  " + count + (g.decidedAt ? "  ·  " + Qt.formatDateTime(new Date(g.decidedAt), "MMM d") : "");
+        return by + (g.items[0]?.agentThread ? " from an agent’s thread" : "") + "  ·  " + count + (g.decidedAt ? "  ·  " + Qt.formatDateTime(new Date(g.decidedAt), "MMM d") : "");
     }
     // Where recall can use a note, in words rather than an area path.
     function reach(area) {
@@ -494,6 +497,10 @@ ApplicationWindow {
         if (check.advice === "keep") return by + "keeping both.";
         return by + "keeping only “" + sides.find(s => s.id !== check.advice).title.replace(/\.$/, "") + "”.";
     }
+    function similarAdviceText(pick) {
+        return !pick.choice ? "" : (pick.agent ? caption(pick.agent) : "An agent") + " recommends keeping "
+            + (pick.choice === "both" ? "both." : pick.choice === "replace" ? "only the new suggestion." : "only the saved note.");
+    }
     function settleCheck(m, choice) {
         const sides = m.check.sides;
         if (brain.settleCheck(m.id, choice, sides[0].rev, sides[1]?.rev || 0)) {
@@ -621,6 +628,7 @@ ApplicationWindow {
         if (inbox) {
             pending = brain.pending();
             recommendations = brain.recommendations();
+            similarAdvice = brain.similarAdvice();
         }
         if (page === 0 && !searching) {
             const rows = brain.browse(false,"active","")
@@ -970,6 +978,7 @@ ApplicationWindow {
             if ((page===0 || !visible) && !editing && !exportPicker.visible && !fileText.visible && brain.libraryChanged()) refresh(current.id)
             let value = brain.pending();
             const advice = inbox ? brain.recommendations() : recommendations;
+            if (inbox) similarAdvice = brain.similarAdvice();
             if ((value !== pending || advice !== recommendations) && inbox && !editing)
                 refresh(current.id, inbox);
             pending = value;
@@ -1572,18 +1581,13 @@ ApplicationWindow {
                             Item { visible: reviewMode === 1; Layout.fillWidth: true }
                         }
                         RowLayout {
-                            visible: inbox && reviewMode === 1 && activityTab === 0 && suggestionCount > 0
+                            visible: inbox && reviewMode === 1 && activityTab === 0 && readyRows.length > 1
                             Layout.fillWidth: true
                             Layout.leftMargin: 25; Layout.rightMargin: 15; Layout.topMargin: 6
-                            Hint {
-                                objectName: "activityCount"
-                                Layout.fillWidth: true
-                                text: suggestionCount + (suggestionCount === 1 ? " suggestion waiting" : " suggestions waiting")
-                            }
+                            Item { Layout.fillWidth: true }
                             Btn {
                                 // Bulk save lives with the queue; what needs you is still decided one by one.
                                 objectName: "saveAllReady"
-                                visible: readyRows.length > 1
                                 enabled: !editing
                                 quiet: true
                                 text: "Save all " + readyRows.length + " ready"
@@ -1914,7 +1918,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 wrapMode: Text.Wrap
                                 text: savedView ? (session.project || "") + "  ·  " + receipt(session)
-                                      : (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : session.items[0]?.check ? " compared your saved notes" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
+                                      : (session.folderGroup ? session.items.length + (session.items.length === 1 ? " note" : " notes") : session.project || "") + "  ·  " + caption(session.agent) + (session.imported ? " import" : session.items[0]?.check ? " compared your saved notes" : session.items[0]?.agentThread ? " thread run by an agent" : " session") + (session.date ? "  ·  " + Qt.formatDateTime(new Date(session.date), "MMM d, yyyy") : "")
                             }
                             Btn {
                                 visible: !!session.items[0]?.import_batch_id && (savedView || session.imported)
@@ -1924,7 +1928,7 @@ ApplicationWindow {
                             }
                             Btn {
                                 objectName: "copyReviewPrompt"
-                                visible: !!session.items[0]?.check
+                                visible: !!session.items[0]?.check || (!savedView && session.items.some(m => (m.similar || []).length))
                                 text: "Copy review prompt"
                                 quiet: true
                                 onClicked: brain.copy("decide")
@@ -2182,8 +2186,17 @@ ApplicationWindow {
                                 property var m: modelData
                                 // A similar note shows the two side by side, with its own choices.
                                 readonly property bool comparing: !savedView && (m.similar || []).length > 0
+                                // What an edit or a replacement would change. A forget's own text is already that note's.
+                                readonly property string before: !savedView && m.target_id && m.previous?.body !== m.body ? m.previous?.body || "" : ""
+                                // Text folds only when that hides a good part of it.
+                                property bool open: false
+                                readonly property int foldAbove: 6
+                                readonly property bool foldsText: !comparing && wholeText.lineCount > foldAbove
+                                readonly property bool foldsBefore: wholeBefore.lineCount > foldAbove
                                 width: ListView.view.width - 12
                                 spacing: 9
+                                Text { id: wholeText; visible: false; width: suggestion.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; font.pixelSize: 15; text: excerpt(suggestion.m) }
+                                Text { id: wholeBefore; visible: false; width: suggestion.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; font: beforeText.font; text: beforeText.text }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     Layout.topMargin: 9
@@ -2201,8 +2214,12 @@ ApplicationWindow {
                                     }
                                 }
                                 Txt {
-                                    visible: !!suggestion.m.target_id && details.visible
-                                    text: "Current memory\n" + (suggestion.m.previous?.body || "")
+                                    id: beforeText
+                                    objectName: "before-" + suggestion.m.id
+                                    visible: !!suggestion.before
+                                    text: suggestion.before ? "Current memory\n" + suggestion.before : ""
+                                    maximumLineCount: suggestion.foldsBefore && !suggestion.open ? 4 : 100000
+                                    elide: Text.ElideRight
                                     wrapMode: Text.Wrap
                                     color: muted
                                     Layout.fillWidth: true
@@ -2230,6 +2247,7 @@ ApplicationWindow {
                                         property bool full: false
                                         property bool cutMine: false
                                         property bool cutTheirs: false
+                                        readonly property var pick: similarPicks[modelData.check] || {}
                                         RowLayout {
                                             Layout.fillWidth: true
                                             Txt {
@@ -2328,6 +2346,7 @@ ApplicationWindow {
                                                             objectName: side.modelData.fresh ? "similarReplace" : "similarDismiss"
                                                             Layout.topMargin: 6
                                                             text: "Keep only this"
+                                                            primary: alike.pick.choice === (side.modelData.fresh ? "replace" : "dismiss")
                                                             onClicked: settleConflict(suggestion.m, alike.modelData,
                                                                                       side.modelData.fresh ? "replace" : "dismiss", true)
                                                         }
@@ -2339,25 +2358,66 @@ ApplicationWindow {
                                             objectName: "similarBoth"
                                             Layout.alignment: Qt.AlignHCenter
                                             text: "Keep both"
+                                            primary: alike.pick.choice === "both"
                                             onClicked: settleConflict(suggestion.m, alike.modelData, "both", true)
+                                        }
+                                        // Fixed height, as for findings: an answer that arrives moves no choice.
+                                        Flickable {
+                                            id: pickBox
+                                            objectName: "similarFooter"
+                                            Layout.fillWidth: true
+                                            Layout.minimumHeight: 104
+                                            Layout.maximumHeight: 104
+                                            clip: true
+                                            // The list keeps the scroll wheel unless there is more to read here.
+                                            interactive: contentHeight > height
+                                            contentHeight: pickBody.implicitHeight
+                                            ScrollBar.vertical: ScrollBar {}
+                                            ColumnLayout {
+                                                id: pickBody
+                                                width: pickBox.width - 12
+                                                spacing: 6
+                                                Hint {
+                                                    visible: !alike.pick.choice
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    text: "Not sure? Copy the review prompt and paste it into an agent in this project. Its recommendation appears here."
+                                                }
+                                                Txt {
+                                                    objectName: "similarAdvice"
+                                                    visible: !!alike.pick.choice
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    font.weight: Font.DemiBold
+                                                    text: similarAdviceText(alike.pick)
+                                                }
+                                                Txt {
+                                                    objectName: "similarAdviceWhy"
+                                                    visible: !!alike.pick.choice
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.Wrap
+                                                    text: alike.pick.why || ""
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 Txt {
                                     objectName: "preview-" + suggestion.m.id
-                                    visible: !details.visible && !suggestion.comparing && text !== suggestion.m.title && text !== session.title
+                                    visible: suggestion.foldsText && !suggestion.open
                                     text: excerpt(suggestion.m).replace(/\s+/g, " ")
-                                    maximumLineCount: 2
+                                    maximumLineCount: 3
+                                    elide: Text.ElideRight
                                     wrapMode: Text.Wrap
                                     font.pixelSize: 15
                                     Layout.fillWidth: true
                                 }
                                 TextEdit {
                                     objectName: "full-" + suggestion.m.id
-                                    visible: details.visible && !suggestion.comparing
+                                    visible: !suggestion.comparing && (suggestion.open || !suggestion.foldsText) && !!text && text !== suggestion.m.title && text !== session.title
                                     readOnly: true
                                     selectByMouse: true
-                                    text: visible ? excerpt(suggestion.m) : ""
+                                    text: wholeText.text
                                     color: ink
                                     textFormat: TextEdit.PlainText
                                     font.pixelSize: 15
@@ -2365,14 +2425,16 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                 }
                                 RowLayout {
+                                    visible: !suggestion.comparing || suggestion.foldsBefore
                                     Layout.fillWidth: true
                                     Layout.topMargin: 4
                                     Layout.bottomMargin: 9
                                     Btn {
+                                        visible: suggestion.foldsText || suggestion.foldsBefore
                                         quiet: true
                                         objectName: "details-" + suggestion.m.id
-                                        text: details.visible ? "Show less" : "Show more"
-                                        onClicked: details.visible = !details.visible
+                                        text: suggestion.open ? "Show less" : "Show more"
+                                        onClicked: suggestion.open = !suggestion.open
                                     }
                                     Item {
                                         Layout.fillWidth: true
@@ -2411,19 +2473,6 @@ ApplicationWindow {
                                                 decide(suggestion.m, "accept");
                                         }
                                     }
-                                }
-                                Txt {
-                                    id: details
-                                    visible: false
-                                    Layout.fillWidth: true
-                                    Layout.bottomMargin: 12
-                                    color: muted
-                                    font.pixelSize: 13
-                                    wrapMode: Text.Wrap
-                                    objectName: "details-text-" + suggestion.m.id
-                                    // The banner above already says suggestions are invisible to agents.
-                                    text: ["Used in  " + reach(suggestion.m.area),
-                                           !savedView ? "" : suggestion.m.sensitivity === "private" ? "Private: agents see it only when they search for it in a personal folder." : suggestion.m.sensitivity === "sealed" ? "Hidden from agents." : "Agents can recall it there."].filter(x => x).join("\n")
                                 }
                                 Rule {}
                             }

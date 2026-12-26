@@ -293,6 +293,23 @@ ALTER TABLE note_checks_new RENAME TO note_checks;
 CREATE UNIQUE INDEX note_checks_pair ON note_checks(note_id, coalesce(other_id, ''));
 CREATE INDEX note_checks_other ON note_checks(other_id);
 )sql"},
+        {10, R"sql(
+-- 'agent': another agent's message or a status report started the turn, in a thread an agent runs.
+ALTER TABLE learning_turns ADD COLUMN source TEXT NOT NULL DEFAULT 'user' CHECK(source IN ('user','agent'));
+)sql"},
+        {11, R"sql(
+-- An agent's pick for a suggestion shown beside a similar saved note. It counts only while the note
+-- keeps the revision the agent read; a suggestion's own text never changes.
+CREATE TABLE similar_advice(
+  proposal_id TEXT NOT NULL REFERENCES proposals(id),
+  memory_id TEXT NOT NULL REFERENCES memories(id),
+  memory_rev INTEGER NOT NULL,
+  choice TEXT NOT NULL CHECK(choice IN ('replace','both','dismiss')),
+  why TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  PRIMARY KEY(proposal_id, memory_id)
+);
+)sql"},
     };
     return list;
 }

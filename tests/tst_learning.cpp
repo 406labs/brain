@@ -44,13 +44,17 @@ class LearningTest : public QObject
         VERIFY_OK(l.capture(p, false, now));
         VERIFY_OK(l.capture(p, true, now + 10));
     }
-    QByteArray hook(TestStore &f, const QString &agent, const QString &op, const QJsonObject &turn)
+    QByteArray hook(TestStore &f, const QString &agent, const QString &op, const QJsonObject &turn, const QString &thread = {})
     {
         QProcess p;
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert("CODEX_HOME", f.env.root() + "/codex");
         env.insert("CLAUDE_CONFIG_DIR", f.env.root() + "/claude");
         env.remove("BRAIN_EXTRACTING");
+        // The tests may themselves run in a T3 thread.
+        env.remove("T3CODE_THREAD_ID");
+        if (!thread.isEmpty())
+            env.insert("T3CODE_THREAD_ID", thread);
         p.setProcessEnvironment(env);
         p.start(CLI_PATH, {"hook", op, "--agent", agent});
         if (p.waitForStarted()) {
@@ -874,6 +878,138 @@ class LearningTest : public QObject
             QCOMPARE(learner.status(now)["queued"].toInt(), 1);
             QCOMPARE(learner.status(now)["capture"].toObject()["waiting"].toInt(), 0);
         }
+    }
+    static QString fromAgent(const QString &text)
+    {
+        return "[T3 Code: the agent in T3 thread \"500d6792\" sent this message, not the user.]\n\n" + text;
+    }
+    // Long enough to be a report rather than an acknowledgement.
+    static QString finding(const QString &text) { return text + " " + QString(300, 'x'); }
+    void agentThreadsAreRecognized()
+    {
+        QVERIFY(Learning::agentThread("mcp:launch:05e426ac"));
+        QVERIFY(Learning::agentThread("thread:delegated-task:command%3Amcp"));
+        QVERIFY(!Learning::agentThread(""));
+        QVERIFY(!Learning::agentThread("500d6792-5090-48f7-aa5a-7bc898dc4c8c"));
+        QVERIFY(!Learning::agentThread("thread:project:9c250d40"));
+        QVERIFY(Learning::agentMessage(fromAgent("Fix it.")));
+        QVERIFY(!Learning::agentMessage("Fix it.\n" + fromAgent("Fix it.")));
+        QVERIFY(!Learning::agentMessage("[T3 Code: scheduled task \"x\" sent this prompt, not the user typing in this chat.]"));
+        QCOMPARE(Learning::sourceProject("Learning / orchard"), "orchard");
+        QCOMPARE(Learning::sourceProject("Learning (agent thread) / orchard"), "orchard");
+        QCOMPARE(Learning::sourceProject("/some/file.md"), "");
+        QVERIFY(Learning::fromAgentThread("Learning (agent thread) / orchard"));
+        QVERIFY(!Learning::fromAgentThread("Learning / orchard"));
+    }
+    void agentThreadsAreCaptured()
+    {
+        const QString theirs = "mcp:launch:05e426ac", users = "500d6792-5090-48f7-aa5a-7bc898dc4c8c";
+        const QString status = "<task-notification>\n<summary>Build finished</summary>";
+        const QString scheduled = "[T3 Code: scheduled task \"nightly\" sent this prompt, not the user typing in this chat.]\n\nCheck CI.";
+        for (const auto &spec : providers()) {
+            TestStore f;
+            Learning learner(f.db, spec.id);
+            VERIFY_OK(learner.configure("enable"));
+            const auto project = f.env.root() + "/orchard";
+            QVERIFY(QDir().mkpath(project + "/.git"));
+            int n = 0;
+            auto send = [&](const QString &prompt, const QString &thread, const QString &cwd) {
+                auto turn = payload();
+                turn[spec.turnField] = QString::number(++n);
+                turn["cwd"] = cwd;
+                turn["prompt"] = prompt;
+                turn["last_assistant_message"] = "Reply " + QString::number(n);
+                // Recall still ignores them.
+                QVERIFY(hook(f, spec.id, "prompt", turn, thread).isEmpty());
+                QVERIFY(hook(f, spec.id, "stop", turn, thread).isEmpty());
+            };
+            send(fromAgent("Fix the pump."), theirs, project);
+            send(status, theirs, project);
+            send(scheduled, theirs, project);
+            send(fromAgent("Outside a project."), theirs, "/");
+            // A report that reaches the user's own thread is not a request there.
+            send(fromAgent("I fixed the pump."), users, project);
+            send(status, users, project);
+            send(fromAgent("No thread id."), {}, project);
+            send("Which rows did you prune?", theirs, project);
+            QStringList rows;
+            auto q = f.db.prepare("SELECT source,question,answer FROM learning_turns WHERE provider=? ORDER BY id");
+            q.bind(1, spec.id);
+            while (q.next())
+                rows << q.text(0) + "|" + q.text(1) + "|" + q.text(2);
+            QStringList expected{"user|Which rows did you prune?|Reply 8"};
+            // Codex has no reliable thread id, so its agent-run threads stay out.
+            if (spec.id == "claude")
+                expected = QStringList{"agent|Fix the pump.|Reply 1", "agent||Reply 2"} + expected;
+            QCOMPARE(rows, expected);
+        }
+    }
+    void agentThreadsTeachOnlyProjectKnowledge()
+    {
+        TestStore f;
+        Learning learner(f.db, "claude");
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(learner.configure("routine"));
+        const auto project = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(project + "/.git"));
+        const QString cause = "The pump stalls because the relay opens before the valve.";
+        const QString wish = "I prefer tabs in every orchard file.";
+        int n = 0;
+        auto say = [&](const QString &prompt, const QString &reply, const QString &thread, qint64 at) {
+            auto turn = payload();
+            turn["prompt_id"] = QString::number(++n);
+            turn["cwd"] = project;
+            turn["prompt"] = prompt;
+            turn["last_assistant_message"] = reply;
+            VERIFY_OK(learner.capture(turn, false, at, thread));
+            VERIFY_OK(learner.capture(turn, true, at + 1, thread));
+        };
+        const QString theirs = "mcp:launch:05e426ac";
+        say(fromAgent("Find the cause. " + wish), finding(cause), theirs, 100);
+        say("<task-notification>\n<summary>Secret build name</summary>", finding("Merged. The valve now waits for the relay."), theirs, 110);
+        say(fromAgent("Thanks."), "Understood. I will wait.", theirs, 120);
+        // The user types in the same thread, later. Their turn goes first, in a run of its own.
+        say("Which rows did you prune?", "The northern rows.", theirs, 130);
+        auto item = [&](const QString &kind, const QString &body, const QString &quote, const QString &scope) {
+            auto o = note(body);
+            o["kind"] = kind;
+            o["quote"] = quote;
+            o["scope"] = scope;
+            return o;
+        };
+        QList<QJsonArray> sent;
+        Extractor worker{[] { return Allowance{}; }, [&](QJsonArray input) {
+            sent << input;
+            if (sent.size() == 1)
+                return QJsonObject{{"memories", QJsonArray{}}};
+            return QJsonObject{{"memories", QJsonArray{
+                item("fact", cause, cause, "global"),
+                item("preference", wish, wish, "global"),
+                item("fact", wish, wish, "project"),
+                item("reference", "The pump manual is in the shed cupboard.", cause, "project")}}};
+        }, "claude"};
+        VERIFY_OK(learner.process(worker, 900));
+        VERIFY_OK(learner.process(worker, 901));
+        VERIFY_OK(learner.process(worker, 902));
+        QCOMPARE(sent.size(), 2);
+        QCOMPARE(sent[0].size(), 1);
+        QCOMPARE(sent[0][0].toObject()["question"].toString(), "Which rows did you prune?");
+        // The flag, then two reports. The acknowledgement is dropped and the notification never leaves.
+        QCOMPARE(sent[1].size(), 3);
+        QVERIFY(sent[1][0].toObject()["agent_thread"].toBool());
+        QCOMPARE(sent[1][2].toObject()["question"].toString(), "");
+        QVERIFY(!QJsonDocument(sent[1]).toJson().contains("Secret build name"));
+        const auto saved = f.store->list();
+        VERIFY_OK(saved);
+        QCOMPARE(saved->size(), 1);
+        QCOMPARE(saved->first().body, cause);
+        // A claim about every project still only counts for the thread's own.
+        QCOMPARE(saved->first().area, "project/orchard");
+        QCOMPARE(saved->first().sourceRef.value_or(""), "Learning (agent thread) / orchard");
+        ProposalFilter all;
+        all.status.reset();
+        QCOMPARE(f.store->proposals(all)->size(), 1);
+        QCOMPARE(learner.status(910)["queued"].toInt(), 0);
     }
     void extractionPromptDoesNotInviteEmptyRuns()
     {
