@@ -74,10 +74,12 @@ class Learning
     // The project is empty for a note that wasn't learned.
     static QString sourceProject(const QString &ref);
     static bool fromAgentThread(const QString &ref);
-    // The area that notes about this project go to. Not always a valid one.
+    // The area that notes about this project go to, for a project as sourceProject() returns it. Not
+    // always a valid one, and empty for a conversation outside any project.
     static QString projectArea(const QString &project);
     // Wording that speaks for a person ("I prefer"), or credits the user with a wish ("the user wants").
     // The extractor often calls these facts, but only the user knows whether they hold.
+    // A backstop: these can't list every way to say it.
     static bool preferenceWording(const QString &text);
     static bool creditsUser(const QString &text);
     // A prompt that quotes earlier replies: the user's own words (including comments on the

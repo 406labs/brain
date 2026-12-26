@@ -36,8 +36,7 @@ struct Library {
 // A note learned in an excluded project can be filed as general, so its source counts too.
 bool excluded(const QString &where, const QString &sourceRef, const QStringList &areas)
 {
-    const auto project = Learning::sourceProject(sourceRef);
-    const auto from = project.isEmpty() ? where : Learning::projectArea(project);
+    const auto from = Learning::projectArea(Learning::sourceProject(sourceRef));
     return std::any_of(areas.cbegin(), areas.cend(),
                        [&](const QString &a) { return area::isAtOrUnder(where, a) || area::isAtOrUnder(from, a); });
 }
@@ -295,7 +294,8 @@ QString suggestionsPrompt(const QString &cli)
         "would not quickly find in the code. Lasting decisions and their reasons, procedures, traps and limits qualify.\n"
         "5. Dismiss duplicates of a saved note, bugs that are fixed, progress and test results, plans that were carried out, "
         "and claims that turn out wrong. If several suggestions say the same, save the best one and dismiss the others.\n"
-        "6. Leave out of the plan what looks valuable but can't be checked. It stays in Activity.\n\n"
+        "6. Leave out of the plan anything that says what I prefer, like or want, however it is worded and whatever its kind: "
+        "only I can confirm that. Also leave out what looks valuable but can't be checked. Both stay in Activity.\n\n"
         "Write the plan as a JSON file:\n"
         "{\"suggestions\":[{\"id\":\"p_…\",\"action\":\"save\",\"why\":\"the reason, in one short sentence\"},"
         "{\"id\":\"p_…\",\"action\":\"dismiss\",\"why\":\"…\"}]}\n\n"

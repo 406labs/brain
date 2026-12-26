@@ -138,6 +138,35 @@ class AuditTest : public QObject
         const auto r = decideSuggestions(f.db, verdicts({verdict(p, "save")}), automatic(), f.clock);
         VERIFY_OK(r);
         QCOMPARE((*r)["saved"].toInt(), 0);
+
+        const auto from = [&](const QString &source) {
+            auto mark = f.db.prepare("UPDATE memories SET source_ref=?,sensitivity='private' WHERE id=?");
+            QVERIFY(mark.bind(1, source).bind(2, note.id).run());
+        };
+        from("Learning / Unverified / orchard");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+        // "Personal" means outside any project, not a repository with that name.
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/personal"));
+        from("Learning / Personal");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 1);
+        from("Learning / personal");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+    }
+    void runsAreListedNewestFirst()
+    {
+        TestStore f;
+        QStringList keys;
+        for (int i = 0; i < 12; ++i) {
+            const auto p = suggested(f, QString("Row %1 holds plum trees.").arg(i));
+            const auto done = decideSuggestions(f.db, verdicts({verdict(p, "dismiss")}), automatic(), f.clock);
+            VERIFY_OK(done);
+            keys.prepend((*done)["batch"].toString());
+        }
+        QStringList listed;
+        const auto runs = decisionRuns(f.db);
+        for (const auto &run : *runs)
+            listed << run.key;
+        QCOMPARE(listed, keys);
     }
     void suggestionsShowTheNotesTheyResemble()
     {

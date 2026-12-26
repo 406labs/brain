@@ -173,7 +173,9 @@ Result<QList<DecisionRun>> decisionRuns(Database &db)
 {
     QList<DecisionRun> runs;
     auto q = db.prepare("SELECT d.value, u.key IS NOT NULL FROM settings d "
-                        "LEFT JOIN settings u ON u.key='batch-undone/'||substr(d.key,?1) WHERE d.key GLOB ?2");
+                        "LEFT JOIN settings u ON u.key='batch-undone/'||substr(d.key,?1) WHERE d.key GLOB ?2 "
+                        // Runs within one second tie, and rowid keeps the order they were saved in.
+                        "ORDER BY json_extract(d.value,'$.at') DESC, d.rowid DESC");
     q.bind(1, int(decidedPrefix.size()) + 1).bind(2, decidedPrefix + "*");
     while (q.next()) {
         auto run = decisionRun(q.text(0));
@@ -182,7 +184,6 @@ Result<QList<DecisionRun>> decisionRuns(Database &db)
     }
     if (q.failed())
         return q.outcome();
-    std::stable_sort(runs.begin(), runs.end(), [](const DecisionRun &a, const DecisionRun &b) { return a.at > b.at; });
     return runs;
 }
 

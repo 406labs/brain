@@ -418,7 +418,10 @@ bool Learning::fromAgentThread(const QString &ref)
 
 QString Learning::projectArea(const QString &project)
 {
-    return "project/" + project.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
+    const auto name = project.startsWith(unverified) ? project.mid(unverified.size()) : project;
+    if (name.isEmpty() || name == "Personal")
+        return {};
+    return "project/" + name.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
 }
 
 bool Learning::preferenceWording(const QString &text)
