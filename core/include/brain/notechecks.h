@@ -78,6 +78,8 @@ public:
     Result<QList<NoteFinding>> open(bool hints = false);
     // choice is "keep" or the id of the note to archive. Revisions are those the owner saw.
     Outcome settle(qint64 id, const QString &choice, int noteRev, int otherRev = 0);
+    // Takes back a "keep". False if the finding is gone, for example because a note changed since.
+    Result<bool> reopen(qint64 id);
     // Records what an agent recommends for an open finding, replacing an earlier recommendation. The
     // notes stay as they are: only settle() acts. It lasts until either note gets a new revision, even
     // one that restores the old text.

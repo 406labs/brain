@@ -31,8 +31,9 @@ Result<QJsonArray> auditNotes(Database &db, const QString &area, bool allowPriva
 // example from threads that only agents read. A strong agent decides these, so the owner doesn't have to.
 // This is the prompt for that. It reads only the suggestions, so it can run far more often than an audit.
 QString suggestionsPrompt(const QString &cli);
-// The oldest suggestions an agent may decide, each with the saved notes it resembles. `for_user` counts
-// the rest: imports, preferences, and whatever is private or needs the owner's own decision.
+// The oldest suggestions an agent may decide, each with the saved notes it resembles, and the newest
+// findings of NoteChecks with their notes in full. `for_user` counts the rest: imports, preferences,
+// and whatever is private or needs the owner's own decision.
 Result<QJsonObject> auditSuggestions(Database &db);
 
 struct AuditRun {
@@ -66,9 +67,11 @@ Result<QJsonObject> parseAuditPlan(const QByteArray &json);
 Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const AuditRun &run,
                                const Clock &clock = SystemClock::instance());
 
-// Applies {"suggestions":[{"id","action":"save"|"dismiss"|"leave","why"}]} to what auditSuggestions() offers.
-// undoBatch() archives what was saved and returns what was dismissed to Activity, where it then stays
-// for the owner. What a run leaves is the owner's too.
+// Applies {"suggestions":[{"id","action":"save"|"dismiss"|"leave","why"}],
+// "checks":[{"check","action":"keep_both"|"leave","why","recommend"}]} to what auditSuggestions() offers.
+// A check whose notes need correcting goes through applyAudit() instead: the finding ends with the text.
+// undoBatch() archives what was saved, and returns what was dismissed or kept to Activity, where it then
+// stays for the owner. What a run leaves is the owner's too.
 Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, const AuditRun &run,
                                       const Clock &clock = SystemClock::instance());
 } // namespace brain

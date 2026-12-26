@@ -49,8 +49,8 @@ Result<QJsonObject> undoBatch(Database &db, const QString &key);
 // records its own run. undoBatch() takes its key.
 struct DecisionRun {
     QString key, at, model;
-    int saved = 0, dismissed = 0;
-    QStringList proposalIds;
+    int saved = 0, dismissed = 0, keptBoth = 0;
+    QStringList ids;  // suggestions, and note checks as "check/<id>"
     QStringList left; // it handed these to the owner, undecided
     bool undone = false;
 };

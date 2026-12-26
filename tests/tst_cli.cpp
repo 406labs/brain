@@ -728,6 +728,8 @@ class CliTest : public QObject
         call({"audit", "apply", "-", "--model", "claude-opus-5-6", "--approved", "Yes.", "--private"}, 2, verdict);
         QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 0, verdict).object()["dismissed"].toInt(), 0);
         QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 0,
+                      "{\"checks\":[{\"check\":999,\"action\":\"keep_both\",\"why\":\"Both hold.\"}]}").object()["kept_both"].toInt(-1), 0);
         // A run can be found and undone even if the agent lost its output.
         QCOMPARE(json({"audit", "history"}).array().size(), 0);
         {
