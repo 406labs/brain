@@ -129,9 +129,11 @@ private slots:
         Database db;
         VERIFY_OK(db.open(env.databasePath()));
         QCOMPARE(count(db, "SELECT tokens FROM learning_runs WHERE id=17 AND provider='claude'"), 231);
-        VERIFY_OK(db.exec("INSERT INTO learning_turns VALUES(3,'s','t','p','three','answer',12,'future')"));
+        // Everything queued before agent-run threads counted came from the user.
+        QCOMPARE(count(db, "SELECT count(*) FROM learning_turns WHERE source='user'"), 2);
+        VERIFY_OK(db.exec("INSERT INTO learning_turns VALUES(3,'s','t','p','three','answer',12,'future','agent')"));
         QCOMPARE(count(db, "SELECT count(*) FROM learning_turns WHERE session='s' AND turn='t'"), 3);
-        QVERIFY(!db.exec("INSERT INTO learning_turns VALUES(4,'s','t','p','x','answer',12,'claude')"));
+        QVERIFY(!db.exec("INSERT INTO learning_turns VALUES(4,'s','t','p','x','answer',12,'claude','user')"));
     }
     void freshDatabaseHasTheWholeSchema();
     void freshDatabaseUsesWalAndForeignKeys();
@@ -166,14 +168,14 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
 
     const auto version = db.schemaVersion();
     VERIFY_OK(version);
-    QCOMPARE(*version, 9);
-    QCOMPARE(Database::latestSchemaVersion(), 9);
+    QCOMPARE(*version, 11);
+    QCOMPARE(Database::latestSchemaVersion(), 11);
     QCOMPARE(count(db, "SELECT count(*) FROM settings"), 0);
 
     const QStringList tables = names(db, "table");
     for (const char *table : {"memories", "revisions", "proposals", "embeddings", "scope_rules", "import_batches",
                               "settings", "memories_fts", "documents", "document_text", "recall_counts",
-                              "recall_days", "note_checks"}) {
+                              "recall_days", "note_checks", "similar_advice"}) {
         QVERIFY2(tables.contains(QLatin1String(table)), table);
     }
 
@@ -866,7 +868,7 @@ void MigrationsTest::upgradeKeepsExistingSuggestionsOutOfNotifications()
 
     Database db;
     VERIFY_OK(db.open(env.databasePath()));
-    QCOMPARE(*db.schemaVersion(), 9);
+    QCOMPARE(*db.schemaVersion(), 11);
     QCOMPARE(pragmaText(db, "SELECT value FROM settings WHERE key = 'notify/cursor'"), QStringLiteral("2"));
 }
 

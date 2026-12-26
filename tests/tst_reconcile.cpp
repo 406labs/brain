@@ -307,6 +307,147 @@ class ReconcileTest : public QObject
         QVERIFY(resolveConflict(f.db, unrelated->id, other->id, "replace", 1).outcome().isConflict());
         QCOMPARE(f.store->get(other->id)->status, MemoryStatus::Active);
     }
+    void similarAdviceOnlyAdvises()
+    {
+        TestStore f;
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        auto p = f.store->propose(addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.", "project/garden"),
+                                  Actor::forAgent("codex", "s"));
+        VERIFY_OK(p);
+        const auto everywhere = [](const QString &) { return true; };
+        const auto cards = [&] { return *similarCards(f.db, everywhere, false); };
+        QCOMPARE(cards().size(), 1);
+        const auto check = cards().first().check;
+        QVERIFY(!cards().first().advice);
+
+        VERIFY_OK(adviseSimilar(f.db, check, "replace", "It adds\nthe mint.", "codex"));
+        QCOMPARE(cards().first().advice->choice, "replace");
+        QCOMPARE(cards().first().advice->why, "It adds the mint.");
+        // A second look replaces the first.
+        VERIFY_OK(adviseSimilar(f.db, check, "both", "Two beds.", "claude"));
+        QCOMPARE(similarAdvice(f.db)->size(), 1);
+        QCOMPARE(cards().first().advice->choice, "both");
+        QCOMPARE(cards().first().advice->agent, "claude");
+        QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
+        QCOMPARE(f.store->get(old->id)->rev, 1);
+
+        QVERIFY(adviseSimilar(f.db, check, "keep", "Fine.", "claude").isRejected());
+        QVERIFY(adviseSimilar(f.db, check, "both", " ", "claude").isRejected());
+        QVERIFY(adviseSimilar(f.db, check, "both", QString(301, 'x'), "claude").isRejected());
+        QVERIFY(adviseSimilar(f.db, check, "both", "The key is ghp_" + QString("a1B2c3D4e5F6").repeated(3), "claude").isRejected());
+        QVERIFY(adviseSimilar(f.db, check, "both", "Fine.", "two\nlines").isRejected());
+        QVERIFY(adviseSimilar(f.db, p->id + "/m_00000000/1", "both", "Fine.", "claude").isNotFound());
+        QCOMPARE(cards().first().advice->why, "Two beds.");
+
+        // Only what the folder may read is listed; the rest is counted.
+        int outside = 0;
+        QVERIFY(similarCards(f.db, [](const QString &area) { return area == "general"; }, true, &outside)->isEmpty());
+        QCOMPARE(outside, 1);
+
+        // An edited note drops the advice, and an answer about the old text can't land on the new one.
+        MemoryFields retitle;
+        retitle.title = "Herb garden";
+        VERIFY_OK(f.store->update(old->id, 1, retitle, theUser()));
+        QVERIFY(similarAdvice(f.db)->isEmpty() && !cards().first().advice);
+        QVERIFY(adviseSimilar(f.db, check, "both", "Too late.", "claude").isNotFound());
+        VERIFY_OK(adviseSimilar(f.db, cards().first().check, "dismiss", "Same herbs.", "claude"));
+
+        // A private note is counted, not listed, unless private notes are allowed here.
+        MemoryFields hide;
+        hide.sensitivity = Sensitivity::Private;
+        VERIFY_OK(f.store->update(old->id, 2, hide, theUser()));
+        outside = 0;
+        QVERIFY(similarCards(f.db, everywhere, false, &outside)->isEmpty());
+        QCOMPARE(outside, 1);
+        QCOMPARE(similarCards(f.db, everywhere, true)->size(), 1);
+        const auto last = similarCards(f.db, everywhere, true)->first().check;
+        VERIFY_OK(adviseSimilar(f.db, last, "dismiss", "Same herbs.", "claude"));
+
+        VERIFY_OK(resolveConflict(f.db, p->id, old->id, "dismiss"));
+        QVERIFY(similarAdvice(f.db)->isEmpty() && cards().isEmpty());
+        QVERIFY(adviseSimilar(f.db, last, "both", "Already decided.", "claude").isNotFound());
+
+        // A suggestion that would be saved private counts the same way, and a sealed one is never listed.
+        auto shed = f.store->create(draft("The tool shed behind the garden holds rakes, spades and hoses.", "project/garden"), theUser());
+        VERIFY_OK(shed);
+        auto quiet = addRequest("The tool shed behind the garden holds rakes, spades, hoses and shears.", "project/garden");
+        quiet.fields.sensitivity = Sensitivity::Private;
+        VERIFY_OK(f.store->propose(quiet, Actor::forAgent("codex", "s")));
+        outside = 0;
+        QVERIFY(similarCards(f.db, everywhere, false, &outside)->isEmpty());
+        QCOMPARE(outside, 1);
+        QCOMPARE(similarCards(f.db, everywhere, true)->size(), 1);
+    }
+    void suggestionStampFollowsTheQueue()
+    {
+        TestStore f;
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        auto target = f.store->create(draft("Sensors report hourly.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        VERIFY_OK(target);
+        QStringList stamps{*suggestionStamp(f.db)};
+        const auto moved = [&] {
+            const auto next = *suggestionStamp(f.db);
+            const bool fresh = !stamps.contains(next) && next == *suggestionStamp(f.db);
+            stamps << next;
+            return fresh;
+        };
+        auto r = addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.", "project/garden");
+        r.action = ProposalAction::Update;
+        r.targetId = target->id;
+        auto p = f.store->propose(r, Actor::forAgent("codex", "s"));
+        VERIFY_OK(p);
+        QVERIFY(moved());
+        MemoryFields retitle;
+        retitle.title = "Renamed";
+        VERIFY_OK(f.store->update(old->id, 1, retitle, theUser()));
+        QVERIFY(moved());
+        VERIFY_OK(f.store->update(target->id, 1, retitle, theUser()));
+        QVERIFY(moved());
+        // One decided and one new: the count is the same, the queue is not.
+        VERIFY_OK(f.store->reject(p->id, theUser(), {}));
+        VERIFY_OK(f.store->propose(addRequest("The rain barrel collects water from the greenhouse roof.", "project/garden"), Actor::forAgent("codex", "s")));
+        QVERIFY(moved());
+    }
+    void similarAdviceFollowsTheEditedNote()
+    {
+        TestStore f;
+        const auto pair = [&](const QString &targetArea) {
+            auto target = f.store->create(draft("Sensors report hourly.", targetArea), theUser());
+            auto p = addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.", "project/garden");
+            p.action = ProposalAction::Update;
+            p.targetId = target->id;
+            return std::make_pair(target->id, *f.store->propose(p, Actor::forAgent("codex", "s")));
+        };
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        const auto garden = [](const QString &area) { return area == "project/garden"; };
+        const auto everywhere = [](const QString &) { return true; };
+
+        // The note it edits belongs to a project this folder can't read.
+        const auto foreign = pair("project/harbour");
+        QVERIFY(foreign.second.flags.contains(flags::similarTo(old->id)));
+        int outside = 0;
+        QVERIFY(similarCards(f.db, garden, true, &outside)->isEmpty());
+        QCOMPARE(outside, 1);
+        QCOMPARE(similarCards(f.db, everywhere, false)->size(), 1);
+        VERIFY_OK(f.store->reject(foreign.second.id, theUser(), {}));
+
+        const auto own = pair("project/garden");
+        const auto check = similarCards(f.db, garden, false)->first().check;
+        VERIFY_OK(adviseSimilar(f.db, check, "both", "Both hold.", "claude"));
+        QCOMPARE(similarAdvice(f.db)->size(), 1);
+        // Sealed, it is hidden even where private notes are allowed, and the edit no longer fits it.
+        MemoryFields hide;
+        hide.sensitivity = Sensitivity::Sealed;
+        VERIFY_OK(f.store->update(own.first, 1, hide, theUser()));
+        outside = 0;
+        QVERIFY(similarCards(f.db, everywhere, true, &outside)->isEmpty());
+        QCOMPARE(outside, 1);
+        QVERIFY(similarAdvice(f.db)->isEmpty());
+        QVERIFY(adviseSimilar(f.db, check, "both", "Too late.", "claude").isNotFound());
+    }
     void staleConflictCardChangesNothing()
     {
         TestStore f;

@@ -49,7 +49,7 @@ const QMap<QString, QString> usage{
               "[--area A] [--agent NAME] — accept takes [--reviewed] [--on-behalf WHY] | reject ID... [--reason R] | "
               "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
-    {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (advice for the user, who decides in Activity)"},
+    {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (findings and suggestions like a saved note; advice for the user, who decides in Activity)"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
     {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
     {"backup", ""},
@@ -462,7 +462,8 @@ QJsonValue run(QString cmd, Args &a)
             if (a.has("dry-run")) {
                 plan["scheduler"] = learningScheduler + " runs every minute at login for each agent with learning on";
                 plan["notice"] = "After 10 idle minutes, send short prompt and reply excerpts to " +
-                                 spec->name + " using your allowance.";
+                                 spec->name + " using your allowance." +
+                                 (spec->threadEnv.isEmpty() ? "" : " This includes T3 Code threads that agents start.");
                 return plan;
             }
             if (spec->checkSubscription && extractorFor(*spec).quota().blocked)
@@ -642,18 +643,58 @@ QJsonValue run(QString cmd, Args &a)
         NoteChecks checks(db);
         // A finding quotes its notes, so a folder sees only those it could read with `brain get`.
         const auto folder = a.opt("cwd", QDir::currentPath());
+        // Suggestions waiting beside a similar saved note need the same kind of decision.
+        const auto listed = [&](const std::function<bool(const QString &)> &allows, bool allowPrivate) {
+            auto result = take(checks.status(allows));
+            int outside = 0;
+            Array rows;
+            for (const auto &c : take(similarCards(db, allows ? allows : [](const QString &) { return true; }, allowPrivate, &outside))) {
+                Object row{{"check", c.check}, {"action", toText(c.proposal.action)}, {"id", c.proposal.id},
+                           {"title", c.proposal.fields.title.value_or(QString())}, {"area", c.proposal.effectiveArea},
+                           {"proposed", c.proposal.fields.toJson()},
+                           {"other_id", c.note.id}, {"other_title", c.note.title}, {"other_area", c.noteArea}};
+                if (c.proposal.targetId)
+                    row["target_id"] = *c.proposal.targetId;
+                if (c.advice)
+                    row["recommendation"] = Object{{"keep", c.advice->choice == "both"      ? QString("both")
+                                                            : c.advice->choice == "replace" ? c.proposal.id
+                                                                                            : c.note.id},
+                                                   {"why", c.advice->why}, {"agent", c.advice->agent}};
+                rows.append(row);
+            }
+            result["suggestions"] = rows;
+            result["outside"] = result["outside"].toInt() + outside;
+            return result;
+        };
         if (a.words.value(0) == "recommend") {
             a.pop();
             a.allow({"keep", "why", "agent", "cwd"});
-            const auto id = a.one().toLongLong();
+            const auto key = a.one();
+            const auto id = key.toLongLong();
+            const bool suggestion = key.contains('/');
             const auto keep = a.opt("keep");
-            require(id > 0 && !keep.isEmpty() && a.has("why"));
+            require((id > 0 || suggestion) && !keep.isEmpty() && a.has("why"));
             // Standard input can take a while, and the owner may change the folder's access meanwhile.
             const auto why = Args::input(a.opt("why"));
             Transaction tx(db);
             check(tx.status());
             const auto scope = take(scopes.decide(folder));
             const auto allows = [&](const QString &area) { return scope.allows(area); };
+            const auto agent = a.opt("agent", qEnvironmentVariable("BRAIN_AGENT", detectedAgent()));
+            if (suggestion) {
+                const auto cards = take(similarCards(db, allows, scope.allowPrivate));
+                const auto c = std::find_if(cards.cbegin(), cards.cend(), [&](const auto &x) { return x.check == key; });
+                if (c == cards.cend())
+                    throw Outcome::notFound("No open suggestion has that check here. Run brain checks again: it may be "
+                                            "settled, changed or in another project.");
+                check(adviseSimilar(db, key, keep == "both"           ? QString("both")
+                                             : keep == c->proposal.id ? QString("replace")
+                                             : keep == c->note.id     ? QString("dismiss")
+                                                                      : QString(), why, agent));
+                const auto result = listed(allows, scope.allowPrivate);
+                check(tx.commit());
+                return result;
+            }
             const auto open = take(checks.open());
             const auto f = std::find_if(open.cbegin(), open.cend(), [&](const auto &x) {
                 return x.id == id && allows(x.note.area) && (!x.other || allows(x.other->area));
@@ -669,8 +710,8 @@ QJsonValue run(QString cmd, Args &a)
                                    : keep == f->note.id ? QString("keep")
                                    : keep == "none"     ? f->note.id
                                                         : QString();
-            check(checks.advise(id, choice, why, a.opt("agent", qEnvironmentVariable("BRAIN_AGENT", detectedAgent()))));
-            const auto result = take(checks.status(allows));
+            check(checks.advise(id, choice, why, agent));
+            const auto result = listed(allows, scope.allowPrivate);
             check(tx.commit());
             return result;
         }
@@ -685,8 +726,8 @@ QJsonValue run(QString cmd, Args &a)
         Transaction snapshot(db, Database::TransactionMode::Deferred);
         check(snapshot.status());
         const auto scope = take(scopes.decide(folder));
-        const auto result = take(a.has("all") ? checks.status()
-                                              : checks.status([&](const QString &area) { return scope.allows(area); }));
+        const auto result = a.has("all") ? listed({}, false)
+                                         : listed([&](const QString &area) { return scope.allows(area); }, scope.allowPrivate);
         check(snapshot.commit());
         return result;
     }

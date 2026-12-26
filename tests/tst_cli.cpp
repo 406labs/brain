@@ -678,6 +678,51 @@ class CliTest : public QObject
         QVERIFY(!call({"checks", "--all", "--json"}).contains("A late reason."));
         call({"scope", "remove", QString::number(rule)});
     }
+    void similarSuggestionsTakeAdvice()
+    {
+        const auto yard = checkout("brickyard"), elsewhere = checkout("fishyard");
+        const auto note = json({"user", "add", "KILN-79 firing takes nine hours in the brick kiln beside the river.", "--area", "project/brickyard"}).object()["id"].toString();
+        const auto idea = json({"add", "KILN-79 firing takes nine hours in the brick kiln beside the river and the road.", "--area", "project/brickyard"}).object()["id"].toString();
+        const auto mine = [&](const QStringList &command) {
+            for (const auto &v : json(command).object()["suggestions"].toArray())
+                if (v.toObject()["id"].toString() == idea)
+                    return v.toObject();
+            return QJsonObject();
+        };
+        const auto seen = mine({"checks", "--cwd", yard});
+        QCOMPARE(seen["other_id"].toString(), note);
+        QVERIFY(!seen.contains("recommendation"));
+        QVERIFY(seen["proposed"].toObject()["body"].toString().endsWith("the river and the road."));
+        QVERIFY(!mine({"checks", "--all"}).isEmpty());
+        // An edit carries only what it changes, so it names the note it changes.
+        const auto other = json({"user", "add", "KILN-80 ash goes to the yard bins on Friday mornings.", "--area", "general"}).object()["id"].toString();
+        const auto edit = json({"update", other, "--rev", "1", "--text", "KILN-79 firing takes nine hours in the brick kiln beside the river bank.", "--area", "project/brickyard"}).object()["id"].toString();
+        for (const auto &v : json({"checks", "--cwd", yard}).object()["suggestions"].toArray())
+            if (v.toObject()["id"].toString() == edit)
+                QCOMPARE(v.toObject()["target_id"].toString(), other);
+        QVERIFY(call({"checks", "--cwd", yard, "--json"}).contains(edit.toUtf8()));
+        call({"inbox", "reject", edit});
+        // Another project's folder learns only that there is something.
+        const auto text = call({"checks", "--cwd", elsewhere, "--json"});
+        QVERIFY(!text.contains("KILN-79") && !text.contains("brickyard") && !text.contains(idea.toUtf8()));
+        QVERIFY(json({"checks", "--cwd", elsewhere}).object()["outside"].toInt() > json({"checks", "--cwd", yard}).object()["outside"].toInt());
+
+        const auto check = seen["check"].toString();
+        for (const auto &keep : {QString("both"), note, idea}) {
+            const auto o = mine({"checks", "recommend", check, "--keep", keep, "--why", "Read both.", "--cwd", yard});
+            QCOMPARE(o["recommendation"].toObject()["keep"].toString(), keep);
+            QCOMPARE(o["recommendation"].toObject()["agent"].toString(), "codex");
+        }
+        call({"checks", "recommend", check, "--keep", "both", "--why", "Read it.", "--cwd", elsewhere}, 1);
+        call({"checks", "recommend", check + "0", "--keep", "both", "--why", "Read it.", "--cwd", yard}, 1);
+        call({"checks", "recommend", check, "--keep", "none", "--why", "Neither.", "--cwd", yard}, 3);
+        call({"checks", "recommend", check, "--keep", "both", "--cwd", yard}, 2);
+        // Advice decides nothing.
+        QCOMPARE(mine({"checks", "--cwd", yard})["recommendation"].toObject()["keep"].toString(), idea);
+        QCOMPARE(json({"inbox", "show", idea}).object()["status"].toString(), "pending");
+        QCOMPARE(json({"get", note, "--cwd", yard}).object()["status"].toString(), "active");
+        call({"inbox", "reject", idea});
+    }
     void onlyTalkRulesOutsideProjects()
     {
         const auto talk = json({"user", "add", "Write dates with the month spelled out.", "--title", "Date wording",

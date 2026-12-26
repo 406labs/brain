@@ -13,6 +13,8 @@ struct Provider {
     UsageMeter meter;
     Protocol protocol;
     QString homeEnv, configFile, sessionEnv, markerEnv, turnField;
+    // Where a hook finds the T3 thread it runs in. Empty when the agent has no reliable value.
+    QString threadEnv;
     QString settingPrefix, lockSuffix, setupHint, trustHint;
     bool installStop, checkSubscription, canRefine;
     QString home() const;

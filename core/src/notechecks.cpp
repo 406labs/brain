@@ -8,6 +8,7 @@
 #include <brain/area.h>
 #include <brain/documents.h>
 #include <brain/embedder.h>
+#include <brain/review.h>
 #include <brain/secretfilter.h>
 #include <brain/store.h>
 
@@ -19,7 +20,6 @@ const QString kEnabledKey = QStringLiteral("checks/enabled");
 // Conflicts seen in practice sat within a note's four nearest neighbours, from either side.
 constexpr int kNeighbours = 4;
 constexpr int kPassage = 8;
-constexpr int kAdvice = 300;
 constexpr qint64 kKeptFor = 30 * 86400;
 
 // The exact text: contentHash ignores case, which matters in a path or a command. Moving a note to
@@ -434,17 +434,9 @@ Outcome NoteChecks::settle(qint64 id, const QString &choice, int noteRev, int ot
 
 Outcome NoteChecks::advise(qint64 id, const QString &choice, const QString &why, const QString &agent)
 {
-    const auto reason = why.simplified();
-    if (reason.isEmpty() || reason.size() > kAdvice)
-        return Outcome::rejected(RejectReason::Validation,
-                                 QStringLiteral("Say why in at most %1 characters.").arg(kAdvice));
-    if (const auto check = SecretFilter::check(reason); !check)
-        return Outcome::rejected(RejectReason::Secret, "The reason " + check.reason());
-    // Printed and shown like the reason, and it can come from the command line.
-    if (agent.isEmpty() || agent.size() > 40 || agent != agent.simplified())
-        return Outcome::rejected(RejectReason::Validation, "The agent name must have 1 to 40 characters.");
-    if (const auto check = SecretFilter::check(agent); !check)
-        return Outcome::rejected(RejectReason::Secret, "The agent name " + check.reason());
+    const auto reason = adviceReason(why, agent);
+    if (!reason)
+        return reason.outcome();
     Transaction tx(m_db);
     BRAIN_TRY(tx.status());
     auto findings = open();
@@ -457,7 +449,7 @@ Outcome NoteChecks::advise(qint64 id, const QString &choice, const QString &why,
         return Outcome::rejected(RejectReason::Validation, "Choose one of the finding's own notes.");
     auto q = m_db.prepare("UPDATE note_checks SET advice=?2,advice_why=?3,advice_agent=?4,advice_rev=?5,"
                           "advice_other_rev=?6 WHERE id=?1");
-    if (!q.bind(1, id).bind(2, choice).bind(3, reason).bind(4, agent).bind(5, f->note.rev)
+    if (!q.bind(1, id).bind(2, choice).bind(3, *reason).bind(4, agent).bind(5, f->note.rev)
              .bind(6, f->other ? f->other->rev : 0).run())
         return q.outcome();
     return tx.commit();

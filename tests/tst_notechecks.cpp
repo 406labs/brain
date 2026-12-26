@@ -697,6 +697,40 @@ class NoteChecksTest : public QObject
         QCOMPARE(f.store->get(unseen.id)->rev, 1);
         QCOMPARE(learner.status(900)["queued"].toInt(), 0);
     }
+    void agentThreadsFlagOnlyTheirProject()
+    {
+        TestStore f;
+        const auto own = save(f, "Orchard releases need two approvals."), global = save(f, "Releases happen on Mondays.", "prefs"),
+                   other = save(f, "Harbour releases need a pilot.", "project/harbour");
+        Learning learner(f.db, "claude");
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(f.env.paths().ensureCacheDir());
+        QFile state(Learning::recallStatePath(f.env.paths(), "claude", "s"));
+        QVERIFY(state.open(QIODevice::WriteOnly));
+        state.write(QJsonDocument(QJsonObject{{own.id, 1}, {global.id, 1}, {other.id, 1}}).toJson());
+        state.close();
+        const auto folder = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(folder + "/.git"));
+        const QString asked = "The secret migration moves releases to Friday.", replied = "The release script no longer checks approvals.";
+        QJsonObject p{{"cwd", folder}, {"session_id", "s"}, {"prompt_id", "a"},
+                      {"prompt", "[T3 Code: the agent in T3 thread \"500d6792\" sent this message, not the user.]\n\n" + asked},
+                      {"last_assistant_message", replied + " " + QString(300, 'x')}};
+        VERIFY_OK(learner.capture(p, false, 100, "mcp:launch:05e426ac"));
+        VERIFY_OK(learner.capture(p, true, 100, "mcp:launch:05e426ac"));
+        Extractor reader{[] { return Allowance{}; }, [&](const QJsonArray &) {
+                             QJsonArray outdated;
+                             for (int i = 1; i <= 3; ++i)
+                                 for (const auto &quote : {asked, replied})
+                                     outdated.append(QJsonObject{{"note", i}, {"quote", quote}, {"reason", "The release rule changed."}});
+                             return QJsonObject{{"memories", QJsonArray{}}, {"outdated", outdated}};
+                         }, "claude"};
+        VERIFY_OK(learner.process(reader, 800));
+        // The quote is shown wherever the note is, so it must not leave the project, and only the reply is evidence.
+        const auto open = NoteChecks(f.db).open();
+        QCOMPARE(open->size(), 1);
+        QCOMPARE(open->first().note.id, own.id);
+        QCOMPARE(open->first().quote, replied);
+    }
 };
 QTEST_GUILESS_MAIN(NoteChecksTest)
 #include "tst_notechecks.moc"

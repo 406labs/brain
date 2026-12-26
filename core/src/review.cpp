@@ -3,9 +3,11 @@
 #include "brain/area.h"
 #include "brain/database.h"
 #include "brain/proposalflags.h"
+#include "brain/secretfilter.h"
 #include "brain/store.h"
 #include "internal_p.h"
 
+#include <QCryptographicHash>
 #include <QRegularExpression>
 
 #include <algorithm>
@@ -136,6 +138,160 @@ Result<QList<SimilarNote>> similarNotes(Database &db, const Proposal &p)
         found.append({m->id, m->title, m->body, m->rev});
     }
     return found;
+}
+
+QString similarCheck(const QString &proposalId, const SimilarNote &note)
+{
+    return QStringLiteral("%1/%2/%3").arg(proposalId, note.id).arg(note.rev);
+}
+
+// The note an edit or a replacement would change, if the suggestion still fits it. Once that note
+// moves on, the suggestion can't be saved as it reads.
+static Result<bool> fitsTarget(Store &store, const Proposal &p)
+{
+    if (p.action == ProposalAction::Add || !p.targetId)
+        return true;
+    const auto target = store.get(*p.targetId);
+    if (!target)
+        return target.outcome().isNotFound() ? Result<bool>(false) : Result<bool>(target.outcome());
+    return target->status == MemoryStatus::Active && target->rev == p.targetRev.value_or(target->rev);
+}
+
+Result<QString> adviceReason(const QString &why, const QString &agent)
+{
+    constexpr int limit = 300;
+    const auto reason = why.simplified();
+    if (reason.isEmpty() || reason.size() > limit)
+        return Outcome::rejected(RejectReason::Validation,
+                                 QStringLiteral("Say why in at most %1 characters.").arg(limit));
+    if (const auto check = SecretFilter::check(reason); !check)
+        return Outcome::rejected(RejectReason::Secret, "The reason " + check.reason());
+    // Printed and shown like the reason, and it can come from the command line.
+    if (agent.isEmpty() || agent.size() > 40 || agent != agent.simplified())
+        return Outcome::rejected(RejectReason::Validation, "The agent name must have 1 to 40 characters.");
+    if (const auto check = SecretFilter::check(agent); !check)
+        return Outcome::rejected(RejectReason::Secret, "The agent name " + check.reason());
+    return reason;
+}
+
+Result<QString> suggestionStamp(Database &db)
+{
+    auto q = db.prepare("SELECT p.id,(SELECT t.rev FROM memories t WHERE t.id=p.target_id),"
+                        "(SELECT group_concat(m.id||':'||m.rev) FROM json_each(p.flags) f "
+                        "JOIN memories m ON m.id=substr(f.value,9) WHERE f.value LIKE 'similar:%') "
+                        "FROM proposals p WHERE p.status='pending' ORDER BY p.id");
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (q.next())
+        for (int column = 0; column < 3; ++column)
+            hash.addData(q.text(column).toUtf8() + '\0');
+    if (q.failed())
+        return q.outcome();
+    return QString::fromLatin1(hash.result().toHex());
+}
+
+Result<QList<SimilarAdvice>> similarAdvice(Database &db)
+{
+    QList<SimilarAdvice> list;
+    auto q = db.prepare("SELECT a.proposal_id,a.memory_id,a.memory_rev,a.choice,a.why,a.agent FROM similar_advice a "
+                        "JOIN proposals p ON p.id=a.proposal_id AND p.status='pending' "
+                        "JOIN memories m ON m.id=a.memory_id AND m.rev=a.memory_rev AND m.status='active' "
+                        "WHERE p.target_id IS NULL OR EXISTS(SELECT 1 FROM memories t WHERE t.id=p.target_id "
+                        "AND t.status='active' AND t.rev=coalesce(p.target_rev,t.rev)) "
+                        "ORDER BY a.proposal_id,a.memory_id");
+    while (q.next())
+        list.append({similarCheck(q.text(0), {q.text(1), {}, {}, q.intValue(2)}), q.text(3), q.text(4), q.text(5)});
+    if (q.failed())
+        return q.outcome();
+    return list;
+}
+
+Outcome adviseSimilar(Database &db, const QString &check, const QString &choice, const QString &why,
+                      const QString &agent)
+{
+    const auto reason = adviceReason(why, agent);
+    if (!reason)
+        return reason.outcome();
+    if (choice != "replace" && choice != "both" && choice != "dismiss")
+        return Outcome::rejected(RejectReason::Validation, "Choose the suggestion, the saved note or both.");
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    const auto gone = Outcome::notFound("No open suggestion has that check. It may be settled, or the saved note changed.");
+    Store store(db);
+    const auto proposal = store.proposal(check.section('/', 0, 0));
+    if (!proposal)
+        return proposal.outcome().isNotFound() ? gone : proposal.outcome();
+    const auto fits = fitsTarget(store, *proposal);
+    if (!fits)
+        return fits.outcome();
+    if (proposal->status != ProposalStatus::Pending || !*fits)
+        return gone;
+    const auto notes = similarNotes(db, *proposal);
+    if (!notes)
+        return notes.outcome();
+    const auto note = std::find_if(notes->cbegin(), notes->cend(),
+                                   [&](const SimilarNote &n) { return similarCheck(proposal->id, n) == check; });
+    if (note == notes->cend())
+        return gone;
+    auto q = db.prepare("INSERT OR REPLACE INTO similar_advice(proposal_id,memory_id,memory_rev,choice,why,agent) "
+                        "VALUES(?1,?2,?3,?4,?5,?6)");
+    if (!q.bind(1, proposal->id).bind(2, note->id).bind(3, note->rev).bind(4, choice).bind(5, *reason).bind(6, agent).run())
+        return q.outcome();
+    return tx.commit();
+}
+
+Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(const QString &area)> &allows,
+                                        bool allowPrivate, int *outside)
+{
+    QList<SimilarCard> cards;
+    Store store(db);
+    const auto pending = store.proposals();
+    if (!pending)
+        return pending.outcome();
+    const auto advice = similarAdvice(db);
+    if (!advice)
+        return advice.outcome();
+    for (const auto &p : *pending) {
+        const auto notes = similarNotes(db, p);
+        if (!notes)
+            return notes.outcome();
+        if (notes->isEmpty())
+            continue;
+        const auto reasons = reviewReasons(db, p);
+        if (!reasons)
+            return reasons.outcome();
+        bool readable = allows(p.effectiveArea) && p.fields.sensitivity != Sensitivity::Sealed &&
+                        (allowPrivate || !reasons->contains(review::sensitive()));
+        // An edit says something about the note it changes, which can belong to another project.
+        if (p.action != ProposalAction::Add && p.targetId) {
+            const auto target = store.getForAgent(*p.targetId, allowPrivate);
+            if (!target && !target.outcome().isNotFound())
+                return target.outcome();
+            readable = readable && target && allows(target->area);
+        }
+        const auto fits = fitsTarget(store, p);
+        if (!fits)
+            return fits.outcome();
+        for (const auto &n : *notes) {
+            if (reasons->contains(review::conflictWith(n.id)))
+                continue;
+            const auto note = store.getForAgent(n.id, allowPrivate);
+            if (!note && !note.outcome().isNotFound())
+                return note.outcome();
+            if (!readable || !note || !allows(note->area)) {
+                if (outside)
+                    ++*outside;
+                continue;
+            }
+            if (!*fits)
+                continue;
+            SimilarCard card{p, n, note->area, similarCheck(p.id, n), {}};
+            for (const auto &a : *advice)
+                if (a.check == card.check)
+                    card.advice = a;
+            cards.append(card);
+        }
+    }
+    return cards;
 }
 
 Result<QStringList> resolveConflict(Database &db, const QString &proposalId, const QString &otherId,

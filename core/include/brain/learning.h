@@ -65,6 +65,15 @@ class Learning
     // A prompt T3 Code sends on a schedule. It carries its own complete brief and repeats unattended,
     // so recall would add the same notes on every run with nobody there to use them.
     static bool scheduledTask(const QString &text);
+    // A message that the agent in another T3 thread sent.
+    static bool agentMessage(const QString &text);
+    // Whether an agent started this T3 thread. The user rarely types there, so its reports reach the
+    // library only if turns that agents start count too.
+    static bool agentThread(const QString &threadId);
+    // What a learned note's source reference says: its project, and whether agents ran the thread.
+    // The project is empty for a note that wasn't learned.
+    static QString sourceProject(const QString &ref);
+    static bool fromAgentThread(const QString &ref);
     // A prompt that quotes earlier replies: the user's own words (including comments on the
     // quotes) and the quoted reply text, which the user did not write.
     struct Quoted {
@@ -72,7 +81,8 @@ class Learning
         QStringList quotes;
     };
     static Quoted splitQuotes(const QString &prompt);
-    Outcome capture(const QJsonObject &payload, bool completed, qint64 now);
+    // threadId is the T3 thread the hook runs in, if known.
+    Outcome capture(const QJsonObject &payload, bool completed, qint64 now, const QString &threadId = {});
     QString turnId(const QJsonObject &payload) const;
     QString recallContext(const QString &session, const QString &turn, qint64 now);
     QJsonObject status(qint64 now);
