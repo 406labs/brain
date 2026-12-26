@@ -615,11 +615,11 @@ class Window : public QObject
     // Changes whenever an agent recommends something, so an open Activity can show it.
     Q_INVOKABLE QString recommendations()
     {
-        QStringList list;
+        QJsonArray list;
         if (auto found = NoteChecks(db).open())
             for (const auto &f : *found)
-                list << QStringList{QString::number(f.id), f.advice, f.adviceAgent, f.adviceWhy}.join(' ');
-        return list.join('\n');
+                list << QJsonArray{f.id, f.advice, f.adviceAgent, f.adviceWhy};
+        return QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact));
     }
     // A note check's decision: "keep" or the id of the note to archive.
     Q_INVOKABLE bool settleCheck(QString id, QString choice, int noteRev, int otherRev)

@@ -659,6 +659,24 @@ class CliTest : public QObject
         }
         for (const auto &v : json({"checks", "--cwd", kiln}).object()["findings"].toArray())
             QCOMPARE(v.toObject()["recommendation"].toObject()["keep"].toString(), v.toObject().contains("other_id") ? "both" : "none");
+
+        // Access revoked while the command still waits for its reason.
+        QProcess slow;
+        slow.setProcessEnvironment(env);
+        slow.setWorkingDirectory(kiln);
+        slow.start(CLI_PATH, {"checks", "recommend", QString::number(seen["findings"].toArray().first().toObject()["check"].toInteger()),
+                              "--keep", "both", "--why", "-", "--json"});
+        QVERIFY(slow.waitForStarted());
+        QTest::qWait(500);
+        const auto rule = json({"scope", "add", kiln, "--allow", "general"}).object()["id"].toInteger();
+        slow.write("A late reason.");
+        slow.closeWriteChannel();
+        QVERIFY(slow.waitForFinished(12000));
+        QCOMPARE(slow.exitCode(), 1);
+        QVERIFY(!slow.readAllStandardOutput().contains("KILN-78"));
+        QCOMPARE(json({"checks", "--cwd", kiln}).object()["outside"].toInt(), 2);
+        QVERIFY(!call({"checks", "--all", "--json"}).contains("A late reason."));
+        call({"scope", "remove", QString::number(rule)});
     }
     void onlyTalkRulesOutsideProjects()
     {

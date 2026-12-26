@@ -641,14 +641,19 @@ QJsonValue run(QString cmd, Args &a)
     if (cmd == "checks") {
         NoteChecks checks(db);
         // A finding quotes its notes, so a folder sees only those it could read with `brain get`.
-        const auto scope = take(scopes.decide(a.opt("cwd", QDir::currentPath())));
-        const auto allows = [&](const QString &area) { return scope.allows(area); };
+        const auto folder = a.opt("cwd", QDir::currentPath());
         if (a.words.value(0) == "recommend") {
             a.pop();
             a.allow({"keep", "why", "agent", "cwd"});
             const auto id = a.one().toLongLong();
             const auto keep = a.opt("keep");
             require(id > 0 && !keep.isEmpty() && a.has("why"));
+            // Standard input can take a while, and the owner may change the folder's access meanwhile.
+            const auto why = Args::input(a.opt("why"));
+            Transaction tx(db);
+            check(tx.status());
+            const auto scope = take(scopes.decide(folder));
+            const auto allows = [&](const QString &area) { return scope.allows(area); };
             const auto open = take(checks.open());
             const auto f = std::find_if(open.cbegin(), open.cend(), [&](const auto &x) {
                 return x.id == id && allows(x.note.area) && (!x.other || allows(x.other->area));
@@ -664,9 +669,10 @@ QJsonValue run(QString cmd, Args &a)
                                    : keep == f->note.id ? QString("keep")
                                    : keep == "none"     ? f->note.id
                                                         : QString();
-            check(checks.advise(id, choice, Args::input(a.opt("why")),
-                                a.opt("agent", qEnvironmentVariable("BRAIN_AGENT", detectedAgent()))));
-            return take(checks.status(allows));
+            check(checks.advise(id, choice, why, a.opt("agent", qEnvironmentVariable("BRAIN_AGENT", detectedAgent()))));
+            const auto result = take(checks.status(allows));
+            check(tx.commit());
+            return result;
         }
         a.allow({"cwd", "all"});
         require(!a.has("cwd") || !a.has("all"));
@@ -675,7 +681,14 @@ QJsonValue run(QString cmd, Args &a)
             check(checks.setEnabled(op == "on"));
         else
             require(op == "status");
-        return take(a.has("all") ? checks.status() : checks.status(allows));
+        // Access and findings from the same moment.
+        Transaction snapshot(db, Database::TransactionMode::Deferred);
+        check(snapshot.status());
+        const auto scope = take(scopes.decide(folder));
+        const auto result = take(a.has("all") ? checks.status()
+                                              : checks.status([&](const QString &area) { return scope.allows(area); }));
+        check(snapshot.commit());
+        return result;
     }
     if (cmd == "backup" || cmd == "reindex" || cmd == "doctor") {
         a.allow();

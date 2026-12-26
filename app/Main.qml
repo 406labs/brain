@@ -1942,7 +1942,7 @@ ApplicationWindow {
                             text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need."
                                 : savedView ? (session.acceptedBy === "agent" && session.items[0]?.decidedReason ? caption(session.items[0].decidedReason) + ". " : "") +
                                               (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.")
-                                : session.items[0]?.check ? "Agents keep using " + (session.items[0].check.sides.length > 1 ? "both notes" : "this note") + " until you decide. Not sure? Paste the review prompt into an agent in this project."
+                                : session.items[0]?.check ? "Agents keep using " + (session.items[0].check.sides.length > 1 ? "both notes" : "this note") + " until you decide."
                                 : session.section === "needs" ? "This needs your own decision before agents can use it."
                                 : session.imported ? "Agents can’t use these until you save them."
                                 : ""
@@ -2124,28 +2124,46 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        // Below the choices and outside the scrolling part: it can arrive while the owner is
-                        // about to click, so it must not move a button.
-                        ColumnLayout {
-                            visible: checkCard.visible && !!checkCard.check.advice
+                        // A recommendation can arrive or change while the owner is about to click. It sits outside
+                        // the scrolling part in a space of fixed height, so it never moves a choice.
+                        Rule { visible: checkCard.visible }
+                        Flickable {
+                            id: adviceBox
+                            objectName: "noteCheckFooter"
+                            visible: checkCard.visible
                             Layout.fillWidth: true
-                            spacing: 6
-                            Rule {}
-                            Txt {
-                                objectName: "noteCheckAdvice"
-                                Layout.fillWidth: true
-                                Layout.topMargin: 6
-                                wrapMode: Text.Wrap
-                                maximumLineCount: 2
-                                elide: Text.ElideRight
-                                font.weight: Font.DemiBold
-                                text: parent.visible ? adviceText(checkCard.check) : ""
-                            }
-                            Txt {
-                                objectName: "noteCheckAdviceWhy"
-                                Layout.fillWidth: true
-                                wrapMode: Text.Wrap
-                                text: checkCard.check.adviceWhy || ""
+                            Layout.minimumHeight: 104
+                            Layout.maximumHeight: 104
+                            clip: true
+                            contentHeight: adviceBody.implicitHeight
+                            ScrollBar.vertical: ScrollBar {}
+                            ColumnLayout {
+                                id: adviceBody
+                                width: adviceBox.width - 12
+                                spacing: 6
+                                Hint {
+                                    visible: !checkCard.check.advice
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    text: "Not sure? Copy the review prompt and paste it into an agent in this project. Its recommendation appears here."
+                                }
+                                Txt {
+                                    objectName: "noteCheckAdvice"
+                                    visible: !!checkCard.check.advice
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: 2
+                                    elide: Text.ElideRight
+                                    font.weight: Font.DemiBold
+                                    text: checkCard.visible ? adviceText(checkCard.check) : ""
+                                }
+                                Txt {
+                                    objectName: "noteCheckAdviceWhy"
+                                    visible: !!checkCard.check.advice
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                    text: checkCard.check.adviceWhy || ""
+                                }
                             }
                         }
                         ListView {
