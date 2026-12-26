@@ -216,6 +216,16 @@ class AuditTest : public QObject
         QCOMPARE(state(report), "skipped");
         QCOMPARE(f.store->proposals()->size(), 0);
     }
+    void aMisspelledAreaSkipsItsFinding()
+    {
+        TestStore f;
+        const auto note = learned(f, "Tasker ships on Friday."), extra = learned(f, "Tasker ships on Fridays.");
+        const auto report = applied(f, plan({finding({archive(extra), update(note, {{"area", "projects/tasker"}})})}), approved());
+        QCOMPARE(state(report), "skipped");
+        QVERIFY(QJsonDocument(report).toJson().contains("project/tasker"));
+        QCOMPARE(status(f, extra), MemoryStatus::Active);
+        QCOMPARE(state(applied(f, plan({finding({archive(extra), update(note, {{"area", "project/tasker"}})})}), approved())), "saved");
+    }
     void aDuplicateGoesOnlyWhileItsTwinStays()
     {
         TestStore f;

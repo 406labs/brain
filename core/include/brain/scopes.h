@@ -95,6 +95,12 @@ public:
     // The areas those projects keep their notes in, also after a checkout was deleted.
     Result<QStringList> excludedAreas();
 
+    // Rejects an area that notes should not be filed under because folders do not recall it. The
+    // standard areas always pass, and so does whatever a rule allows by name. A rule that allows
+    // every area (`*`) also passes the rest, except what looks like a misspelled standard area:
+    // projects/x would load in that one folder and never in x.
+    Outcome checkArea(const QString &area);
+
     // ---- Matching.
 
     // Canonical folder (symlinks resolved; a folder that does not exist is resolved as far as it

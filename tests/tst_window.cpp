@@ -3568,6 +3568,34 @@ class WindowTest : public QObject
         QCOMPARE(f.store->proposal(b->id)->status, ProposalStatus::Accepted);
         QCOMPARE(notices.size(), 1);
     }
+    void misspelledAreas()
+    {
+        TestStore f;
+        Scopes scopes(f.db);
+        ScopeRule named;
+        named.pattern = "~/somewhere";
+        named.areasAllowed = QStringList{"projects"};
+        const auto rule = scopes.addRule(named, theUser());
+        VERIFY_OK(rule);
+        auto old = f.store->propose(addRequest("The kiln fires at noon.", "projects/kiln"), Actor::forAgent("codex", "s1"));
+        auto good = f.store->propose(addRequest("The herb bed sits beside the door.", "project/garden"), Actor::forAgent("codex", "s1"));
+        VERIFY_OK(old);
+        VERIFY_OK(good);
+        VERIFY_OK(scopes.removeRule(rule->id, theUser()));
+        Window w;
+        QVERIFY(w.open());
+        QSignalSpy notices(&w, &Window::notice);
+        const QVariantMap wrong{{"body", "Ships on Friday."}, {"area", "projects/tasker"}};
+        QVERIFY(!w.apply("save", "", 0, wrong));
+        QCOMPARE(notices.size(), 1);
+        QVERIFY(notices.first().first().toString().contains("Did you mean 'project/tasker'?"));
+        // One old suggestion doesn't stop the rest of its group.
+        QVERIFY(w.acceptMany({old->id, good->id}, false));
+        QCOMPARE(f.store->proposal(old->id)->status, ProposalStatus::Pending);
+        QCOMPARE(f.store->proposal(good->id)->status, ProposalStatus::Accepted);
+        QVERIFY(!w.apply("accept", old->id, 0, {}));
+        QVERIFY(w.apply("accept", old->id, 0, {{"area", "project/kiln"}}));
+    }
     void receiptRowsFollowTheProposalBatch()
     {
         TestStore f;

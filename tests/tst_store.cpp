@@ -4,6 +4,9 @@
 
 #include <brain/contenthash.h>
 #include <brain/ids.h>
+#include <brain/review.h>
+#include <brain/scopes.h>
+#include <brain/search.h>
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -25,6 +28,8 @@ class StoreTest : public QObject
     Q_OBJECT
 
 private slots:
+    void unusableAreaIsRejected();
+    void olderAreaStaysUsable();
     void init();
     void cleanup();
 
@@ -1116,6 +1121,93 @@ void StoreTest::settingsRoundTrip()
     QCOMPARE(count(t->db, "SELECT count(*) FROM settings"), 1);
 
     QCOMPARE(store().setSetting(QString(), QStringLiteral("x")).rejectReason(), RejectReason::Validation);
+}
+
+void StoreTest::unusableAreaIsRejected()
+{
+    TestStore t;
+    VERIFY_OK(t.opened);
+    const auto refused = [](const Outcome &o) {
+        return o.rejectReason() == RejectReason::Validation && o.message().contains("Did you mean 'project/tasker'?");
+    };
+    QVERIFY(refused(t.store->create(draft("Ships on Friday.", "projects/tasker"), theUser()).outcome()));
+    QVERIFY(refused(t.store->propose(addRequest("Ships on Friday.", " Projects/Tasker "), claude()).outcome()));
+
+    const auto note = t.store->create(draft("Ships on Monday.", "project/tasker"), theUser());
+    VERIFY_OK(note);
+    MemoryPatch move;
+    move.area = "projects/tasker";
+    QVERIFY(refused(t.store->update(note->id, 1, move, theUser()).outcome()));
+    QVERIFY(refused(t.store->supersede(note->id, 1, draft("Ships on Sunday.", "projects/tasker"), theUser()).outcome()));
+    for (const auto action : {ProposalAction::Update, ProposalAction::Supersede}) {
+        ProposalRequest request;
+        request.action = action;
+        request.targetId = note->id;
+        request.fields = draft("Ships on Sunday.", "projects/tasker");
+        QVERIFY(refused(t.store->propose(request, claude()).outcome()));
+    }
+
+    // Nothing was written, and a good suggestion can't be accepted into a bad area.
+    QCOMPARE(t.store->get(note->id)->rev, 1);
+    QCOMPARE(t.store->list()->size(), 1);
+    QVERIFY(t.store->proposals()->isEmpty());
+    const auto waiting = t.store->propose(addRequest("Ships on Friday.", "project/tasker"), claude());
+    VERIFY_OK(waiting);
+    QVERIFY(refused(t.store->accept(waiting->id, theUser(), move).outcome()));
+    QCOMPARE(t.store->proposal(waiting->id)->status, ProposalStatus::Pending);
+    VERIFY_OK(t.store->accept(waiting->id, theUser()));
+}
+
+void StoreTest::olderAreaStaysUsable()
+{
+    TestStore t;
+    VERIFY_OK(t.opened);
+    // Saved while a rule named the area; the rule is gone since.
+    Scopes scopes(t.db);
+    ScopeRule named;
+    named.pattern = "~/somewhere";
+    named.areasAllowed = QStringList{"projects"};
+    const auto rule = scopes.addRule(named, theUser());
+    VERIFY_OK(rule);
+    const auto note = t.store->create(draft("The kiln fires at noon.", "projects/kiln"), theUser());
+    VERIFY_OK(note);
+    const auto waiting = t.store->propose(addRequest("Glaze dries overnight.", "projects/kiln"), claude());
+    VERIFY_OK(waiting);
+    VERIFY_OK(scopes.removeRule(rule->id, theUser()));
+
+    VERIFY_OK(t.store->get(note->id));
+    SearchRequest request;
+    request.query = "kiln";
+    request.scope = ScopeDecision::everything();
+    request.areaFilter = "projects/kiln";
+    const auto found = Search(t.db, t.clock).run(request);
+    VERIFY_OK(found);
+    QCOMPARE(found->size(), 1);
+
+    // The window sends every field back, the unchanged area included.
+    const auto edited = t.store->update(note->id, 1, draft("The kiln fires at one.", "projects/kiln"), theUser());
+    VERIFY_OK(edited);
+    QCOMPARE(edited->area, "projects/kiln");
+    const auto replaced = t.store->supersede(note->id, 2, draft("The kiln fires at two.", ""), theUser());
+    VERIFY_OK(replaced);
+    const auto id = replaced->current.id;
+    MemoryPatch move;
+    move.area = "projects/oven";
+    QVERIFY(t.store->update(id, 1, move, theUser()).outcome().isRejected());
+    move.area = "project/kiln";
+    VERIFY_OK(t.store->update(id, 1, move, theUser()));
+    // Undoing the move is a return to a saved state, not a new filing.
+    VERIFY_OK(t.store->revertTo(id, 2, 1, theUser()));
+
+    // The waiting suggestion is held for the user, who saves it by correcting the area.
+    const auto reasons = reviewReasons(t.db, *t.store->proposal(waiting->id));
+    VERIFY_OK(reasons);
+    QCOMPARE(*reasons, QStringList{review::unusableArea()});
+    QVERIFY(t.store->accept(waiting->id, theUser()).outcome().isRejected());
+    QCOMPARE(t.store->proposal(waiting->id)->status, ProposalStatus::Pending);
+    const auto accepted = t.store->accept(waiting->id, theUser(), move);
+    VERIFY_OK(accepted);
+    QCOMPARE(accepted->memory.area, "project/kiln");
 }
 
 QTEST_GUILESS_MAIN(StoreTest)

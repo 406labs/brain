@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 
 #include <algorithm>
 #include <tuple>
@@ -218,6 +219,24 @@ bool under(const QString &areaName, const QString &ancestor)
 int depth(const QString &areaName)
 {
     return areaName == kEveryArea ? -1 : int(areaName.size());
+}
+
+// The repository in which an entry covers `areaName`, or empty if there is none: work/<repo> covers
+// work/api/docs in the repository api.
+QString repoReaching(const QString &entry, const QString &areaName)
+{
+    if (!entry.contains(kRepoToken))
+        return {};
+    const QString candidate = areaName.section(QLatin1Char('/'), 0, entry.count(QLatin1Char('/')));
+    // Every <repo> in one entry stands for the same name.
+    QString pattern = QRegularExpression::escape(entry);
+    const QString token = QRegularExpression::escape(kRepoToken);
+    pattern.replace(pattern.indexOf(token), token.size(), QStringLiteral("([a-z0-9][a-z0-9._-]*)"));
+    pattern.replace(token, QStringLiteral("\\1"));
+    const QString name = QRegularExpression(QRegularExpression::anchoredPattern(pattern)).match(candidate).captured(1);
+    // Folder names are cleaned up and cut to length, so some names belong to no repository. The
+    // added letter keeps a name that was cut right after a hyphen.
+    return areaSegment(name) == name || areaSegment(name + QLatin1Char('x')) == name ? name : QString();
 }
 
 // ---- patterns
@@ -596,6 +615,45 @@ Outcome Scopes::removeRule(qint64 id, const Actor &by)
     if (m_db.changes() != 1)
         return Outcome::notFound(QStringLiteral("there is no scope rule %1").arg(id));
     return tx.commit();
+}
+
+Outcome Scopes::checkArea(const QString &areaName)
+{
+    if (area::isStandard(areaName))
+        return Outcome::success();
+    const auto all = rules();
+    if (!all)
+        return all.outcome();
+
+    bool byWildcard = false;
+    for (ScopeRule rule : *all) {
+        // Asks evaluate() what a folder under this rule alone sees, so a deny counts here exactly as
+        // it does for recall. Each repository the area could belong to is tried, and none at all.
+        ResolvedFolder folder;
+        folder.path = rule.pattern = QStringLiteral("/folder");
+        QStringList repos{QString()};
+        for (const QString &entry : std::as_const(rule.areasAllowed))
+            repos << repoReaching(entry, areaName);
+        // An entry names an area only if its top level is spelled out.
+        ScopeRule named = rule;
+        named.areasAllowed.removeIf([](const QString &entry) {
+            return entry == kEveryArea || entry.section(QLatin1Char('/'), 0, 0).contains(kRepoToken);
+        });
+        for (const QString &repo : std::as_const(repos)) {
+            folder.repoName = repo;
+            if (evaluate({named}, folder, m_home).allows(areaName))
+                return Outcome::success();
+            byWildcard = byWildcard || evaluate({rule}, folder, m_home).allows(areaName);
+        }
+    }
+
+    const QString likely = area::likelyStandard(areaName);
+    if (byWildcard && likely.isEmpty())
+        return Outcome::success();
+    return invalid(QStringLiteral("folders do not recall the area '%1'.%2 Use prefs, general or project/NAME, "
+                                  "or an area that one of the user's folder rules allows by name.")
+                       .arg(shown(areaName), likely.isEmpty() ? QString()
+                                                              : QStringLiteral(" Did you mean '%1'?").arg(likely)));
 }
 
 ResolvedFolder Scopes::resolve(const QString &folder)

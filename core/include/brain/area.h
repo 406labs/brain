@@ -23,6 +23,14 @@ bool isAtOrUnder(const QString &area, const QString &ancestor);
 // recall under the parent, or a project and any area outside projects.
 bool recalledTogether(const QString &a, const QString &b);
 
+// True for the areas a folder can recall without any folder rule: prefs, general and project/NAME,
+// with what is below them.
+bool isStandard(const QString &area);
+
+// The standard area a misspelled one most likely means: projects/x gives project/x. A project
+// without a name gives project/NAME. Empty when the area does not resemble a standard one.
+QString likelyStandard(const QString &area);
+
 // Splits a comma-separated list, normalises each entry and drops the ones that are not valid areas.
 QStringList parseList(const QString &commaSeparated);
 

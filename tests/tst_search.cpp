@@ -328,7 +328,7 @@ void SearchTest::outOfScopeNeverAppears()
     const Memory inside = add(QStringLiteral("Somebody once mentioned a wombat at lunch."), QStringLiteral("general"));
     const Memory nested = add(QStringLiteral("Wombat style guide."), QStringLiteral("work/selector/docs"));
     const Memory denied = add(QStringLiteral("Wombat salaries."), QStringLiteral("work/selector/hr"));
-    const Memory lookalike = add(QStringLiteral("Wombat in an area that only looks alike."), QStringLiteral("generalx"));
+    const Memory lookalike = add(QStringLiteral("Wombat in an area that only looks alike."), QStringLiteral("generalstore"));
 
     Search search(t->db, t->clock);
     SearchRequest r = request(QStringLiteral("wombat"));

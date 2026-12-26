@@ -171,8 +171,8 @@ Outcome normalize(MemoryFields &fields)
     if (fields.area) {
         fields.area = area::normalized(*fields.area);
         if (!area::isValid(*fields.area)) {
-            return invalid(QStringLiteral("the area must be a lowercase path such as prefs or work/client "
-                                          "(letters, digits, '.', '_' and '-', parts joined by '/')"));
+            return invalid(QStringLiteral("the area must be a lowercase path such as prefs, general or "
+                                          "project/NAME (letters, digits, '.', '_' and '-', parts joined by '/')"));
         }
     }
     if (fields.keywords) {

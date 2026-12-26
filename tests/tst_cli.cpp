@@ -1059,6 +1059,47 @@ class CliTest : public QObject
         QCOMPARE(json({"inbox", "accept", risky, "--reviewed"}).array().size(), 1);
         QVERIFY(json({"inbox", "list"}).array().isEmpty());
     }
+    void misspelledAreas()
+    {
+        const QByteArray hint = "Did you mean 'project/tasker'?";
+        call({"add", "Ships on Friday.", "--area", "projects/tasker"}, 3);
+        QVERIFY(error.contains(hint) && error.contains("prefs, general or project/NAME"));
+        call({"user", "add", "Ships on Friday.", "--area", "projects/tasker"}, 3);
+        QVERIFY(error.contains(hint));
+        const auto id = json({"user", "add", "Ships on Friday.", "--area", "general"}).object()["id"].toString();
+        call({"user", "update", id, "--area", "projects/tasker"}, 3);
+        call({"user", "supersede", id, "Ships on Monday.", "--area", "projects/tasker"}, 3);
+        call({"update", id, "--area", "projects/tasker"}, 3);
+        QVERIFY(error.contains(hint));
+        QVERIFY(json({"inbox", "list"}).array().isEmpty());
+
+        // A folder rule can name the area. Once it is gone, what was saved can still be moved.
+        const auto rule = json({"scope", "add", tmp.path(), "--allow", "projects"}).object()["id"].toInteger();
+        const auto old = json({"user", "add", "Runs on port 80.", "--area", "projects/tasker"}).object()["id"].toString();
+        json({"add", "Logs rotate weekly.", "--area", "projects/tasker"});
+        json({"add", "Mint grows in partial shade.", "--area", "general"});
+        call({"scope", "remove", QString::number(rule)});
+        // Bulk accept saves the rest and names the one that needs a decision.
+        QCOMPARE(json({"inbox", "accept", "--all"}).array().size(), 1);
+        QVERIFY(error.contains("unusable-area"));
+        // Reviewing it doesn't make the area usable, and must not stop the others.
+        json({"add", "Basil likes full sun.", "--area", "general"});
+        QCOMPARE(json({"inbox", "accept", "--all", "--reviewed"}).array().size(), 1);
+        QVERIFY(error.contains("Correct the area in Activity"));
+        call({"inbox", "accept", "--all", "--reviewed"}, 4);
+        QVERIFY(error.contains("Correct the area in Activity") && !error.contains("pass --reviewed"));
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        const auto moved = json({"user", "update", old, "--area", "project/tasker"}).object();
+        QCOMPARE(moved["area"].toString(), "project/tasker");
+
+        const auto file = tmp.filePath("areas.json");
+        write(file, R"([{"body":"Fires at noon.","area":"projects/kiln"},{"body":"Glaze dries.","area":"project/kiln"}])");
+        const auto report = json({"import", "--source", "file", "--file", file}).object();
+        QCOMPARE(report["proposed"].toInt(), 1);
+        QCOMPARE(report["rejected"].toInt(), 1);
+        QCOMPARE(report["unusable_areas"].toObject().keys(), QStringList{"projects/kiln"});
+        QVERIFY(report["unusable_areas"]["projects/kiln"].toString().contains("Did you mean 'project/kiln'?"));
+    }
     void batchFlow()
     {
         auto first = json({"add", "The herb bed sits beside the kitchen door.", "--area", "general", "--session", "s9",

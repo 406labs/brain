@@ -67,6 +67,8 @@ class ScopesTest : public QObject
     Q_OBJECT
 
 private slots:
+    void usableAreas_data();
+    void usableAreas();
     void init();
     void cleanup();
 
@@ -1087,6 +1089,71 @@ void ScopesTest::decisionsAreMinimal()
         rule(1, QStringLiteral("~/Developer/**"), {QStringLiteral("*"), QStringLiteral("prefs"), QStringLiteral("general")}),
     };
     QCOMPARE(decide(star, folder).allowedAreas, QStringList{QStringLiteral("*")});
+}
+
+void ScopesTest::usableAreas_data()
+{
+    QTest::addColumn<QStringList>("allowed");
+    QTest::addColumn<QStringList>("denied");
+    QTest::addColumn<QString>("areaName");
+    QTest::addColumn<bool>("usable");
+    const QStringList none, all{"*"};
+    for (const char *standard : {"prefs", "prefs/git", "general", "general/x", "project/tasker", "project/shop/frontend"})
+        QTest::addRow("no rules: %s", standard) << none << none << standard << true;
+    for (const char *other : {"projects/tasker", "project", "health", "tasker"})
+        QTest::addRow("no rules: %s", other) << none << none << other << false;
+    // The rule every library starts with.
+    for (const char *own : {"health", "money/car", "travel", "tasker"})
+        QTest::addRow("every area: %s", own) << all << none << own << true;
+    for (const char *typo : {"projects/tasker", "projects", "project", "preferences", "genral"})
+        QTest::addRow("every area: %s", typo) << all << none << typo << false;
+    QTest::newRow("every area but one") << all << QStringList{"money"} << "money/car" << false;
+    QTest::newRow("named") << QStringList{"work"} << none << "work" << true;
+    QTest::newRow("under a named one") << QStringList{"work"} << none << "work/client" << true;
+    QTest::newRow("above a named one") << QStringList{"work/client"} << none << "work" << false;
+    QTest::newRow("beside a named one") << QStringList{"work"} << none << "workshop" << false;
+    QTest::newRow("named, then denied") << QStringList{"work"} << QStringList{"work/hr"} << "work/hr" << false;
+    QTest::newRow("named like a typo") << QStringList{"projects"} << none << "projects/tasker" << true;
+    QTest::newRow("per repository") << QStringList{"work/<repo>"} << none << "work/api/docs" << true;
+    QTest::newRow("per repository, no name") << QStringList{"work/<repo>"} << none << "work" << false;
+    QTest::newRow("denied per repository") << QStringList{"work"} << QStringList{"work/<repo>"} << "work/api" << true;
+    QTest::newRow("denied above") << QStringList{"projects/tasker"} << QStringList{"projects"} << "projects/tasker" << false;
+    QTest::newRow("denied above, own name") << QStringList{"work/client"} << QStringList{"work"} << "work/client" << false;
+    QTest::newRow("the same repository denied") << QStringList{"projects/<repo>"} << QStringList{"projects/<repo>"} << "projects/tasker" << false;
+    QTest::newRow("part of a repository denied") << QStringList{"work/<repo>"} << QStringList{"work/<repo>/hr"} << "work/api/hr" << false;
+    // No folder turns into these repository names.
+    const QStringList perRepo{"projects/<repo>"};
+    QTest::newRow("repository ending in a hyphen") << perRepo << none << "projects/tasker-" << false;
+    QTest::newRow("longest repository name") << perRepo << none << "projects/" + QString(60, 'a') << true;
+    QTest::newRow("repository name too long") << perRepo << none << "projects/" + QString(61, 'a') << false;
+    QTest::newRow("name twice") << QStringList{"projects/<repo>-<repo>"} << none << "projects/my-app-my-app" << true;
+    QTest::newRow("two names") << QStringList{"projects/<repo>-<repo>"} << none << "projects/my-app-other" << false;
+    // A bare <repo> matches any word, so it names nothing.
+    QTest::newRow("bare repository") << QStringList{"<repo>"} << none << "tasker" << true;
+    QTest::newRow("bare repository, typo") << QStringList{"<repo>"} << none << "projects/tasker" << false;
+}
+
+void ScopesTest::usableAreas()
+{
+    QFETCH(QStringList, allowed);
+    QFETCH(QStringList, denied);
+    QFETCH(QString, areaName);
+    QFETCH(bool, usable);
+    TestStore t;
+    VERIFY_OK(t.opened);
+    Scopes scopes(t.db);
+    const auto seeded = scopes.rules();
+    VERIFY_OK(seeded);
+    for (const auto &r : *seeded)
+        VERIFY_OK(scopes.removeRule(r.id, theUser()));
+    if (!allowed.isEmpty())
+        VERIFY_OK(scopes.addRule(rule(0, "~/somewhere/**", allowed, denied), theUser()));
+    const auto checked = scopes.checkArea(areaName);
+    QCOMPARE(checked.ok(), usable);
+    if (!usable) {
+        QCOMPARE(checked.rejectReason(), RejectReason::Validation);
+        QVERIFY(checked.message().contains("prefs, general or project/NAME"));
+    }
 }
 
 QTEST_GUILESS_MAIN(ScopesTest)
