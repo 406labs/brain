@@ -149,7 +149,7 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
     auto id = "b_" + QUuid::createUuid().toString(QUuid::Id128).left(12);
     int added = 0, duplicates = 0, rejected = 0, checked = 0;
     QSet<QString> incoming;
-    QStringList unusableAreas;
+    QJsonObject unusableAreas;
     QJsonObject privacy;
     QHash<QString, QString> folders;
     auto stored = knownProjects(db);
@@ -205,8 +205,10 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
             p.fields.area = "project/" + project;
         // Named in the report: a bare count would not say how to fix the file.
         if (const auto name = area::normalized(p.fields.area.value_or("general"));
-            area::isValid(name) && Scopes(db).checkArea(name).isRejected() && !unusableAreas.contains(name))
-            unusableAreas << name;
+            area::isValid(name) && !unusableAreas.contains(name)) {
+            if (const auto usable = Scopes(db).checkArea(name); usable.isRejected())
+                unusableAreas[name] = usable.message();
+        }
         auto result = store.propose(p, Actor::forImport(item.ref, source));
         if (result) {
             const auto level = toText(result->fields.sensitivity.value_or(Sensitivity::Private));
@@ -251,7 +253,7 @@ Result<QJsonObject> importNotes(Database &db, QString source, QString file, int 
                        {"rejected", rejected},
                        {"checked", checked}};
     if (!unusableAreas.isEmpty())
-        report["unusable_areas"] = QJsonArray::fromStringList(unusableAreas);
+        report["unusable_areas"] = unusableAreas;
     return report;
 }
 Result<QJsonObject> undoImport(Database &db, QString id)

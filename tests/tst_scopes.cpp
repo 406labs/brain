@@ -1117,6 +1117,10 @@ void ScopesTest::usableAreas_data()
     QTest::newRow("per repository") << QStringList{"work/<repo>"} << none << "work/api/docs" << true;
     QTest::newRow("per repository, no name") << QStringList{"work/<repo>"} << none << "work" << false;
     QTest::newRow("denied per repository") << QStringList{"work"} << QStringList{"work/<repo>"} << "work/api" << true;
+    QTest::newRow("denied above") << QStringList{"projects/tasker"} << QStringList{"projects"} << "projects/tasker" << false;
+    QTest::newRow("denied above, own name") << QStringList{"work/client"} << QStringList{"work"} << "work/client" << false;
+    QTest::newRow("the same repository denied") << QStringList{"projects/<repo>"} << QStringList{"projects/<repo>"} << "projects/tasker" << false;
+    QTest::newRow("part of a repository denied") << QStringList{"work/<repo>"} << QStringList{"work/<repo>/hr"} << "work/api/hr" << false;
     // A bare <repo> matches any word, so it names nothing.
     QTest::newRow("bare repository") << QStringList{"<repo>"} << none << "tasker" << true;
     QTest::newRow("bare repository, typo") << QStringList{"<repo>"} << none << "projects/tasker" << false;

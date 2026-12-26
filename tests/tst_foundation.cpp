@@ -264,6 +264,10 @@ void FoundationTest::likelyArea_data()
     QTest::newRow("plural without a name") << "projects" << "project/NAME";
     QTest::newRow("preferences") << "preferences" << "prefs";
     QTest::newRow("pref") << "pref/git" << "prefs/git";
+    QTest::newRow("prefs, doubled s") << "prefss" << "prefs";
+    QTest::newRow("prefs, doubled f") << "preffs" << "prefs";
+    QTest::newRow("prefs, swapped") << "prfes" << "prefs";
+    QTest::newRow("preferences, dropped letter") << "prefrences/git" << "prefs/git";
     QTest::newRow("general") << "genral" << "general";
     QTest::newRow("standard project") << "project/projects" << "";
     QTest::newRow("standard prefs") << "prefs" << "";

@@ -1082,6 +1082,13 @@ class CliTest : public QObject
         // Bulk accept saves the rest and names the one that needs a decision.
         QCOMPARE(json({"inbox", "accept", "--all"}).array().size(), 1);
         QVERIFY(error.contains("unusable-area"));
+        // Reviewing it doesn't make the area usable, and must not stop the others.
+        json({"add", "Basil likes full sun.", "--area", "general"});
+        QCOMPARE(json({"inbox", "accept", "--all", "--reviewed"}).array().size(), 1);
+        QVERIFY(error.contains("Correct the area in Activity"));
+        call({"inbox", "accept", "--all", "--reviewed"}, 4);
+        QVERIFY(error.contains("Correct the area in Activity") && !error.contains("pass --reviewed"));
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
         const auto moved = json({"user", "update", old, "--area", "project/tasker"}).object();
         QCOMPARE(moved["area"].toString(), "project/tasker");
 
@@ -1090,7 +1097,8 @@ class CliTest : public QObject
         const auto report = json({"import", "--source", "file", "--file", file}).object();
         QCOMPARE(report["proposed"].toInt(), 1);
         QCOMPARE(report["rejected"].toInt(), 1);
-        QCOMPARE(report["unusable_areas"].toArray(), QJsonArray{"projects/kiln"});
+        QCOMPARE(report["unusable_areas"].toObject().keys(), QStringList{"projects/kiln"});
+        QVERIFY(report["unusable_areas"]["projects/kiln"].toString().contains("Did you mean 'project/kiln'?"));
     }
     void batchFlow()
     {

@@ -89,9 +89,9 @@ QString likelyStandard(const QString &area)
     if (top == QLatin1String("proj") || isOneTypoAway(top, QStringLiteral("project")))
         return QStringLiteral("project") + (rest.isEmpty() ? QStringLiteral("/NAME") : rest);
     // "prefs" is too short for a typo check: refs and press are words of their own.
-    static const QStringList prefs{QStringLiteral("pref"), QStringLiteral("perfs"), QStringLiteral("preference"),
-                                   QStringLiteral("preferences")};
-    if (prefs.contains(top))
+    static const QStringList prefs{QStringLiteral("pref"), QStringLiteral("perfs"), QStringLiteral("prfes"),
+                                   QStringLiteral("prefss"), QStringLiteral("preffs"), QStringLiteral("preference")};
+    if (prefs.contains(top) || isOneTypoAway(top, QStringLiteral("preferences")))
         return QStringLiteral("prefs") + rest;
     if (isOneTypoAway(top, QStringLiteral("general")))
         return QStringLiteral("general") + rest;

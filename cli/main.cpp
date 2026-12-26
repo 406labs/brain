@@ -256,7 +256,7 @@ QJsonValue inbox(Args &a, Store &store, Database &db)
         check(checkOnBehalf(a.opt("on-behalf")));
     // An agent saving for the user says so, and why; receipts show it and the batch can be undone.
     const QString decision = a.has("on-behalf") ? onBehalfReason(a.opt("on-behalf")) : QString();
-    QStringList skipped;
+    QStringList skipped, misfiled;
     for (auto &id : a.words) {
         if (op != "accept") {
             results.append(take(store.reject(id, Actor::user(), a.opt("reason"))).toJson());
@@ -265,24 +265,28 @@ QJsonValue inbox(Args &a, Store &store, Database &db)
         // Checked in the same transaction as the save, so it can't go stale in between.
         Transaction one(db);
         check(one.status());
-        if (!a.has("reviewed")) {
-            // Suggestions that need the user's own decision are skipped unless they say they reviewed them.
-            const auto reasons = take(reviewReasons(db, take(store.proposal(id))));
-            if (!reasons.isEmpty()) {
-                skipped << id + " (" + reasons.join(", ") + ")";
-                continue;
-            }
+        // Suggestions that need the user's own decision are skipped unless they say they reviewed them.
+        // Reviewing can't make an area usable, and trying to save it would stop the batch halfway.
+        const auto reasons = take(reviewReasons(db, take(store.proposal(id))));
+        if (reasons.contains(review::unusableArea()))
+            misfiled << id;
+        if (a.has("reviewed") ? reasons.contains(review::unusableArea()) : !reasons.isEmpty()) {
+            skipped << id + " (" + reasons.join(", ") + ")";
+            continue;
         }
         auto accepted = store.accept(id, Actor::user(), {}, decision);
         // Commit even a refusal: a stale proposal is marked as in conflict.
         check(one.commit());
         results.append(take(std::move(accepted)).memory.toJson());
     }
+    const QString fixArea = misfiled.isEmpty() ? QString()
+                                               : " Correct the area in Activity before saving " + misfiled.join(", ") + ".";
     if (op == "accept" && results.isEmpty() && !skipped.isEmpty())
-        throw Outcome::conflict("Needs review: " + skipped.join("; ") +
-                                ". Decide in Activity, or pass --reviewed once the user has read it.");
+        throw Outcome::conflict("Needs review: " + skipped.join("; ") + "." +
+                                (misfiled.size() == skipped.size()
+                                     ? QString() : " Decide in Activity, or pass --reviewed once the user has read it.") + fixArea);
     if (!skipped.isEmpty())
-        QTextStream(stderr) << "Skipped, needs review: " << skipped.join("; ") << '\n';
+        QTextStream(stderr) << "Skipped, needs review: " << skipped.join("; ") << "." << fixArea << '\n';
     return results;
 }
 
@@ -857,8 +861,9 @@ int main(int argc, char **argv)
         out << "AREA: prefs (the user's habits everywhere), general, or project/NAME (one project).\n"
                "K: fact|preference|decision|procedure|person|event|reference.\n"
                "Agent changes await inbox approval. inbox accept skips suggestions that need the user's decision\n"
-               "(instruction-like, sensitive, changes a user's note, conflicts with another note, unusable area);\n"
-               "--reviewed accepts them once the user has read them. --on-behalf WHY records that the user asked an agent to\n"
+               "(instruction-like, sensitive, changes a user's note, conflicts with another note); --reviewed\n"
+               "accepts them once the user has read them. An area that folders don't recall must be corrected first.\n"
+               " --on-behalf WHY records that the user asked an agent to\n"
                "save them; inbox undo BATCH reverses a whole batch. Claude Code and Codex sessions are attributed automatically;\n"
                "otherwise use --agent NAME and --session ID.\n";
         return 0;

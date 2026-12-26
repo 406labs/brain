@@ -221,17 +221,16 @@ int depth(const QString &areaName)
     return areaName == kEveryArea ? -1 : int(areaName.size());
 }
 
-// The allowed entry as it reads in a repository where it covers `areaName`, or empty if there is no
-// such repository: work/<repo> covers work/api/docs as work/api.
-QString entryReaching(const QString &entry, const QString &areaName)
+// The repository names under which an entry could cover `areaName`: work/<repo> covers work/api/docs
+// in the repository api.
+QStringList reposReaching(const QString &entry, const QString &areaName)
 {
     if (!entry.contains(kRepoToken))
-        return under(areaName, entry) ? entry : QString();
+        return {};
     const QString candidate = areaName.section(QLatin1Char('/'), 0, entry.count(QLatin1Char('/')));
     const QString pattern = QRegularExpression::escape(entry).replace(
-        QRegularExpression::escape(kRepoToken), QStringLiteral("[a-z0-9][a-z0-9._-]*"));
-    const QRegularExpression whole(QRegularExpression::anchoredPattern(pattern));
-    return whole.match(candidate).hasMatch() ? candidate : QString();
+        QRegularExpression::escape(kRepoToken), QStringLiteral("([a-z0-9][a-z0-9._-]*)"));
+    return QRegularExpression(QRegularExpression::anchoredPattern(pattern)).match(candidate).capturedTexts().mid(1);
 }
 
 // ---- patterns
@@ -621,26 +620,25 @@ Outcome Scopes::checkArea(const QString &areaName)
         return all.outcome();
 
     bool byWildcard = false;
-    for (const ScopeRule &rule : *all) {
-        ScopeDecision named, any;
-        for (const QString &entry : rule.areasAllowed) {
-            const QString concrete = entryReaching(entry, areaName);
-            if (concrete.isEmpty())
-                continue;
-            any.allowedAreas << concrete;
-            // An entry names an area only if its top level is spelled out.
-            if (entry != kEveryArea && !entry.section(QLatin1Char('/'), 0, 0).contains(kRepoToken))
-                named.allowedAreas << concrete;
+    for (ScopeRule rule : *all) {
+        // Asks evaluate() what a folder under this rule alone sees, so a deny counts here exactly as
+        // it does for recall. Each repository the area could belong to is tried, and none at all.
+        ResolvedFolder folder;
+        folder.path = rule.pattern = QStringLiteral("/folder");
+        QStringList repos{QString()};
+        for (const QString &entry : std::as_const(rule.areasAllowed))
+            repos << reposReaching(entry, areaName);
+        // An entry names an area only if its top level is spelled out.
+        ScopeRule named = rule;
+        named.areasAllowed.removeIf([](const QString &entry) {
+            return entry == kEveryArea || entry.section(QLatin1Char('/'), 0, 0).contains(kRepoToken);
+        });
+        for (const QString &repo : std::as_const(repos)) {
+            folder.repoName = repo;
+            if (evaluate({named}, folder, m_home).allows(areaName))
+                return Outcome::success();
+            byWildcard = byWildcard || evaluate({rule}, folder, m_home).allows(areaName);
         }
-        // A deny for <repo> leaves the area readable from other repositories.
-        for (const QString &entry : rule.areasDenied) {
-            if (!entry.contains(kRepoToken))
-                any.deniedAreas << entry;
-        }
-        named.deniedAreas = any.deniedAreas;
-        if (named.allows(areaName))
-            return Outcome::success();
-        byWildcard = byWildcard || any.allows(areaName);
     }
 
     const QString likely = area::likelyStandard(areaName);
