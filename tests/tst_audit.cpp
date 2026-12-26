@@ -64,10 +64,209 @@ class AuditTest : public QObject
             QTest::qFail(qPrintable(r.message()), __FILE__, __LINE__);
         return r ? *r : QJsonObject{};
     }
+    // A suggestion as the learner leaves it.
+    Proposal suggested(TestStore &f, const QString &body, const QString &area = "project/orchard", Kind kind = Kind::Fact,
+                       Sensitivity level = Sensitivity::Normal, const QString &batch = "learn_one")
+    {
+        auto request = addRequest(body, area);
+        request.fields.kind = kind;
+        request.fields.sensitivity = level;
+        const auto p = f.store->propose(request, claude());
+        if (!p)
+            return {};
+        auto mark = f.db.prepare("UPDATE proposals SET import_batch_id=? WHERE id=?");
+        auto known = f.db.prepare("INSERT OR IGNORE INTO import_batches(id,source,created_at,count) VALUES(?,'claude','2026-12-26T00:00:00Z',1)");
+        if (!mark.bind(1, batch).bind(2, p->id).run() || !known.bind(1, batch).run())
+            return {};
+        return *p;
+    }
+    QJsonObject verdict(const Proposal &p, const QString &action) { return {{"id", p.id}, {"action", action}, {"why", "Checked on main."}}; }
+    QJsonObject verdicts(const QJsonArray &list) { return {{"suggestions", list}}; }
+    QStringList offered(TestStore &f)
+    {
+        QStringList ids;
+        for (const auto &row : (*auditSuggestions(f.db))["suggestions"].toArray())
+            ids << row.toObject()["id"].toString();
+        return ids;
+    }
+    ProposalStatus fate(TestStore &f, const Proposal &p) { return f.store->proposal(p.id)->status; }
     QString state(const QJsonObject &report, int i = 0) { return report["findings"].toArray()[i].toObject()["state"].toString(); }
     MemoryStatus status(TestStore &f, const Memory &m) { return f.store->get(m.id)->status; }
 
   private slots:
+    void onlyLearnedSuggestionsAreOffered()
+    {
+        TestStore f;
+        const auto fine = suggested(f, "Pears ripen off the tree.");
+        const QList<Proposal> kept{suggested(f, "Use the long ladder.", "project/orchard", Kind::Preference),
+                                   suggested(f, "I prefer compact tables in reports."),
+                                   suggested(f, "The user wants every crate weighed twice."),
+                                   suggested(f, "Short replies.", "prefs"),
+                                   suggested(f, "The gate code is in the shed.", "project/orchard", Kind::Fact, Sensitivity::Private),
+                                   suggested(f, "Apples store for months.", "project/orchard", Kind::Fact, Sensitivity::Normal, "b_file")};
+        for (const auto &p : kept)
+            QVERIFY(!p.id.isEmpty());
+        QCOMPARE(offered(f), QStringList{fine.id});
+        QCOMPARE((*auditSuggestions(f.db))["for_user"].toInt(), kept.size());
+        // Naming one that wasn't offered changes nothing and doesn't confirm that it exists.
+        for (const auto &p : kept) {
+            const auto r = decideSuggestions(f.db, verdicts({verdict(p, "save")}), automatic(), f.clock);
+            VERIFY_OK(r);
+            const auto row = (*r)["suggestions"].toArray()[0].toObject();
+            QCOMPARE(row["state"].toString(), "skipped");
+            QCOMPARE(row["message"].toString().replace(p.id, "X"), "No suggestion X that an agent may decide.");
+            QVERIFY(!r->contains("batch"));
+            QCOMPARE(fate(f, p), ProposalStatus::Pending);
+        }
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
+        QCOMPARE(offered(f), QStringList());
+    }
+    void excludedProjectsStayOutWhereverTheyWereFiled()
+    {
+        TestStore f;
+        const auto p = suggested(f, "Orchard crates are weighed twice.", "general");
+        const auto note = learned(f, "Orchard gates close at nine.", "general");
+        for (const auto &[table, id] : {qMakePair(QString("proposals"), p.id), qMakePair(QString("memories"), note.id)}) {
+            auto mark = f.db.prepare(("UPDATE " + table + " SET source_ref='Learning / orchard' WHERE id=?").toUtf8());
+            QVERIFY(mark.bind(1, id).run());
+        }
+        QCOMPARE(offered(f), QStringList{p.id});
+        QCOMPARE(auditNotes(f.db, {}, false)->size(), 1);
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
+        QCOMPARE(offered(f), QStringList());
+        QCOMPARE(auditNotes(f.db, {}, false)->size(), 0);
+        const auto r = decideSuggestions(f.db, verdicts({verdict(p, "save")}), automatic(), f.clock);
+        VERIFY_OK(r);
+        QCOMPARE((*r)["saved"].toInt(), 0);
+
+        const auto from = [&](const QString &source) {
+            auto mark = f.db.prepare("UPDATE memories SET source_ref=?,sensitivity='private' WHERE id=?");
+            QVERIFY(mark.bind(1, source).bind(2, note.id).run());
+        };
+        from("Learning / Unverified / orchard");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+        // "Personal" means outside any project, not a repository with that name.
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/personal"));
+        from("Learning / Personal");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 1);
+        from("Learning / personal");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+    }
+    void runsAreListedNewestFirst()
+    {
+        TestStore f;
+        QStringList keys;
+        for (int i = 0; i < 12; ++i) {
+            const auto p = suggested(f, QString("Row %1 holds plum trees.").arg(i));
+            const auto done = decideSuggestions(f.db, verdicts({verdict(p, "dismiss")}), automatic(), f.clock);
+            VERIFY_OK(done);
+            keys.prepend((*done)["batch"].toString());
+        }
+        QStringList listed;
+        const auto runs = decisionRuns(f.db);
+        for (const auto &run : *runs)
+            listed << run.key;
+        QCOMPARE(listed, keys);
+    }
+    void suggestionsShowTheNotesTheyResemble()
+    {
+        TestStore f;
+        const auto note = learned(f, "Prune the old pear trees in late winter before the buds open.");
+        const auto hidden = mine(f, "Prune the old pear trees in late winter before the buds swell.", Sensitivity::Private);
+        const auto p = suggested(f, "Prune the old pear trees in late winter before any buds open.");
+        auto flags = f.db.prepare("UPDATE proposals SET flags=? WHERE id=?");
+        VERIFY_OK(flags.bind(1, "[\"similar:" + note.id + "\",\"similar:" + hidden.id + "\"]").bind(2, p.id).run() ? Outcome::success() : flags.outcome());
+        const auto similar = (*auditSuggestions(f.db))["suggestions"].toArray()[0].toObject()["similar"].toArray();
+        QCOMPARE(similar.size(), 1);
+        QCOMPARE(similar[0].toObject()["id"].toString(), note.id);
+    }
+    void suggestionsAreDecidedAndUndone()
+    {
+        TestStore f;
+        const auto good = suggested(f, "Pears ripen off the tree."), stale = suggested(f, "The fence is being painted."),
+                   edited = suggested(f, "Plums need thinning in June."), left = suggested(f, "Quinces keep until March.");
+        const auto p = verdicts({verdict(good, "save"), verdict(stale, "dismiss"), verdict(edited, "save")});
+        auto run = automatic();
+        run.dryRun = true;
+        const auto rehearsal = decideSuggestions(f.db, p, run, f.clock);
+        VERIFY_OK(rehearsal);
+        QCOMPARE((*rehearsal)["saved"].toInt(), 2);
+        QCOMPARE(offered(f).size(), 4);
+
+        const auto done = decideSuggestions(f.db, p, automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["saved"].toInt(), 2);
+        QCOMPARE((*done)["dismissed"].toInt(), 1);
+        QCOMPARE(offered(f), QStringList{left.id});
+        // Saved as the agent's claim, so later audits may still correct it.
+        const auto saved = *f.store->proposal(good.id);
+        const auto note = *f.store->get(saved.resultMemoryId.value_or(""));
+        QCOMPARE(note.provenance, Provenance::AgentAsserted);
+        QCOMPARE(acceptedBy(*f.store, saved), "agent");
+        QCOMPARE(onBehalfWhy(*f.store, saved), "automatic audit by claude-opus-5-6: Checked on main.");
+
+        const auto changed = *f.store->get(f.store->proposal(edited.id)->resultMemoryId.value_or(""));
+        VERIFY_OK(f.store->update(changed.id, changed.rev, draft("Plums need thinning in May.", {}), theUser()));
+        const auto batch = (*done)["batch"].toString();
+        const auto runs = decisionRuns(f.db);
+        VERIFY_OK(runs);
+        QCOMPARE(runs->size(), 1);
+        QCOMPARE(runs->first().key, batch);
+        QCOMPARE(runs->first().saved, 2);
+        QCOMPARE(runs->first().dismissed, 1);
+        QVERIFY(!runs->first().undone);
+        const auto back = undoBatch(f.db, batch);
+        VERIFY_OK(back);
+        QVERIFY(decisionRuns(f.db)->first().undone);
+        QCOMPARE((*back)["reversed"].toInt(), 1);
+        QCOMPARE((*back)["reopened"].toInt(), 1);
+        QCOMPARE((*back)["skipped"].toArray(), QJsonArray{changed.id});
+        QCOMPARE(status(f, note), MemoryStatus::Archived);
+        QCOMPARE(status(f, changed), MemoryStatus::Active);
+        // What the user brought back is theirs to decide, and undo works once.
+        QCOMPARE(fate(f, stale), ProposalStatus::Pending);
+        QCOMPARE(offered(f), QStringList{left.id});
+        QVERIFY(!undoBatch(f.db, batch));
+        VERIFY_OK(f.store->accept(stale.id, theUser()));
+    }
+    void whatAnAgentLeavesIsTheOwners()
+    {
+        TestStore f;
+        const auto wish = suggested(f, "Crates should always face north."), other = suggested(f, "Quinces keep until March.");
+        auto run = automatic();
+        run.dryRun = true;
+        VERIFY_OK(decideSuggestions(f.db, verdicts({verdict(wish, "leave")}), run, f.clock));
+        QCOMPARE(offered(f).size(), 2);
+        const auto done = decideSuggestions(f.db, verdicts({verdict(wish, "leave")}), automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["left"].toInt(), 1);
+        QVERIFY(!done->contains("batch"));
+        QCOMPARE(fate(f, wish), ProposalStatus::Pending);
+        QCOMPARE(offered(f), QStringList{other.id});
+        QCOMPARE((*auditSuggestions(f.db))["for_user"].toInt(), 1);
+        const auto again = decideSuggestions(f.db, verdicts({verdict(wish, "save")}), automatic(), f.clock);
+        VERIFY_OK(again);
+        QCOMPARE((*again)["saved"].toInt(), 0);
+        VERIFY_OK(f.store->accept(wish.id, theUser()));
+    }
+    void suggestionPlansAreChecked()
+    {
+        TestStore f;
+        const auto p = suggested(f, "Pears ripen off the tree.");
+        auto extra = verdict(p, "save"), vague = verdict(p, "save");
+        extra["fields"] = QJsonObject{{"body", "Pears ripen indoors."}};
+        vague["why"] = " ";
+        for (const auto &bad : {verdicts({extra}), verdicts({vague}), verdicts({verdict(p, "keep")}),
+                                verdicts({verdict(p, "save"), verdict(p, "dismiss")}), QJsonObject{{"suggestions", 1}},
+                                QJsonObject{{"suggestions", QJsonArray{}}, {"findings", QJsonArray{}}}})
+            QVERIFY(!decideSuggestions(f.db, bad, automatic(), f.clock));
+        auto small = automatic();
+        small.model = "claude-haiku-5-5";
+        QVERIFY(!decideSuggestions(f.db, verdicts({verdict(p, "save")}), small, f.clock));
+        VERIFY_OK(f.store->setSetting("brain_paused", "yes"));
+        QVERIFY(!decideSuggestions(f.db, verdicts({verdict(p, "save")}), automatic(), f.clock));
+        QCOMPARE(fate(f, p), ProposalStatus::Pending);
+    }
     void smallModelsAreRefused()
     {
         for (const auto &name : {"claude-haiku-5-5", "Haiku", "gpt-6-luna", "", "  "})

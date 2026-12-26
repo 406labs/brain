@@ -10,6 +10,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonArray>
+#include <QJsonDocument>
 
 #include <algorithm>
 
@@ -17,6 +18,7 @@ namespace brain {
 
 namespace {
 const QString undoneReason = QStringLiteral("Batch undone");
+const QString decidedPrefix = QStringLiteral("audit-decided/");
 const QString onBehalfPrefix = QStringLiteral("on behalf of the user: ");
 
 bool importBatch(Database &db, const QString &key)
@@ -151,12 +153,106 @@ Result<QStringList> conflictReplaced(Store &store, const QString &proposalId)
     return QStringList{link->section(':', 0, 0), link->section(':', 1, 1)};
 }
 
+namespace {
+DecisionRun decisionRun(const QString &stored)
+{
+    const auto o = QJsonDocument::fromJson(stored.toUtf8()).object();
+    return {o["batch"].toString(), o["at"].toString(), o["model"].toString(), o["saved"].toInt(), o["dismissed"].toInt(),
+            o["ids"].toVariant().toStringList(), o["left"].toVariant().toStringList()};
+}
+} // namespace
+
+Outcome recordDecisions(Store &store, const DecisionRun &run)
+{
+    const QJsonObject o{{"batch", run.key}, {"at", run.at}, {"model", run.model}, {"saved", run.saved},
+                        {"dismissed", run.dismissed}, {"ids", QJsonArray::fromStringList(run.proposalIds)},
+                        {"left", QJsonArray::fromStringList(run.left)}};
+    return store.setSetting(settingKey(decidedPrefix, run.key), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+}
+
+Result<QList<DecisionRun>> decisionRuns(Database &db)
+{
+    QList<DecisionRun> runs;
+    auto q = db.prepare("SELECT d.value, u.key IS NOT NULL FROM settings d "
+                        "LEFT JOIN settings u ON u.key='batch-undone/'||substr(d.key,?1) WHERE d.key GLOB ?2 "
+                        // Runs within one second tie, and rowid keeps the order they were saved in.
+                        "ORDER BY json_extract(d.value,'$.at') DESC, d.rowid DESC");
+    q.bind(1, int(decidedPrefix.size()) + 1).bind(2, decidedPrefix + "*");
+    while (q.next()) {
+        auto run = decisionRun(q.text(0));
+        run.undone = q.int64Value(1);
+        runs << run;
+    }
+    if (q.failed())
+        return q.outcome();
+    return runs;
+}
+
+namespace {
+Result<QJsonObject> undoDecisions(Database &db, const QString &key, const QStringList &ids)
+{
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    Store store(db);
+    if (batchUndone(store, key))
+        return Outcome::conflict("That was already undone.");
+    int archived = 0, reopened = 0;
+    QJsonArray skipped;
+    for (const auto &id : ids) {
+        const auto p = store.proposal(id);
+        if (!p)
+            return p.outcome();
+        if (p->status == ProposalStatus::Rejected) {
+            // Not if the learning run it came from was rolled back since.
+            auto reopen = db.prepare("UPDATE proposals SET status='pending',decided_at=NULL,decided_reason=NULL WHERE id=?1 "
+                                     "AND EXISTS(SELECT 1 FROM import_batches b WHERE b.id=import_batch_id AND "
+                                     "b.rolled_back_at IS NULL)");
+            if (!reopen.bind(1, id).run())
+                return reopen.outcome();
+            if (db.changes())
+                ++reopened;
+            else
+                skipped.append(id);
+            continue;
+        }
+        if (p->status != ProposalStatus::Accepted || !p->resultMemoryId)
+            continue;
+        const auto m = store.get(*p->resultMemoryId);
+        if (!m)
+            return m.outcome();
+        const auto produced = producedBy(store, m->id, "proposal " + id);
+        if (!produced)
+            return produced.outcome();
+        const auto files = Documents(db).hasFiles(m->id);
+        if (!files)
+            return files.outcome();
+        if (m->status != MemoryStatus::Active || m->rev != *produced || *files) {
+            skipped.append(m->id);
+            continue;
+        }
+        const auto done = store.archive(m->id, m->rev, Actor::user(), undoneReason);
+        if (!done)
+            return done.outcome();
+        ++archived;
+    }
+    BRAIN_TRY(store.setSetting(settingKey("batch-undone/", key), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)));
+    BRAIN_TRY(tx.commit());
+    return QJsonObject{{"undone", key}, {"reversed", archived}, {"reopened", reopened}, {"skipped", skipped}};
+}
+} // namespace
+
 Result<QJsonObject> undoBatch(Database &db, const QString &key)
 {
     if (key.isEmpty())
         return Outcome::rejected(RejectReason::Validation, "No batch to undo.");
     if (importBatch(db, key))
         return undoImport(db, key);
+    Store settings(db);
+    const auto decided = settings.setting(settingKey(decidedPrefix, key));
+    if (!decided)
+        return decided.outcome();
+    if (!decided->isEmpty())
+        return undoDecisions(db, key, decisionRun(*decided).proposalIds);
 
     Transaction tx(db);
     BRAIN_TRY(tx.status());

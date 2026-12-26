@@ -416,6 +416,32 @@ bool Learning::fromAgentThread(const QString &ref)
     return ref.startsWith(learnedFromAgent);
 }
 
+QString Learning::projectArea(const QString &project)
+{
+    const auto name = project.startsWith(unverified) ? project.mid(unverified.size()) : project;
+    if (name.isEmpty() || name == "Personal")
+        return {};
+    return "project/" + name.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
+}
+
+bool Learning::preferenceWording(const QString &text)
+{
+    static const QRegularExpression wording(
+        R"(\b(?:I(?:['’]d| would| do not| don['’]t)? (?:prefer|like|rather)|my preference is|)"
+        R"(prefiero|preferir[ií]a|me gusta(?:r[ií]a)?n?|mi preferencia es)\b)",
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    return wording.match(text.simplified()).hasMatch();
+}
+
+bool Learning::creditsUser(const QString &text)
+{
+    static const QRegularExpression wish(
+        R"(\b(?:user|owner|usuari[oa]|dueñ[oa]) (?:(?:has|had|also|always|explicitly|specifically) ){0,2})"
+        R"((?:prefer(?:s|red)?|wants?|wanted|likes?|asked|requested|decided|prefiere|quiere|pidió|decidió)\b)",
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    return wish.match(text.simplified()).hasMatch();
+}
+
 bool Learning::notFromUser(const QString &text)
 {
     // Relayed requests can still use recalled context, but they are not user statements.
@@ -918,7 +944,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
     };
     return metered(provider, now, prepare, LearningWork::Chat, [&](qint64 run, const QJsonObject &extracted) -> Outcome {
         const auto memories = extracted["memories"].toArray();
-        const auto areaName = "project/" + projectName.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
+        const auto areaName = projectArea(projectName);
         for (const auto &item : extracted["outdated"].toArray()) {
             const auto o = item.toObject();
             const auto quote = o["quote"].toString().trimmed();
@@ -961,13 +987,8 @@ Outcome Learning::process(Extractor provider, qint64 now)
                 p.fields.sensitivity = Sensitivity::Private;
             // Check the evidence locally. The provider cannot authorize a save on its own.
             const auto quote = o["quote"].toString().trimmed();
-            static const QRegularExpression preferenceLanguage(
-                R"(\b(?:I(?:['’]d| would| do not| don['’]t)? (?:prefer|like|rather)|my preference is|)"
-                R"(prefiero|preferir[ií]a|me gusta(?:r[ií]a)?n?|mi preferencia es)\b)",
-                QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
             // An assistant saying "I prefer" must never become the user's preference.
-            const bool preferenceLike =
-                *kind == Kind::Preference || preferenceLanguage.match(body.simplified()).hasMatch();
+            const bool preferenceLike = *kind == Kind::Preference || preferenceWording(body);
             bool quoted = false, fromUser = false, sourced = false, replied = false;
             for (auto turn : input) {
                 const auto question = turn.toObject()["question"].toString();
@@ -981,13 +1002,9 @@ Outcome Learning::process(Extractor provider, qint64 now)
             // Another agent wrote these requests. Only a reply is evidence, nothing here is the user's
             // own word, and nothing is known about other projects.
             if (byAgent) {
-                static const QRegularExpression wish(
-                    R"(\b(?:user|owner|usuari[oa]|dueñ[oa]) (?:(?:has|had|also|always|explicitly|specifically) ){0,2})"
-                    R"((?:prefer(?:s|red)?|wants?|wanted|likes?|asked|requested|decided|prefiere|quiere|pidió|decidió)\b)",
-                    QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
                 const bool knowledge = *kind == Kind::Fact || *kind == Kind::Decision || *kind == Kind::Procedure;
                 if (!knowledge || preferenceLike || !replied || !area::isValid(areaName) ||
-                    wish.match((title + "\n" + body).simplified()).hasMatch())
+                    creditsUser(title + "\n" + body))
                     continue;
                 p.fields.area = areaName;
             }

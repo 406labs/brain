@@ -27,6 +27,14 @@ Result<QJsonObject> auditOverview(Database &db, bool allowPrivate);
 // Active notes in full, in this area and below. An empty area means all of them.
 Result<QJsonArray> auditNotes(Database &db, const QString &area, bool allowPrivate);
 
+// Learned suggestions wait in Activity when the learner's small model can't be trusted to save them, for
+// example from threads that only agents read. A strong agent decides these, so the owner doesn't have to.
+// This is the prompt for that. It reads only the suggestions, so it can run far more often than an audit.
+QString suggestionsPrompt(const QString &cli);
+// The oldest suggestions an agent may decide, each with the saved notes it resembles. `for_user` counts
+// the rest: imports, preferences, and whatever is private or needs the owner's own decision.
+Result<QJsonObject> auditSuggestions(Database &db);
+
 struct AuditRun {
     QString agent, model;
     QString why;            // the owner's approval; not needed for a dry run or an automatic one
@@ -57,4 +65,10 @@ Result<QJsonObject> parseAuditPlan(const QByteArray &json);
 // alone what the owner has already decided: notes they restored, audits they undid or dismissed, and notes with a pending suggestion.
 Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const AuditRun &run,
                                const Clock &clock = SystemClock::instance());
+
+// Applies {"suggestions":[{"id","action":"save"|"dismiss"|"leave","why"}]} to what auditSuggestions() offers.
+// undoBatch() archives what was saved and returns what was dismissed to Activity, where it then stays
+// for the owner. What a run leaves is the owner's too.
+Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, const AuditRun &run,
+                                      const Clock &clock = SystemClock::instance());
 } // namespace brain
