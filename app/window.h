@@ -382,7 +382,27 @@ class Window : public QObject
                                       : QString("%1 memories copied. Paste them into your chat.").arg(notes.size()));
         return true;
     }
-    static QString topic(const Memory &m)
+    // Learning names a general note after its session's folder, which may be a throwaway
+    // worktree. Only a folder that also has project notes names a topic.
+    static QSet<QString> projectTopics(const QList<Memory> &list)
+    {
+        QSet<QString> names;
+        for (const auto &m : list) {
+            const auto ref = QDir::fromNativeSeparators(m.sourceRef.value_or(""));
+            if (m.area.startsWith("project/") ||
+                (m.area == "general" && ref.section('/', -2, -2) == "memory" && ref.section('/', -4, -4) == "projects"))
+                names.insert(topic(m, {}).toCaseFolded());
+        }
+        return names;
+    }
+    static QSet<QString> projectTopics(Database &database)
+    {
+        MemoryFilter f;
+        f.status = MemoryStatus::Active;
+        auto list = Store(database).list(f);
+        return list ? projectTopics(*list) : QSet<QString>();
+    }
+    static QString topic(const Memory &m, const QSet<QString> &projects)
     {
         QString name = m.area.section('/', -1);
         if (m.area == "prefs" || (m.area == "general" && m.kind == Kind::Preference))
@@ -395,13 +415,18 @@ class Window : public QObject
                 name = project.section('/', 0, 0);
         }
         if (m.area == "general") {
-            if (ref.startsWith("Learning / "))
-                name = ref.mid(11);
-            else if (ref.section('/', -2, -2) == "memory" && ref.section('/', -4, -4) == "projects")
+            if (ref.startsWith("Learning / ")) {
+                if (projects.contains(label(ref.mid(11)).toCaseFolded()))
+                    name = ref.mid(11);
+            } else if (ref.section('/', -2, -2) == "memory" && ref.section('/', -4, -4) == "projects")
                 name = importProjectName(ref.section('/', -3, -3)).section('/', 0, 0);
             if (name.isEmpty() || name == "general")
                 name = m.kind == Kind::Fact ? "General" : toText(m.kind) + "s";
         }
+        return label(name);
+    }
+    static QString label(QString name)
+    {
         name.replace('-', ' ').replace('_', ' ');
         if (!name.isEmpty()) name[0] = name.at(0).toUpper();
         return name;
@@ -906,10 +931,10 @@ class Window : public QObject
         }
         return list;
     }
-    static QVariantMap searchRow(const Memory &memory, const SearchResult &hit)
+    static QVariantMap searchRow(const Memory &memory, const SearchResult &hit, const QSet<QString> &projects)
     {
         auto row = memory.toJson().toVariantMap();
-        row["topic"] = topic(memory);
+        row["topic"] = topic(memory, projects);
         row["snippet"] = hit.snippet;
         row["rankScore"] = hit.score;
         row["matchLabel"] = hit.evidence.matchedTerms.isEmpty()
@@ -917,7 +942,8 @@ class Window : public QObject
             : QStringLiteral("Matched %1").arg(hit.evidence.matchedTerms.join(", "));
         return row;
     }
-    static void includeFileMatches(Database &database, const QString &query, QVariantList &rows)
+    static void includeFileMatches(Database &database, const QString &query, QVariantList &rows,
+                                   const QSet<QString> &projects)
     {
         auto matches = Documents(database).search(query);
         if (!matches || matches->isEmpty())
@@ -932,7 +958,7 @@ class Window : public QObject
                 if (!memory || memory->status != MemoryStatus::Active)
                     continue;
                 auto parent = memory->toJson().toVariantMap();
-                parent["topic"] = topic(*memory);
+                parent["topic"] = topic(*memory, projects);
                 parents.insert(hit.memoryId, parent);
             }
             auto row = parents.value(hit.memoryId);
@@ -963,8 +989,9 @@ class Window : public QObject
         // An area name such as "prefs" selects the whole topic it shows under.
         QList<QPair<QString, Memory>> named;
         QString label;
+        const auto projects = projectTopics(*list);
         for (const auto &m : *list) {
-            const auto name = topic(m);
+            const auto name = topic(m, projects);
             const auto folded = name.toCaseFolded();
             if (folded == wanted || (folded.endsWith('s') && folded.chopped(1) == wanted) ||
                 (m.area != "general" && m.area == wanted))
@@ -984,7 +1011,7 @@ class Window : public QObject
         QSet<QString> ids;
         for (const auto &m : std::as_const(members)) {
             auto row = m.toJson().toVariantMap();
-            row["topic"] = topic(m);
+            row["topic"] = topic(m, projects);
             row["matchLabel"] = "In topic · " + label;
             row["rankScore"] = score;
             ids.insert(m.id);
@@ -1021,13 +1048,14 @@ class Window : public QObject
             tuning.focused = true;
             search.setTuning(tuning);
             auto found = search.run(r);
+            const auto projects = projectTopics(db);
             if (ok(found))
                 for (auto &m : *found) {
                     auto full = store.get(m.id);
                     if (full)
-                        rows.append(searchRow(*full, m));
+                        rows.append(searchRow(*full, m, projects));
                 }
-            includeFileMatches(db, query, rows);
+            includeFileMatches(db, query, rows, projects);
             includeTopicMatches(db, query, rows);
             if (active() != "keyword")
                 semantic(r, queryId);
@@ -1036,10 +1064,11 @@ class Window : public QObject
             const auto collections = Documents(db).collections();
             if (list && *parsed == MemoryStatus::Active)
                 observeWrites(*list);
+            const auto projects = list && *parsed == MemoryStatus::Active ? projectTopics(*list) : projectTopics(db);
             if (ok(list))
                 for (const auto &m : *list) {
                     auto row = m.toJson().toVariantMap();
-                    row["topic"] = topic(m);
+                    row["topic"] = topic(m, projects);
                     if (collections && collections->contains(m.id)) {
                         const auto info = collections->value(m.id);
                         row["fileCount"] = info.count;
@@ -1075,12 +1104,13 @@ class Window : public QObject
                     return;
                 QVariantList rows;
                 Store s(d);
+                const auto projects = projectTopics(d);
                 for (auto &m : *hits) {
                     auto full = s.get(m.id);
                     if (full)
-                        rows.append(searchRow(*full, m));
+                        rows.append(searchRow(*full, m, projects));
                 }
-                includeFileMatches(d, r.query, rows);
+                includeFileMatches(d, r.query, rows, projects);
                 includeTopicMatches(d, r.query, rows);
                 QMetaObject::invokeMethod(this, [this, generation, rows] {
                     if (generation == queryId)

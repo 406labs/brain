@@ -2457,7 +2457,7 @@ class WindowTest : public QObject
         QVERIFY(row["body"].toString().startsWith(prefix));
         SearchResult semantic;
         semantic.evidence.cosine = 0.9;
-        QCOMPARE(Window::searchRow(*note, semantic)["matchLabel"].toString(), "Related by meaning");
+        QCOMPARE(Window::searchRow(*note, semantic, {})["matchLabel"].toString(), "Related by meaning");
 
         QQmlApplicationEngine engine;
         engine.rootContext()->setContextProperty("brain", &w);
@@ -3305,6 +3305,33 @@ class WindowTest : public QObject
         QCOMPARE(corrected.size(), 4);
         for (const auto &item : corrected)
             QCOMPARE(item.toMap()["project"].toString(), "Orchard-app");
+    }
+    void throwawaySessionTopics()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        VERIFY_OK(f.store->create(draft("Orchard release checklist.", "project/orchard-app"), theUser()));
+        auto learn = [&](QString text, QString folder, Kind kind) {
+            auto request = addRequest(text, "general");
+            request.fields.kind = kind;
+            auto proposal = f.store->propose(request, Actor::forAgent("claude", folder, "Learning / " + folder));
+            VERIFY_OK(proposal);
+            VERIFY_OK(f.store->accept(proposal->id, theUser()));
+        };
+        const QString scratch = "2026-12-26-something-is-using-dis-k-d93cec18";
+        learn("Quick Look keeps volumes busy.", scratch, Kind::Fact);
+        learn("List open files on a volume with lsof.", scratch, Kind::Procedure);
+        learn("Orchard builds need a clean cache.", "orchard-app", Kind::Fact);
+        QHash<QString, QString> topics;
+        for (const auto &row : w.browse(false, "active", ""))
+            topics.insert(row.toMap()["body"].toString(), row.toMap()["topic"].toString());
+        // A worktree folder no project note shares is a throwaway session, not a topic.
+        QCOMPARE(topics["Quick Look keeps volumes busy."], "General");
+        QCOMPARE(topics["List open files on a volume with lsof."], "Procedures");
+        QCOMPARE(topics["Orchard builds need a clean cache."], "Orchard app");
+        for (const auto &row : w.browse(false, "active", "lsof"))
+            QCOMPARE(row.toMap()["topic"].toString(), "Procedures");
     }
     void claudeProjectGroups()
     {
