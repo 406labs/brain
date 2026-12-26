@@ -33,9 +33,18 @@ struct Library {
     QJsonObject withheld;
 };
 
+// A note learned in an excluded project can be filed as general, so its source counts too.
+bool excluded(const QString &where, const QString &sourceRef, const QStringList &areas)
+{
+    const auto project = Learning::sourceProject(sourceRef);
+    const auto from = project.isEmpty() ? where : Learning::projectArea(project);
+    return std::any_of(areas.cbegin(), areas.cend(),
+                       [&](const QString &a) { return area::isAtOrUnder(where, a) || area::isAtOrUnder(from, a); });
+}
+
 bool excluded(const Memory &m, const QStringList &areas)
 {
-    return std::any_of(areas.cbegin(), areas.cend(), [&](const QString &a) { return area::isAtOrUnder(m.area, a); });
+    return excluded(m.area, m.sourceRef.value_or(""), areas);
 }
 
 // Every text an audit prints.
@@ -237,7 +246,9 @@ QString auditPrompt(const QString &cli, bool automatic)
         "still true.\n\n").arg(cli);
     if (automatic)
         text += QStringLiteral(
-            "Before the plan, clear the waiting suggestions: run `%1 audit --suggestions` and do what it says.\n\n"
+            "Before step 1, clear the waiting suggestions: run `%1 audit --suggestions` and do what it says. Then come back "
+            "and do this audit, even if no suggestion was waiting. Finish with one report on both, with the undo command of "
+            "each.\n\n"
             "Nobody is here to answer questions, so change only what your evidence settles, and at most %2 notes. If more "
             "need work, take the clearest ones and tell me to run a full audit myself.\n\n"
             "7. Rehearse: `%1 audit apply PLAN.json --auto --model YOUR-MODEL --dry-run --json`. Read every result and fix or "
@@ -291,7 +302,8 @@ QString suggestionsPrompt(const QString &cli)
         "7. Rehearse: `%1 audit apply PLAN.json --auto --model YOUR-MODEL --dry-run --json`. Look at whatever it skipped. Then "
         "run it without `--dry-run`. Don't use `inbox accept` or `inbox reject`, or work around a refusal.\n"
         "8. Delete your temporary files and finish with a short report: what you saved, how many you dismissed and why, what "
-        "you left, how many wait for me (`for_user`), and the undo command from the result.\n").arg(cli);
+        "you left, how many wait for me (`for_user`), and the undo command from the result. `%1 audit history` shows that "
+        "command again.\n").arg(cli);
 }
 
 Outcome checkAuditModel(const QString &model)
@@ -654,21 +666,34 @@ Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const Audi
 
 namespace
 {
+Result<QStringList> broughtBack(Database &db)
+{
+    const auto runs = decisionRuns(db);
+    if (!runs)
+        return runs.outcome();
+    QStringList ids;
+    for (const auto &run : *runs)
+        if (run.undone)
+            ids << run.proposalIds;
+    return ids;
+}
+
 // Whether an agent may decide a suggestion in the owner's place. Its text must be one an audit may read,
 // and nothing about it may call for the owner.
 Result<bool> decidable(Database &db, const Proposal &p, const QStringList &excludedAreas, const QStringList &undone)
 {
     const auto &f = p.fields;
     const auto where = f.area.value_or("general");
+    const auto text = f.title.value_or("") + '\n' + f.body.value_or("");
     if (p.status != ProposalStatus::Pending || p.action != ProposalAction::Add ||
         !p.importBatchId.value_or("").startsWith("learn_") || undone.contains(p.id) ||
         f.sensitivity.value_or(Sensitivity::Private) != Sensitivity::Normal ||
         // Only the owner knows what they prefer.
-        f.kind == Kind::Preference || area::isAtOrUnder(where, "prefs") ||
-        std::any_of(excludedAreas.cbegin(), excludedAreas.cend(), [&](const QString &a) { return area::isAtOrUnder(where, a); }))
+        f.kind == Kind::Preference || area::isAtOrUnder(where, "prefs") || Learning::preferenceWording(text) ||
+        Learning::creditsUser(text) || excluded(where, p.sourceRef.value_or(""), excludedAreas))
         return false;
-    for (const auto &text : {f.title.value_or(""), f.body.value_or(""), f.keywords.value_or(""), where})
-        if (!SecretFilter::check(text))
+    for (const auto &part : {f.title.value_or(""), f.body.value_or(""), f.keywords.value_or(""), where})
+        if (!SecretFilter::check(part))
             return false;
     const auto reasons = reviewReasons(db, p);
     if (!reasons)
@@ -679,10 +704,13 @@ Result<bool> decidable(Database &db, const Proposal &p, const QStringList &exclu
 
 Result<QJsonObject> auditSuggestions(Database &db)
 {
+    // One snapshot: an undo halfway through would offer what the owner just brought back.
+    Transaction snapshot(db, Database::TransactionMode::Deferred);
+    BRAIN_TRY(snapshot.status());
     const auto areas = Scopes(db).excludedAreas();
     if (!areas)
         return areas.outcome();
-    const auto undone = undoneDecisions(db);
+    const auto undone = broughtBack(db);
     if (!undone)
         return undone.outcome();
     Store store(db);
@@ -761,7 +789,7 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
     const auto areas = Scopes(db).excludedAreas();
     if (!areas)
         return areas.outcome();
-    const auto undone = undoneDecisions(db);
+    const auto undone = broughtBack(db);
     if (!undone)
         return undone.outcome();
     Store store(db, clock);
@@ -808,7 +836,7 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
     if (!done.isEmpty()) {
         const auto stamp = formatTime(clock.now()).remove('-').remove(':');
         const auto batch = "session:" + run.agent + '/' + kSession + stamp + '-' + ids::newProposalId().mid(2);
-        BRAIN_TRY(recordDecisions(store, batch, done));
+        BRAIN_TRY(recordDecisions(store, {batch, formatTime(clock.now()), run.model.simplified(), saved, dismissed, done}));
         report["batch"] = batch;
     }
     BRAIN_TRY(all.commit());

@@ -10,6 +10,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QJsonArray>
+#include <QJsonDocument>
 
 #include <algorithm>
 
@@ -152,22 +153,37 @@ Result<QStringList> conflictReplaced(Store &store, const QString &proposalId)
     return QStringList{link->section(':', 0, 0), link->section(':', 1, 1)};
 }
 
-Outcome recordDecisions(Store &store, const QString &key, const QStringList &proposalIds)
+namespace {
+DecisionRun decisionRun(const QString &stored)
 {
-    return store.setSetting(settingKey(decidedPrefix, key), proposalIds.join(','));
+    const auto o = QJsonDocument::fromJson(stored.toUtf8()).object();
+    return {o["batch"].toString(), o["at"].toString(), o["model"].toString(), o["saved"].toInt(), o["dismissed"].toInt(),
+            o["ids"].toVariant().toStringList()};
+}
+} // namespace
+
+Outcome recordDecisions(Store &store, const DecisionRun &run)
+{
+    const QJsonObject o{{"batch", run.key}, {"at", run.at}, {"model", run.model}, {"saved", run.saved},
+                        {"dismissed", run.dismissed}, {"ids", QJsonArray::fromStringList(run.proposalIds)}};
+    return store.setSetting(settingKey(decidedPrefix, run.key), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
 }
 
-Result<QStringList> undoneDecisions(Database &db)
+Result<QList<DecisionRun>> decisionRuns(Database &db)
 {
-    QStringList ids;
-    auto q = db.prepare("SELECT d.value FROM settings d JOIN settings u ON u.key='batch-undone/'||substr(d.key,?1) "
-                        "WHERE d.key GLOB ?2");
+    QList<DecisionRun> runs;
+    auto q = db.prepare("SELECT d.value, u.key IS NOT NULL FROM settings d "
+                        "LEFT JOIN settings u ON u.key='batch-undone/'||substr(d.key,?1) WHERE d.key GLOB ?2");
     q.bind(1, int(decidedPrefix.size()) + 1).bind(2, decidedPrefix + "*");
-    while (q.next())
-        ids << q.text(0).split(',', Qt::SkipEmptyParts);
+    while (q.next()) {
+        auto run = decisionRun(q.text(0));
+        run.undone = q.int64Value(1);
+        runs << run;
+    }
     if (q.failed())
         return q.outcome();
-    return ids;
+    std::stable_sort(runs.begin(), runs.end(), [](const DecisionRun &a, const DecisionRun &b) { return a.at > b.at; });
+    return runs;
 }
 
 namespace {
@@ -234,7 +250,7 @@ Result<QJsonObject> undoBatch(Database &db, const QString &key)
     if (!decided)
         return decided.outcome();
     if (!decided->isEmpty())
-        return undoDecisions(db, key, decided->split(','));
+        return undoDecisions(db, key, decisionRun(*decided).proposalIds);
 
     Transaction tx(db);
     BRAIN_TRY(tx.status());

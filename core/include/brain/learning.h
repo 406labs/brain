@@ -74,6 +74,12 @@ class Learning
     // The project is empty for a note that wasn't learned.
     static QString sourceProject(const QString &ref);
     static bool fromAgentThread(const QString &ref);
+    // The area that notes about this project go to. Not always a valid one.
+    static QString projectArea(const QString &project);
+    // Wording that speaks for a person ("I prefer"), or credits the user with a wish ("the user wants").
+    // The extractor often calls these facts, but only the user knows whether they hold.
+    static bool preferenceWording(const QString &text);
+    static bool creditsUser(const QString &text);
     // A prompt that quotes earlier replies: the user's own words (including comments on the
     // quotes) and the quoted reply text, which the user did not write.
     struct Quoted {

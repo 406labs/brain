@@ -99,6 +99,8 @@ class AuditTest : public QObject
         TestStore f;
         const auto fine = suggested(f, "Pears ripen off the tree.");
         const QList<Proposal> kept{suggested(f, "Use the long ladder.", "project/orchard", Kind::Preference),
+                                   suggested(f, "I prefer compact tables in reports."),
+                                   suggested(f, "The user wants every crate weighed twice."),
                                    suggested(f, "Short replies.", "prefs"),
                                    suggested(f, "The gate code is in the shed.", "project/orchard", Kind::Fact, Sensitivity::Private),
                                    suggested(f, "Apples store for months.", "project/orchard", Kind::Fact, Sensitivity::Normal, "b_file")};
@@ -118,6 +120,24 @@ class AuditTest : public QObject
         }
         VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
         QCOMPARE(offered(f), QStringList());
+    }
+    void excludedProjectsStayOutWhereverTheyWereFiled()
+    {
+        TestStore f;
+        const auto p = suggested(f, "Orchard crates are weighed twice.", "general");
+        const auto note = learned(f, "Orchard gates close at nine.", "general");
+        for (const auto &[table, id] : {qMakePair(QString("proposals"), p.id), qMakePair(QString("memories"), note.id)}) {
+            auto mark = f.db.prepare(("UPDATE " + table + " SET source_ref='Learning / orchard' WHERE id=?").toUtf8());
+            QVERIFY(mark.bind(1, id).run());
+        }
+        QCOMPARE(offered(f), QStringList{p.id});
+        QCOMPARE(auditNotes(f.db, {}, false)->size(), 1);
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
+        QCOMPARE(offered(f), QStringList());
+        QCOMPARE(auditNotes(f.db, {}, false)->size(), 0);
+        const auto r = decideSuggestions(f.db, verdicts({verdict(p, "save")}), automatic(), f.clock);
+        VERIFY_OK(r);
+        QCOMPARE((*r)["saved"].toInt(), 0);
     }
     void suggestionsShowTheNotesTheyResemble()
     {
@@ -159,8 +179,16 @@ class AuditTest : public QObject
         const auto changed = *f.store->get(f.store->proposal(edited.id)->resultMemoryId.value_or(""));
         VERIFY_OK(f.store->update(changed.id, changed.rev, draft("Plums need thinning in May.", {}), theUser()));
         const auto batch = (*done)["batch"].toString();
+        const auto runs = decisionRuns(f.db);
+        VERIFY_OK(runs);
+        QCOMPARE(runs->size(), 1);
+        QCOMPARE(runs->first().key, batch);
+        QCOMPARE(runs->first().saved, 2);
+        QCOMPARE(runs->first().dismissed, 1);
+        QVERIFY(!runs->first().undone);
         const auto back = undoBatch(f.db, batch);
         VERIFY_OK(back);
+        QVERIFY(decisionRuns(f.db)->first().undone);
         QCOMPARE((*back)["reversed"].toInt(), 1);
         QCOMPARE((*back)["reopened"].toInt(), 1);
         QCOMPARE((*back)["skipped"].toArray(), QJsonArray{changed.id});

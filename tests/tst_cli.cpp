@@ -728,6 +728,20 @@ class CliTest : public QObject
         call({"audit", "apply", "-", "--model", "claude-opus-5-6", "--approved", "Yes.", "--private"}, 2, verdict);
         QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 0, verdict).object()["dismissed"].toInt(), 0);
         QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        // A run can be found and undone even if the agent lost its output.
+        QCOMPARE(json({"audit", "history"}).array().size(), 0);
+        {
+            Database db;
+            QVERIFY(db.open(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+            QVERIFY(db.exec(("INSERT INTO import_batches(id,source,created_at,count) VALUES('learn_boat','claude','2026-12-26T00:00:00Z',1);"
+                            "UPDATE proposals SET import_batch_id='learn_boat',payload=json_set(payload,'$.sensitivity','normal') WHERE id='" + own + "'").toUtf8().constData()));
+        }
+        QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 0, verdict).object()["dismissed"].toInt(), 1);
+        const auto run = json({"audit", "history"}).array()[0].toObject();
+        QCOMPARE(run["dismissed"].toInt(), 1);
+        call(run["undo"].toString().split(' ').mid(1));
+        QVERIFY(json({"audit", "history"}).array()[0].toObject()["undone"].toBool());
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
         call({"inbox", "reject", own});
         const auto rehearsal = json({"audit", "apply", file, "--model", "claude-opus-5-6", "--dry-run"}).object();
         QCOMPARE(rehearsal["saved"].toInt(), 2);

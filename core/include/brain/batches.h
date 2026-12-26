@@ -43,12 +43,18 @@ Result<QStringList> conflictReplaced(Store &store, const QString &proposalId);
 // note changed since (those are listed as skipped). Adds move to Archive, edits go back to the
 // previous text, replacements bring the old note back, and forgotten notes are restored.
 // Import and learning batches keep their all-or-nothing rollback.
-// Learned suggestions keep the batch they were learned in, so an agent that decides them across batches
-// records its own list here. undoBatch() takes the same key.
-Outcome recordDecisions(Store &store, const QString &key, const QStringList &proposalIds);
-// The suggestions in every such list that was undone. The owner has the last word on them.
-Result<QStringList> undoneDecisions(Database &db);
-
 Result<QJsonObject> undoBatch(Database &db, const QString &key);
+
+// Learned suggestions keep the batch they were learned in, so an agent that decides them across batches
+// records its own run. undoBatch() takes its key.
+struct DecisionRun {
+    QString key, at, model;
+    int saved = 0, dismissed = 0;
+    QStringList proposalIds;
+    bool undone = false;
+};
+Outcome recordDecisions(Store &store, const DecisionRun &run);
+// Every such run, newest first. The owner has the last word on the suggestions of an undone one.
+Result<QList<DecisionRun>> decisionRuns(Database &db);
 
 } // namespace brain

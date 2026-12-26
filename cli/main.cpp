@@ -52,7 +52,7 @@ const QMap<QString, QString> usage{
               "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
     {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (findings and suggestions like a saved note; advice for the user, who decides in Activity)"},
-    {"audit", "[--auto|--suggestions] (prints the prompt for a strong agent) | overview [--private] | suggestions | notes [--area AREA] [--private] | "
+    {"audit", "[--auto|--suggestions] (prints the prompt for a strong agent) | overview [--private] | suggestions | history | notes [--area AREA] [--private] | "
               "apply FILE|- --model NAME --approved WHY|--auto [--private] [--dry-run]"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
     {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
@@ -440,7 +440,7 @@ QJsonValue run(QString cmd, Args &a)
     }
     const auto paths = Paths::fromEnvironment();
     Database db;
-    bool read = cmd == "search" || cmd == "get" || part == "overview" || part == "notes" || part == "suggestions" ||
+    bool read = cmd == "search" || cmd == "get" || part == "overview" || part == "notes" || part == "suggestions" || part == "history" ||
                 ((cmd == "reconcile" || cmd == "privacy") && a.has("dry-run"));
     check(db.open(paths.databasePath(), {read ? Database::Mode::ReadOnly : Database::Mode::ReadWrite, 3000}));
     Store s(db);
@@ -458,6 +458,19 @@ QJsonValue run(QString cmd, Args &a)
             a.allow({});
             require(a.words.isEmpty());
             return take(auditSuggestions(db));
+        }
+        if (part == "history") {
+            a.allow({});
+            require(a.words.isEmpty());
+            Array rows;
+            for (const auto &run : take(decisionRuns(db)).mid(0, 20)) {
+                Object row{{"at", run.at}, {"model", run.model}, {"saved", run.saved}, {"dismissed", run.dismissed},
+                           {"undone", run.undone}};
+                if (!run.undone)
+                    row["undo"] = "brain inbox undo " + run.key;
+                rows.append(row);
+            }
+            return rows;
         }
         require(part == "apply");
         a.allow({"model", "approved", "auto", "private", "dry-run"});
