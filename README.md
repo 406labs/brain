@@ -166,6 +166,29 @@ The checks make mistakes. On a real library of about 460 notes, a single read wa
 
 A new suggestion that resembles a saved note asks the same kind of question, so **Copy review prompt** covers those cards too. The agent recommends the new suggestion, the saved note or both. The pick appears below the choices, and editing the saved note discards it.
 
+### Auditing the whole library
+
+Background checks only compare notes with each other. An audit has a capable agent read every note and check it against your repositories, GitHub and installed apps. It then archives outdated notes, merges duplicates and corrects wrong facts.
+
+- **When you want one:** choose **Settings → Learning → Audit the whole library → Copy prompt** and paste it into Claude Code or Codex. The agent reports first and changes nothing until you approve.
+- **On a schedule:** choose **Copy automatic prompt** and use it in a scheduled agent task, with the model set to a strong one. It saves clear fixes. A single change to a note you wrote or confirmed, or one that needs a decision, waits in Activity. A merge that needs you is only described in the agent's report, because Activity can't accept both sides together. Run an audit yourself to approve it.
+
+Both prompts tell the agent to run `brain audit` or `brain audit --auto`, which prints the current instructions. A saved prompt therefore stays up to date with the app.
+
+The agent uses three commands:
+
+```sh
+brain audit overview --json                 # areas, close pairs and broken links
+brain audit notes --area project/brain --json
+brain audit apply plan.json --model claude-opus-5-6 --approved "What you approved"   # or --auto; add --dry-run to rehearse
+```
+
+Before anything changes, Brain makes a backup. It skips notes that changed since the agent read them, and saves each finding completely or not at all. The result names the batch, and `brain inbox undo BATCH` reverses the whole audit.
+
+`audit apply` refuses Haiku and Luna. The agent names its own model, so this catches a wrong setup but can't prove which model ran. An automatic run may ask for at most 50 changes, stops while Brain is paused, and leaves alone notes you restored, audits you undid or dismissed, and notes with a pending suggestion.
+
+An audit sends notes from all projects to the agent's provider. It leaves out sealed notes, projects you excluded from recall, and notes that seem to contain a credential. Private notes are included only if you ask for `--private`, which `audit apply` needs too. Notes with attached files can be archived but not edited, because undo can't reverse an edit to them. Text from a private note never moves into a normal one. If you stopped sharing a project in an early version of Brain, its name wasn't stored, so audits leave out every project until you share that one again.
+
 ### Learning and project attribution
 
 Brain skips known next-message prediction requests, context handoffs and T3 agent relays. Scheduled T3 tasks and automatic status updates get no recall on their prompts, and Brain excludes them from learning.

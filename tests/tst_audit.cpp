@@ -1,0 +1,430 @@
+#include "testsupport.h"
+#include <QDir>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <brain/audit.h>
+#include <brain/batches.h>
+#include <brain/documents.h>
+#include <brain/embedder.h>
+#include <brain/learning.h>
+#include <brain/scopes.h>
+using namespace brain;
+
+class AuditTest : public QObject
+{
+    Q_OBJECT
+    // Notes an agent wrote are the ones an automatic run may change.
+    Memory learned(TestStore &f, const QString &body, const QString &area = "project/orchard", const QString &title = {})
+    {
+        auto request = addRequest(body, area);
+        if (!title.isEmpty())
+            request.fields.title = title;
+        const auto p = f.store->propose(request, claude());
+        if (!p)
+            return {};
+        const auto done = f.store->accept(p->id, theUser());
+        return done ? done->memory : Memory{};
+    }
+    Memory mine(TestStore &f, const QString &body, Sensitivity level = Sensitivity::Normal, const QString &area = "project/orchard")
+    {
+        auto fields = draft(body, area);
+        fields.sensitivity = level;
+        const auto m = f.store->create(fields, theUser());
+        return m ? *m : Memory{};
+    }
+    QJsonObject archive(const Memory &m) { return {{"id", m.id}, {"rev", m.rev}, {"action", "archive"}}; }
+    QJsonObject update(const Memory &m, const QJsonObject &fields)
+    {
+        return {{"id", m.id}, {"rev", m.rev}, {"action", "update"}, {"fields", fields}};
+    }
+    QJsonObject finding(const QJsonArray &changes, const QString &why = "The release shipped.")
+    {
+        return {{"why", why}, {"changes", changes}};
+    }
+    QJsonObject plan(const QJsonArray &findings) { return {{"findings", findings}}; }
+    AuditRun automatic()
+    {
+        AuditRun run;
+        run.agent = "claude";
+        run.model = "claude-opus-5-6";
+        run.automatic = true;
+        return run;
+    }
+    AuditRun approved()
+    {
+        auto run = automatic();
+        run.automatic = false;
+        run.why = "Approved the list.";
+        return run;
+    }
+    QJsonObject applied(TestStore &f, const QJsonObject &p, const AuditRun &run)
+    {
+        const auto r = applyAudit(f.db, p, run, f.clock);
+        if (!r)
+            QTest::qFail(qPrintable(r.message()), __FILE__, __LINE__);
+        return r ? *r : QJsonObject{};
+    }
+    QString state(const QJsonObject &report, int i = 0) { return report["findings"].toArray()[i].toObject()["state"].toString(); }
+    MemoryStatus status(TestStore &f, const Memory &m) { return f.store->get(m.id)->status; }
+
+  private slots:
+    void smallModelsAreRefused()
+    {
+        for (const auto &name : {"claude-haiku-5-5", "Haiku", "gpt-6-luna", "", "  "})
+            QVERIFY2(!checkAuditModel(name), name);
+        for (const auto &name : {"claude-opus-5-6", "gpt-6.3-astra"})
+            VERIFY_OK(checkAuditModel(name));
+        TestStore f;
+        const auto m = learned(f, "The orchard release is in progress.");
+        auto run = approved();
+        run.model = "gpt-6-luna";
+        QVERIFY(!applyAudit(f.db, plan({finding({archive(m)})}), run));
+        QCOMPARE(status(f, m), MemoryStatus::Active);
+    }
+    void readsEverythingItMay()
+    {
+        TestStore f;
+        const auto a = learned(f, "See [[Pruning guide]], [[Old plan]] and [[Nowhere]].", "project/orchard", "Links");
+        const auto b = learned(f, "Prune in winter.", "project/orchard/tools", "Pruning guide");
+        const auto old = learned(f, "Plant pears.", "general", "Old plan");
+        VERIFY_OK(f.store->archive(old.id, old.rev, theUser()));
+        const auto hidden = mine(f, "A private matter.", Sensitivity::Private), sealed = mine(f, "A sealed matter.", Sensitivity::Sealed);
+        VERIFY_OK(f.store->putEmbedding(a.id, "granite-q8-v1", a.contentHash, {1, 0}));
+        VERIFY_OK(f.store->putEmbedding(b.id, "granite-q8-v1", b.contentHash, {1, .1f}));
+        VERIFY_OK(f.store->setSetting("model", "granite"));
+
+        const auto o = auditOverview(f.db, false);
+        VERIFY_OK(o);
+        QCOMPARE((*o)["notes"].toInt(), 2);
+        QCOMPARE((*o)["close_pairs"].toArray().size(), 1);
+        QCOMPARE((*o)["withheld"].toObject()["private"].toInt(), 1);
+        const auto broken = (*o)["broken_links"].toArray();
+        QCOMPARE(broken.size(), 2);
+        QCOMPARE(broken[0].toObject()["target"].toString(), "archived");
+        QCOMPARE(broken[1].toObject()["target"].toString(), "not_found");
+
+        QCOMPARE(auditNotes(f.db, "project/orchard", false)->size(), 2);
+        QCOMPARE(auditNotes(f.db, "project/orchard/tools", false)->size(), 1);
+        const auto all = auditNotes(f.db, {}, true);
+        VERIFY_OK(all);
+        QStringList ids;
+        for (const auto &row : *all)
+            ids << row.toObject()["id"].toString();
+        QVERIFY(ids.contains(hidden.id) && !ids.contains(sealed.id));
+        // A link to a withheld note doesn't confirm that the note exists.
+        VERIFY_OK(f.store->update(b.id, b.rev, draft("See [[A private matter.]].", {}), theUser()));
+        const auto named = [&](bool allowPrivate) {
+            const auto links = auditOverview(f.db, allowPrivate);
+            return links && QJsonDocument((*links)["broken_links"].toArray()).toJson().contains("private matter");
+        };
+        QVERIFY(named(false) && !named(true));
+        // An id the agent was never shown looks the same as one that doesn't exist.
+        const auto report = applied(f, plan({finding({archive(sealed)})}), approved());
+        QCOMPARE(state(report), "skipped");
+        QCOMPARE(report["findings"].toArray()[0].toObject()["message"].toString(), "No note " + sealed.id + " to audit.");
+    }
+    void excludedProjectsStayOut()
+    {
+        TestStore f;
+        const auto root = QDir(f.env.root()).canonicalPath() + "/secretgarden";
+        QVERIFY(QDir().mkpath(root + "/.git"));
+        const auto m = learned(f, "Roses by the wall.", "project/secretgarden");
+        QCOMPARE(auditNotes(f.db, {}, false)->size(), 1);
+        VERIFY_OK(Scopes(f.db).setProjectRecall(root, false, theUser()));
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+        QCOMPARE((*auditOverview(f.db, true))["withheld"].toObject()["excluded_project"].toInt(), 1);
+        QCOMPARE(state(applied(f, plan({finding({archive(m)})}), approved())), "skipped");
+        // The checkout can be deleted while the exclusion stands, whatever its name turned into.
+        QVERIFY(QDir(root).removeRecursively());
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+        const auto home = QDir(f.env.root()).canonicalPath();
+        for (const auto &path : {"/Green Field", "/Hill Farm/frontend", "/Hill Farm/backend"}) {
+            QVERIFY(QDir().mkpath(home + path + "/.git"));
+        }
+        learned(f, "Beans grow here.", "project/green-field");
+        learned(f, "The page lists crops.", "project/hill-farm/frontend");
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 2);
+        VERIFY_OK(Scopes(f.db).setProjectRecall(home + "/Green Field", false, theUser()));
+        VERIFY_OK(Scopes(f.db).setProjectRecall(home + "/Hill Farm/frontend", false, theUser()));
+        QVERIFY(QDir(home + "/Green Field").removeRecursively() && QDir(home + "/Hill Farm").removeRecursively());
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+    }
+    void oldExclusionsWithholdEveryProject()
+    {
+        TestStore f;
+        learned(f, "Roses by the wall.", "project/secretgarden");
+        learned(f, "Water in the evening.", "general");
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", ""));
+        const auto rows = auditNotes(f.db, {}, true);
+        QCOMPARE(rows->size(), 1);
+        QCOMPARE((*rows)[0].toObject()["area"].toString(), "general");
+    }
+    void approvedChangesAreOneUndoableBatch()
+    {
+        TestStore f;
+        const auto a = mine(f, "Merge when green."), b = learned(f, "Merge once checks pass, and tell Ana."), c = learned(f, "Moved note.");
+        const auto p = plan({finding({update(a, {{"body", "Merge when green, and tell Ana."}}), archive(b)}, "Same rule twice."),
+                             finding({update(c, {{"area", "general"}})}, "It applies everywhere.")});
+        auto rehearsal = approved();
+        rehearsal.dryRun = true;
+        rehearsal.why.clear();
+        QCOMPARE(applied(f, p, rehearsal)["saved"].toInt(), 3);
+        QCOMPARE(f.store->get(a.id)->rev, a.rev);
+        ProposalFilter all;
+        all.status.reset();
+        const auto before = f.store->proposals(all)->size();
+        QCOMPARE(before, 2);
+
+        const auto report = applied(f, p, approved());
+        QCOMPARE(report["saved"].toInt(), 3);
+        QCOMPARE(f.store->get(a.id)->body, "Merge when green, and tell Ana.");
+        QCOMPARE(status(f, b), MemoryStatus::Archived);
+        QCOMPARE(f.store->get(c.id)->area, "general");
+        const auto saved = f.store->proposals(all)->last();
+        QCOMPARE(onBehalfWhy(*f.store, saved), "claude-opus-5-6: Approved the list.");
+        const auto undone = undoBatch(f.db, report["batch"].toString());
+        VERIFY_OK(undone);
+        QCOMPARE((*undone)["reversed"].toInt(), 3);
+        QCOMPARE(f.store->get(a.id)->body, "Merge when green.");
+        QCOMPARE(status(f, b), MemoryStatus::Active);
+
+        auto unsaid = approved();
+        unsaid.why = " ";
+        QVERIFY(!applyAudit(f.db, p, unsaid));
+    }
+    void aFindingIsSavedWholeOrNotAtAll()
+    {
+        TestStore f;
+        const auto keep = learned(f, "Prune in winter."), extra = learned(f, "Prune in winter, with clean shears."), fine = learned(f, "Finished task.");
+        // The note that stays changed after the agent read it.
+        VERIFY_OK(f.store->update(keep.id, keep.rev, draft("Prune in late winter.", {}), theUser()));
+        const auto report = applied(f, plan({finding({archive(extra), update(keep, {{"body", "Prune in winter with clean shears."}})}),
+                                             finding({archive(fine)})}), approved());
+        QCOMPARE(state(report, 0), "skipped");
+        QCOMPARE(state(report, 1), "saved");
+        QCOMPARE(status(f, extra), MemoryStatus::Active);
+        QCOMPARE(status(f, fine), MemoryStatus::Archived);
+        QCOMPARE(f.store->proposals()->size(), 0);
+    }
+    void aWaitingMergeNeedsEveryNoteAsRead()
+    {
+        TestStore f;
+        const auto own = mine(f, "Prune in winter."), edited = learned(f, "Prune with clean shears."), keep = learned(f, "Pruning notes.");
+        VERIFY_OK(f.store->update(edited.id, edited.rev, draft("Prune with a saw.", {}), theUser()));
+        const auto report = applied(f, plan({finding({archive(own), archive(edited),
+                                                      update(keep, {{"body", "Prune in winter with clean shears."}})})}), automatic());
+        QCOMPARE(state(report), "skipped");
+        QCOMPARE(f.store->proposals()->size(), 0);
+    }
+    void aDuplicateGoesOnlyWhileItsTwinStays()
+    {
+        TestStore f;
+        const auto keep = learned(f, "Prune in winter with clean shears."), extra = learned(f, "Prune in winter.");
+        auto change = archive(extra);
+        change["duplicate_of"] = QJsonObject{{"id", keep.id}, {"rev", keep.rev}};
+        const auto p = plan({finding({change})});
+        // Another finding may not change the note this one relies on.
+        QVERIFY(!applyAudit(f.db, plan({finding({change}), finding({archive(keep)})}), approved()));
+        VERIFY_OK(f.store->archive(keep.id, keep.rev, theUser()));
+        QCOMPARE(state(applied(f, p, automatic())), "skipped");
+        QCOMPARE(status(f, extra), MemoryStatus::Active);
+        const auto back = f.store->restore(keep.id, theUser());
+        change["duplicate_of"] = QJsonObject{{"id", keep.id}, {"rev", back->rev}};
+        const auto saved = applied(f, plan({finding({change})}), automatic());
+        QCOMPARE(state(saved), "saved");
+        VERIFY_OK(undoBatch(f.db, saved["batch"].toString()));
+        change["rev"] = f.store->get(extra.id)->rev;
+        // One that nobody can find any more is no twin.
+        auto fields = MemoryFields{};
+        fields.validUntil = "2026-12-01T00:00:00Z";
+        const auto expired = f.store->update(keep.id, back->rev, fields, theUser());
+        VERIFY_OK(expired);
+        change["duplicate_of"] = QJsonObject{{"id", keep.id}, {"rev", expired->rev}};
+        QCOMPARE(state(applied(f, plan({finding({change})}), approved())), "skipped");
+        QCOMPARE(state(applied(f, plan({finding({archive(*f.store->get(extra.id)), update(*expired, {{"title", "Pruning"}})})}), approved())), "skipped");
+        // Spaces are trimmed when saving, so they must not hide a past date from the check.
+        for (const auto &space : {QString(" "), QString(QChar(0xa0))})
+            QCOMPARE(state(applied(f, plan({finding({archive(*f.store->get(extra.id)), update(*expired, {{"valid_until", space + "2001-01-01T00:00:00Z"}})})}), approved())), "skipped");
+        QVERIFY(!applyAudit(f.db, plan({finding({update(*expired, {{"valid_until", "2027-12-01"}})})}), approved()));
+        QCOMPARE(state(applied(f, plan({finding({archive(*f.store->get(extra.id)), update(*expired, {{"valid_until", "2027-12-01T00:00:00Z"}})})}), approved())), "saved");
+    }
+    void privateTextStaysPrivate()
+    {
+        TestStore f;
+        const auto hidden = mine(f, "The gate code is written in the shed.", Sensitivity::Private), open = learned(f, "The gate has a code."),
+                   other = mine(f, "The shed is green.", Sensitivity::Private);
+        auto run = approved();
+        run.allowPrivate = true;
+        QCOMPARE(state(applied(f, plan({finding({archive(hidden), update(open, {{"body", "The gate code is in the shed."}})})}), run)), "skipped");
+        QCOMPARE(status(f, hidden), MemoryStatus::Active);
+        // Nor by naming the private note as the one that stays.
+        const auto spare = learned(f, "A code opens the gate.");
+        auto twin = archive(spare);
+        twin["duplicate_of"] = QJsonObject{{"id", hidden.id}, {"rev", hidden.rev}};
+        QCOMPARE(state(applied(f, plan({finding({twin, update(open, {{"body", "The gate code is in the shed."}})})}), run)), "skipped");
+        QCOMPARE(state(applied(f, plan({finding({archive(open), archive(hidden), update(other, {{"body", "The gate code is in the green shed."}})})}), run)), "saved");
+        QCOMPARE(f.store->get(other.id)->sensitivity, Sensitivity::Private);
+    }
+    void repeatedPropertiesAreRefused()
+    {
+        const QByteArray change = "{\"findings\":[{\"why\":\"a: \\\"b\\\": \\\\\",\"changes\":[{\"id\":\"m_a\",\"rev\":1,\"action\":\"update\",";
+        const auto good = parseAuditPlan(change + "\"fields\":{\"body\":\"x: y\"}}]}]}"),
+                   twice = parseAuditPlan(change + "\"fields\":{\"body\":\"x\"},\"fields\":{\"title\":\"y\"}}]}]}");
+        VERIFY_OK(good);
+        QVERIFY(twice.message().contains("twice"));
+        QVERIFY(!parseAuditPlan("[]"));
+        QVERIFY(!parseAuditPlan("{"));
+    }
+    void automaticRunsLeaveDecisionsToTheOwner()
+    {
+        TestStore f;
+        const auto own = mine(f, "Merge when green."), copy = learned(f, "Merge once checks pass, and tell Ana."),
+                   done = learned(f, "The orchard release is in progress."), hidden = mine(f, "A private matter.", Sensitivity::Private);
+        const auto p = plan({finding({update(own, {{"body", "Merge when green, and tell Ana."}}), archive(copy)}, "Same rule twice."),
+                             finding({archive(done)}), finding({archive(hidden)})});
+        const auto report = applied(f, p, automatic());
+        // The owner's note needs them. Accepting one half of the merge could lose text, so neither waits.
+        QCOMPARE(state(report, 0), "skipped");
+        QCOMPARE(status(f, copy), MemoryStatus::Active);
+        QCOMPARE(f.store->proposals()->size(), 0);
+        QCOMPARE(state(report, 1), "saved");
+        QCOMPARE(status(f, done), MemoryStatus::Archived);
+        QCOMPARE(state(report, 2), "skipped");
+        QCOMPARE(status(f, hidden), MemoryStatus::Active);
+
+        // The next run neither repeats a waiting suggestion nor one the owner dismissed.
+        const auto first = QJsonArray{finding({update(own, {{"body", "Merge when green, and tell Ana."}})})};
+        QCOMPARE(state(applied(f, plan(first), automatic())), "waiting");
+        QCOMPARE(f.store->proposals()->size(), 1);
+        QCOMPARE(state(applied(f, plan(first), automatic())), "skipped");
+        // Nor does an archive wait that relies on another note.
+        const auto fresh = mine(f, "Merge after the checks pass, then tell Ana.");
+        auto twin = archive(fresh);
+        twin["duplicate_of"] = QJsonObject{{"id", copy.id}, {"rev", copy.rev}};
+        QCOMPARE(state(applied(f, plan({finding({twin})}), automatic())), "skipped");
+        QCOMPARE(f.store->proposals()->size(), 1);
+        const auto pending = f.store->proposals();
+        for (const auto &s : *pending)
+            VERIFY_OK(f.store->reject(s.id, theUser()));
+        QCOMPARE(state(applied(f, plan(first), automatic())), "skipped");
+        QCOMPARE(f.store->proposals()->size(), 0);
+    }
+    void automaticRunsRespectAnUndo()
+    {
+        TestStore f;
+        const auto a = learned(f, "The orchard release is in progress."), b = learned(f, "The fence is half painted.");
+        const auto report = applied(f, plan({finding({archive(a)}), finding({update(b, {{"body", "The fence is painted."}})})}), automatic());
+        QCOMPARE(report["saved"].toInt(), 2);
+        VERIFY_OK(undoBatch(f.db, report["batch"].toString()));
+        const auto again = plan({finding({archive(*f.store->get(a.id))}), finding({update(*f.store->get(b.id), {{"body", "The fence is painted."}})})});
+        const auto second = applied(f, again, automatic());
+        QCOMPARE(second["saved"].toInt() + second["waiting"].toInt(), 0);
+        for (const auto &row : *auditNotes(f.db, {}, false))
+            QVERIFY(row.toObject().contains("hold"));
+        // With the owner's approval the same plan goes through.
+        QCOMPARE(applied(f, again, approved())["saved"].toInt(), 2);
+    }
+    void automaticRunsAreLimitedAndPause()
+    {
+        TestStore f;
+        QJsonArray many;
+        for (int i = 0; i <= kAutomaticAuditLimit; ++i)
+            many.append(finding({QJsonObject{{"id", "m_" + QString::number(i)}, {"rev", 1}, {"action", "archive"}}}));
+        QVERIFY(!applyAudit(f.db, plan(many), automatic()));
+        VERIFY_OK(applyAudit(f.db, plan(many), approved()));
+        const auto m = learned(f, "The orchard release is in progress.");
+        VERIFY_OK(Learning::setBrainPaused(f.db, true));
+        QVERIFY(!applyAudit(f.db, plan({finding({archive(m)})}), automatic()));
+        QCOMPARE(applied(f, plan({finding({archive(m)})}), approved())["saved"].toInt(), 1);
+    }
+    void malformedPlansChangeNothing()
+    {
+        TestStore f;
+        const auto m = learned(f, "The orchard release is in progress.");
+        QVERIFY(!applyAudit(f.db, {}, approved()));
+        QVERIFY(!applyAudit(f.db, plan({finding({archive(m)}, " ")}), approved()));
+        const auto keep = learned(f, "The orchard release waits for Ana.");
+        QVERIFY(!applyAudit(f.db, plan({finding({archive(m)}), finding({archive(m)})}), approved()));
+        // A misspelled field would silently lose the new text.
+        for (const auto &fields : {QJsonObject{{"text", "New."}}, QJsonObject{{"sensitivity", "normal"}}, QJsonObject{},
+                                   QJsonObject{{"title", "Release"}, {"body", QJsonValue()}}, QJsonObject{{"title", "Release"}, {"body", " "}},
+                                   QJsonObject{{"keywords", ""}}, QJsonObject{{"keywords", ", ,"}}})
+            QVERIFY(!applyAudit(f.db, plan({finding({archive(m), update(keep, fields)})}), approved()));
+        // So would text beside "fields", or beside "changes".
+        auto beside = update(keep, {{"title", "Release"}});
+        beside["body"] = "All of it.";
+        QVERIFY(!applyAudit(f.db, plan({finding({archive(m), beside})}), approved()));
+        auto outer = finding({archive(m)});
+        outer["body"] = "All of it.";
+        QVERIFY(!applyAudit(f.db, plan({outer}), approved()));
+        auto noRev = archive(m);
+        noRev.remove("rev");
+        QVERIFY(!applyAudit(f.db, plan({finding({noRev})}), approved()));
+        QCOMPARE(f.store->get(m.id)->rev, m.rev);
+        QCOMPARE(f.store->get(keep.id)->rev, keep.rev);
+    }
+    void connectedEditsThatNeedTheOwnerAreOnlyReported()
+    {
+        TestStore f;
+        const auto own = mine(f, "Merge when green."), other = learned(f, "Merge once checks pass, and tell Ana.");
+        const auto report = applied(f, plan({finding({update(own, {{"body", "Merge when green, and tell Ana."}}),
+                                                      update(other, {{"body", "Ana reads the merge log."}})})}), automatic());
+        QCOMPARE(state(report), "skipped");
+        QCOMPARE(f.store->proposals()->size(), 0);
+        QCOMPARE(f.store->get(other.id)->rev, other.rev);
+    }
+    void privateNotesNeedAnExplicitYes()
+    {
+        TestStore f;
+        const auto hidden = mine(f, "The orchard gate opens at eight in summer.", Sensitivity::Private);
+        const auto p = plan({finding({archive(hidden)})});
+        QCOMPARE(state(applied(f, p, approved())), "skipped");
+        // A conflict with it still holds the change back, without naming it.
+        const auto m = learned(f, "The gate has no hours yet.");
+        const auto report = applied(f, plan({finding({update(m, {{"body", "The orchard gate opens at nine in summer."}})})}), automatic());
+        QCOMPARE(state(report), "waiting");
+        QVERIFY(!QJsonDocument(report).toJson().contains(hidden.id.toUtf8()));
+        auto run = approved();
+        run.allowPrivate = true;
+        QCOMPARE(applied(f, p, run)["saved"].toInt(), 1);
+        QCOMPARE(status(f, hidden), MemoryStatus::Archived);
+    }
+    void credentialsInAnyFieldStayOut()
+    {
+        TestStore f;
+        const auto m = learned(f, "Roses by the wall.");
+        // Saved before the filter knew this shape.
+        const auto key = QString("ghp_") + QString("a1B2c3D4e5F6").repeated(3);
+        auto q = f.db.prepare("UPDATE memories SET keywords=?1 WHERE id=?2");
+        QVERIFY(q.bind(1, key).bind(2, m.id).run());
+        q.reset();
+        QCOMPARE(auditNotes(f.db, {}, true)->size(), 0);
+        QCOMPARE((*auditOverview(f.db, true))["withheld"].toObject()["possible_secret"].toInt(), 1);
+    }
+    void notesWithFilesCanBeUndone()
+    {
+        TestStore f;
+        const auto note = learned(f, "The orchard map.", "project/orchard", "Map");
+        auto fields = draft(note.body, note.area);
+        fields.title = note.title;
+        fields.kind = note.kind;
+        fields.sensitivity = note.sensitivity;
+        fields.keywords = note.keywords;
+        Document file;
+        file.name = "map.txt";
+        file.bytes = "trees";
+        file.text = "trees";
+        file.digest = "example";
+        file.size = file.bytes.size();
+        const auto m = Documents(f.db).save(note.id, note.rev, fields, {}, {file});
+        VERIFY_OK(m);
+        QVERIFY((*auditNotes(f.db, {}, false))[0].toObject()["files"].toBool());
+        QCOMPARE(state(applied(f, plan({finding({update(*m, {{"body", "The new map."}})})}), approved())), "skipped");
+        const auto report = applied(f, plan({finding({archive(*m)})}), approved());
+        QCOMPARE(report["saved"].toInt(), 1);
+        QCOMPARE((*undoBatch(f.db, report["batch"].toString()))["reversed"].toInt(), 1);
+        QCOMPARE(status(f, *m), MemoryStatus::Active);
+    }
+};
+QTEST_GUILESS_MAIN(AuditTest)
+#include "tst_audit.moc"

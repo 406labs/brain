@@ -92,6 +92,8 @@ public:
     Outcome setProjectRecall(const QString &root, bool enabled, const Actor &by);
     Outcome setPairSharing(const QString &parent, bool enabled, const Actor &by);
     Result<QStringList> excludedProjects();
+    // The areas those projects keep their notes in, also after a checkout was deleted.
+    Result<QStringList> excludedAreas();
 
     // ---- Matching.
 

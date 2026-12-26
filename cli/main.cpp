@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <brain/audit.h>
 #include <brain/backup.h>
 #include <brain/database.h>
 #include <brain/batches.h>
@@ -51,6 +52,8 @@ const QMap<QString, QString> usage{
               "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
     {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (findings and suggestions like a saved note; advice for the user, who decides in Activity)"},
+    {"audit", "[--auto] (prints the prompt for a strong agent) | overview [--private] | notes [--area AREA] [--private] | "
+              "apply FILE|- --model NAME --approved WHY|--auto [--private] [--dry-run]"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
     {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
     {"backup", ""},
@@ -91,7 +94,7 @@ struct Args {
     bool json = false;
     explicit Args(QStringList rest)
     {
-        const QStringList flags{"private", "allow-private", "all", "force", "dry-run", "json", "reviewed"};
+        const QStringList flags{"private", "allow-private", "all", "force", "dry-run", "json", "reviewed", "auto"};
         while (!rest.isEmpty()) {
             QString w = rest.takeFirst();
             if (w == "--") {
@@ -415,13 +418,71 @@ QJsonValue run(QString cmd, Args &a)
         require(a.words.isEmpty() && a.has("agent"));
         return take(configureHooks(a.opt("agent"), cmd == "install", a.has("dry-run")));
     }
+    const auto part = cmd == "audit" ? a.words.value(0) : QString();
+    if (cmd == "audit" && part.isEmpty()) {
+        a.allow({"auto"});
+        const auto cli = "'" + QCoreApplication::applicationFilePath().replace("'", "'\\''") + "'";
+        // Before the agent reads anything, and so before any note is sent to its provider.
+        Database db;
+        const auto library = Paths::fromEnvironment().databasePath();
+        if (a.has("auto") && QFileInfo::exists(library)) {
+            check(db.open(library, {Database::Mode::ReadOnly, 3000}));
+            if (Learning::brainPaused(db))
+                throw Outcome::rejected(RejectReason::InvalidState, "Brain is paused, so automatic audits are too. Stop here.");
+        }
+        return Object{{"prompt", auditPrompt(cli, a.has("auto"))}};
+    }
     const auto paths = Paths::fromEnvironment();
     Database db;
-    bool read = cmd == "search" || cmd == "get" ||
+    bool read = cmd == "search" || cmd == "get" || part == "overview" || part == "notes" ||
                 ((cmd == "reconcile" || cmd == "privacy") && a.has("dry-run"));
     check(db.open(paths.databasePath(), {read ? Database::Mode::ReadOnly : Database::Mode::ReadWrite, 3000}));
     Store s(db);
     Scopes scopes(db);
+    if (cmd == "audit") {
+        a.pop();
+        if (part == "overview" || part == "notes") {
+            a.allow(part == "notes" ? QStringList{"private", "area"} : QStringList{"private"});
+            require(a.words.isEmpty());
+            if (part == "overview")
+                return take(auditOverview(db, a.has("private")));
+            return take(auditNotes(db, a.opt("area"), a.has("private")));
+        }
+        require(part == "apply");
+        a.allow({"model", "approved", "auto", "private", "dry-run"});
+        AuditRun audit;
+        audit.agent = qEnvironmentVariable("BRAIN_AGENT", detectedAgent());
+        if (audit.agent.isEmpty())
+            audit.agent = "cli";
+        audit.model = a.opt("model");
+        audit.why = a.opt("approved");
+        audit.automatic = a.has("auto");
+        audit.allowPrivate = a.has("private");
+        require(a.has("model") && !(audit.automatic && (a.has("approved") || audit.allowPrivate)) &&
+                (audit.automatic || a.has("approved") || a.has("dry-run")));
+        const auto name = a.one();
+        QFile file(name);
+        if (name == "-" ? !file.open(stdin, QIODevice::ReadOnly) : !file.open(QIODevice::ReadOnly))
+            throw Outcome::notFound("Can't read " + name + ".");
+        const auto plan = take(parseAuditPlan(file.readAll()));
+        // Rehearsed first: old backups make room for new ones, so a run with nothing to do makes none.
+        audit.dryRun = true;
+        auto report = take(applyAudit(db, plan, audit));
+        if (a.has("dry-run"))
+            return report;
+        if (report["saved"].toInt() + report["waiting"].toInt() == 0) {
+            report["dry_run"] = false;
+            return report;
+        }
+        const auto backup = take(Backup(db, paths).create()).path;
+        audit.dryRun = false;
+        report = take(applyAudit(db, plan, audit));
+        report["backup"] = backup;
+        if (report.contains("batch"))
+            report["undo"] = "brain inbox undo " + report["batch"].toString();
+        announceSuggestions(db);
+        return report;
+    }
     if (cmd == "privacy") {
         a.allow({"dry-run"});
         const auto action = a.one();
@@ -760,6 +821,8 @@ QJsonValue run(QString cmd, Args &a)
 }
 QString line(const Object &o)
 {
+    if (o.contains("prompt"))
+        return o["prompt"].toString().trimmed();
     if (o.contains("message")) {
         const auto flags = o["flags"].toVariant().toStringList();
         return o["id"].toString() + " " + o["message"].toString() +
@@ -838,7 +901,8 @@ int main(int argc, char **argv)
                                              providerFor(agent) ? agent : QString("cli"), RecallTrigger::Explicit, hits,
                                              text.toUtf8().size()});
         }
-        if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && (args.value(0) == "accept" || args.value(0) == "undo"))) {
+        if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && (args.value(0) == "accept" || args.value(0) == "undo")) ||
+            (cmd == "audit" && args.value(0) == "apply" && !args.contains("--dry-run"))) {
             Database db;
             if (db.open(Paths::fromEnvironment().databasePath())) {
                 auto indexed = indexNotes(db, activeModel(db));

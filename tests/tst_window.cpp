@@ -2864,6 +2864,19 @@ class WindowTest : public QObject
         click("saving-codex");
         QTRY_VERIFY(!item("reviewAll-claude")->isVisible());
         QVERIFY(item("savePreferences-codex")->property("checked").toBool());
+        QVERIFY(item("copyAuditPrompt")->isVisible() && item("copyAutomaticAuditPrompt")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(item("copyAuditPrompt"), "clicked"));
+        QVERIFY(QGuiApplication::clipboard()->text().contains("/brain-cli' audit and") &&
+                QGuiApplication::clipboard()->text().contains("until I approve"));
+        if (!qEnvironmentVariable("BRAIN_SETTINGS_SHOTS").isEmpty()) {
+            QTest::qWait(80);
+            for (auto up = item("copyAuditPrompt"); up; up = up->parentItem())
+                if (up->property("contentY").isValid())
+                    up->setProperty("contentY", up->property("contentHeight").toReal() - up->height());
+            capture("audit");
+        }
+        QVERIFY(QMetaObject::invokeMethod(item("copyAutomaticAuditPrompt"), "clicked"));
+        QVERIFY(QGuiApplication::clipboard()->text().contains("audit --auto"));
         click("settingsNav3");
         capture("connections");
         QVERIFY(item("prompt-install")->isVisible());

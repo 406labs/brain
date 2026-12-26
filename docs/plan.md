@@ -179,6 +179,15 @@ Registered by `brain install` in Claude's `~/.claude/settings.json` and Codex's 
 - Under a usage limit, a check runs only with no chat queued and a run to spare.
 - Only Normal notes without files or secrets are sent. Claude reads the pairs when its learning is on, otherwise Codex, whichever agent wrote them. The notes a chat was shown go to that chat's own provider.
 
+**Audits** (`audit.h`, `brain audit`) cover what note checks can't: whether a note still matches the real world. The learner's calls have no tools and use a small model, so the reading is left to a full agent, and Brain only supplies the notes and applies the result.
+
+- `auditPrompt()` is the one copy of the instructions. The window copies a short prompt that runs `brain audit`, so saved and scheduled prompts follow app updates.
+- Reads ignore the folder's scope, because an audit covers every project. They still leave out sealed notes, excluded projects and possible secrets, and private notes unless asked. `apply` treats what was left out as missing.
+- A finding is a savepoint: a merge can't archive one side and lose the other. Each audit gets its own `audit-…` session, so `undoBatch` doesn't touch other work from the same chat.
+- An automatic run uses `reviewReasons()`, like auto-save. If any change in a finding needs the owner, nothing in it is saved. Activity decides suggestions one by one, and possibly much later, so only a single change that depends on no other note is suggested. Merges are reported instead: accepting one half could lose text, or publish text that was sealed in the meantime.
+- `apply` refuses Haiku and Luna by the name the agent reports. That is a guard against a wrong setup, not proof.
+- Brain doesn't start audits itself. That would mean running an agent with access to repositories and GitHub from a login helper. A scheduled agent task already has that access, and its model is set there.
+
 ## 10. Install and import
 
 - **Install prompt** (copy button in the window): the agent runs `brain doctor`, then `brain install --agent <self> --dry-run`, shows you the diff, runs it for real after you approve, walks you through Codex's `/hooks` trust step if needed, then checks with `brain search test`.

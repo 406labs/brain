@@ -4,6 +4,7 @@
 #include <QtTest>
 #include <algorithm>
 #include <brain/database.h>
+#include <brain/learning.h>
 #include <brain/notechecks.h>
 #include <brain/store.h>
 using namespace brain;
@@ -679,6 +680,71 @@ class CliTest : public QObject
         QCOMPARE(json({"checks", "--cwd", kiln}).object()["outside"].toInt(), 2);
         QVERIFY(!call({"checks", "--all", "--json"}).contains("A late reason."));
         call({"scope", "remove", QString::number(rule)});
+    }
+    void auditReadsAndAppliesTheLibrary()
+    {
+        const auto manual = call({"audit"}), automatic = call({"audit", "--auto"});
+        QVERIFY(manual.contains("stop and wait for my answer") && !manual.contains("--auto"));
+        QVERIFY(automatic.contains("--auto --model") && !automatic.contains("wait for my answer"));
+        // Printing the prompt needs no library.
+        QVERIFY(!QFileInfo::exists(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+
+        // Notes from two projects, read and changed from a folder that belongs to neither.
+        const auto old = json({"user", "add", "The kiln migration is in progress.", "--area", "project/kilnyard"}).object()["id"].toString();
+        const auto other = json({"user", "add", "Boats leave from the north dock.", "--area", "project/boatyard"}).object()["id"].toString();
+        const auto secret = json({"user", "add", "A private thing.", "--area", "general", "--sensitivity", "private"}).object()["id"].toString();
+        const auto overview = json({"audit", "overview"}).object();
+        QCOMPARE(overview["notes"].toInt(), 2);
+        QCOMPARE(overview["withheld"].toObject()["private"].toInt(), 1);
+        QVERIFY(!call({"audit", "notes", "--json"}).contains(secret.toUtf8()));
+        QVERIFY(call({"audit", "notes", "--private", "--json"}).contains(secret.toUtf8()));
+        const auto rows = json({"audit", "notes", "--area", "project/kilnyard"}).array();
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows[0].toObject()["rev"].toInt(), 1);
+
+        const auto plan = QJsonDocument(QJsonObject{{"findings", QJsonArray{
+            QJsonObject{{"why", "It finished."}, {"changes", QJsonArray{QJsonObject{{"id", old}, {"rev", 1}, {"action", "archive"}}}}},
+            QJsonObject{{"why", "The dock moved."}, {"changes", QJsonArray{QJsonObject{{"id", other}, {"rev", 1}, {"action", "update"},
+                {"fields", QJsonObject{{"body", "Boats leave from the south dock."}}}}}}}}}}).toJson();
+        const auto file = tmp.filePath("audit-plan.json");
+        write(file, plan);
+        const auto backups = [&] { return QDir(env.value("BRAIN_DATA_DIR") + "/backups").entryList(QDir::Files).size(); };
+        call({"audit", "apply", file, "--approved", "Yes."}, 2);
+        call({"audit", "apply", file, "--model", "claude-opus-5-6"}, 2);
+        call({"audit", "apply", file, "--model", "claude-opus-5-6", "--auto", "--approved", "Yes."}, 2);
+        call({"audit", "apply", file, "--model", "claude-haiku-5-5", "--approved", "Yes."}, 3);
+        call({"audit", "apply", file, "--model", "gpt-6-luna", "--auto"}, 3);
+        call({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 3, "not json");
+        const auto rehearsal = json({"audit", "apply", file, "--model", "claude-opus-5-6", "--dry-run"}).object();
+        QCOMPARE(rehearsal["saved"].toInt(), 2);
+        QCOMPARE(json({"user", "history", old}).array().size(), 1);
+        QCOMPARE(backups(), 0);
+
+        const auto done = json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--approved", "Approved in chat."}, 0, plan).object();
+        QCOMPARE(done["saved"].toInt(), 2);
+        QCOMPARE(backups(), 1);
+        QVERIFY(QFileInfo::exists(done["backup"].toString()));
+        QCOMPARE(json({"audit", "overview"}).object()["notes"].toInt(), 1);
+        // Everything is stale now, so nothing is saved and no backup is made.
+        QCOMPARE(json({"audit", "apply", file, "--model", "claude-opus-5-6", "--approved", "Again."}).object()["saved"].toInt(), 0);
+        QCOMPARE(backups(), 1);
+        // Private notes need the flag here too, and an automatic run can't ask for them.
+        const auto hidden = QJsonDocument(QJsonObject{{"findings", QJsonArray{QJsonObject{{"why", "Old."},
+            {"changes", QJsonArray{QJsonObject{{"id", secret}, {"rev", 1}, {"action", "archive"}}}}}}}}).toJson();
+        QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--dry-run"}, 0, hidden).object()["saved"].toInt(), 0);
+        QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--dry-run", "--private"}, 0, hidden).object()["saved"].toInt(), 1);
+        call({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto", "--private"}, 2, hidden);
+        {
+            Database db;
+            QVERIFY(db.open(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+            QVERIFY(Learning::setBrainPaused(db, true));
+            call({"audit", "--auto"}, 3);
+            call({"audit"});
+            QVERIFY(Learning::setBrainPaused(db, false));
+        }
+        const auto undone = json({"inbox", "undo", done["batch"].toString()}).object();
+        QCOMPARE(undone["reversed"].toInt(), 2);
+        QVERIFY(call({"audit", "notes", "--json"}).contains("north dock"));
     }
     void similarSuggestionsTakeAdvice()
     {

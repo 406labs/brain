@@ -1235,6 +1235,13 @@ class Window : public QObject
                       "inbox. Never read or change the other provider's files. For a provider batch, "
                       "offer optional cleanup with import refine BATCH --dry-run. Get approval before "
                       "sending excerpts back to the source provider and again before applying the preview with --preview ID."
+            // Short on purpose: a saved prompt keeps working when an update improves the instructions.
+            : action == "audit"
+                ? "Audit my Brain library. Run " + cli + " audit and follow the instructions it prints. Report first, and "
+                      "change nothing until I approve."
+            : action == "audit-auto"
+                ? "Audit my Brain library and fix what is clearly wrong. Nobody is here to answer questions. Run " + cli +
+                      " audit --auto and follow the instructions it prints."
             : action == "decide"
                 ? "Help me decide which notes to keep in Brain's Activity. Run " + cli + " checks --json. It lists what "
                   "this folder may see: \"findings\" about saved notes, and \"suggestions\" that wait beside a similar saved "
