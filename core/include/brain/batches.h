@@ -51,10 +51,12 @@ struct DecisionRun {
     QString key, at, model;
     int saved = 0, dismissed = 0;
     QStringList proposalIds;
+    QStringList left; // it handed these to the owner, undecided
     bool undone = false;
 };
 Outcome recordDecisions(Store &store, const DecisionRun &run);
-// Every such run, newest first. The owner has the last word on the suggestions of an undone one.
+// Every such run, newest first. The owner has the last word on what an undone one
+// decided and on what any of them left.
 Result<QList<DecisionRun>> decisionRuns(Database &db);
 
 } // namespace brain

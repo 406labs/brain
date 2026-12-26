@@ -66,9 +66,9 @@ Result<QJsonObject> parseAuditPlan(const QByteArray &json);
 Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const AuditRun &run,
                                const Clock &clock = SystemClock::instance());
 
-// Applies {"suggestions":[{"id","action":"save"|"dismiss","why"}]} to what auditSuggestions() offers.
+// Applies {"suggestions":[{"id","action":"save"|"dismiss"|"leave","why"}]} to what auditSuggestions() offers.
 // undoBatch() archives what was saved and returns what was dismissed to Activity, where it then stays
-// for the owner.
+// for the owner. What a run leaves is the owner's too.
 Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, const AuditRun &run,
                                       const Clock &clock = SystemClock::instance());
 } // namespace brain

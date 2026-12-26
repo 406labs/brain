@@ -287,22 +287,24 @@ QString suggestionsPrompt(const QString &cli)
         "at.\n\n"
         "1. Run `%1 audit suggestions --json`. If the list is empty, say so in one line and stop. `similar` holds saved notes "
         "that may already say the same. `remaining` counts more for the next run.\n"
-        "2. For each project in the list, read its saved notes: `%1 audit notes --area AREA --json`.\n"
+        "2. For each project in the list, read its saved notes: `%1 audit notes --area AREA --json`. Save long output to a "
+        "temporary file and read it in parts.\n"
         "3. Check what a suggestion claims, read-only. Fetch first, then look at the default branch, and at the forge for pull "
         "requests and issues.\n"
         "4. Save a suggestion only if it is true as written, will still matter in a few months, and tells an agent something it "
         "would not quickly find in the code. Lasting decisions and their reasons, procedures, traps and limits qualify.\n"
         "5. Dismiss duplicates of a saved note, bugs that are fixed, progress and test results, plans that were carried out, "
         "and claims that turn out wrong. If several suggestions say the same, save the best one and dismiss the others.\n"
-        "6. Leave out of the plan anything that says what I prefer, like or want, however it is worded and whatever its kind: "
-        "only I can confirm that. Also leave out what looks valuable but can't be checked. Both stay in Activity.\n\n"
+        "6. Leave anything that says what I prefer, like or want, however it is worded and whatever its kind: only I can "
+        "confirm that. Also leave what looks valuable but can't be checked. Both stay in Activity for me, and no later run "
+        "is asked about them.\n\n"
         "Write the plan as a JSON file:\n"
         "{\"suggestions\":[{\"id\":\"p_…\",\"action\":\"save\",\"why\":\"the reason, in one short sentence\"},"
-        "{\"id\":\"p_…\",\"action\":\"dismiss\",\"why\":\"…\"}]}\n\n"
+        "{\"id\":\"p_…\",\"action\":\"dismiss\",\"why\":\"…\"},{\"id\":\"p_…\",\"action\":\"leave\",\"why\":\"…\"}]}\n\n"
         "7. Rehearse: `%1 audit apply PLAN.json --auto --model YOUR-MODEL --dry-run --json`. Look at whatever it skipped. Then "
         "run it without `--dry-run`. Don't use `inbox accept` or `inbox reject`, or work around a refusal.\n"
         "8. Delete your temporary files and finish with a short report: what you saved, how many you dismissed and why, what "
-        "you left, how many wait for me (`for_user`), and the undo command from the result. `%1 audit history` shows that "
+        "you left, how many more wait for me (`for_user`), and the undo command from the result. `%1 audit history` shows that "
         "command again.\n").arg(cli);
 }
 
@@ -666,27 +668,30 @@ Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const Audi
 
 namespace
 {
-Result<QStringList> broughtBack(Database &db)
+// Asked again on every run, an agent would sooner or later save what an earlier one rightly left alone.
+Result<QStringList> keptForOwner(Database &db)
 {
     const auto runs = decisionRuns(db);
     if (!runs)
         return runs.outcome();
     QStringList ids;
-    for (const auto &run : *runs)
+    for (const auto &run : *runs) {
+        ids << run.left;
         if (run.undone)
             ids << run.proposalIds;
+    }
     return ids;
 }
 
 // Whether an agent may decide a suggestion in the owner's place. Its text must be one an audit may read,
 // and nothing about it may call for the owner.
-Result<bool> decidable(Database &db, const Proposal &p, const QStringList &excludedAreas, const QStringList &undone)
+Result<bool> decidable(Database &db, const Proposal &p, const QStringList &excludedAreas, const QStringList &kept)
 {
     const auto &f = p.fields;
     const auto where = f.area.value_or("general");
     const auto text = f.title.value_or("") + '\n' + f.body.value_or("");
     if (p.status != ProposalStatus::Pending || p.action != ProposalAction::Add ||
-        !p.importBatchId.value_or("").startsWith("learn_") || undone.contains(p.id) ||
+        !p.importBatchId.value_or("").startsWith("learn_") || kept.contains(p.id) ||
         f.sensitivity.value_or(Sensitivity::Private) != Sensitivity::Normal ||
         // Only the owner knows what they prefer.
         f.kind == Kind::Preference || area::isAtOrUnder(where, "prefs") || Learning::preferenceWording(text) ||
@@ -710,9 +715,9 @@ Result<QJsonObject> auditSuggestions(Database &db)
     const auto areas = Scopes(db).excludedAreas();
     if (!areas)
         return areas.outcome();
-    const auto undone = broughtBack(db);
-    if (!undone)
-        return undone.outcome();
+    const auto kept = keptForOwner(db);
+    if (!kept)
+        return kept.outcome();
     Store store(db);
     const auto pending = store.proposals({});
     if (!pending)
@@ -722,7 +727,7 @@ Result<QJsonObject> auditSuggestions(Database &db)
     QJsonArray rows;
     int remaining = 0, forUser = 0;
     for (const auto &p : std::as_const(waiting)) {
-        const auto ours = decidable(db, p, *areas, *undone);
+        const auto ours = decidable(db, p, *areas, *kept);
         if (!ours)
             return ours.outcome();
         if (!*ours) {
@@ -763,7 +768,7 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
         return invalid("The plan must be {\"suggestions\":[…]}.");
     struct Decision {
         QString id, why;
-        bool save;
+        bool save, leave;
     };
     QList<Decision> decisions;
     QSet<QString> used;
@@ -771,9 +776,9 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
         const auto o = value.toObject();
         BRAIN_TRY(onlyKeys(o, {"id", "action", "why"}));
         const auto action = o["action"].toString();
-        const Decision d{o["id"].toString(), o["why"].toString().simplified(), action == "save"};
-        if (d.id.isEmpty() || d.why.isEmpty() || (!d.save && action != "dismiss"))
-            return invalid("Each suggestion needs its id, \"why\", and the action \"save\" or \"dismiss\".");
+        const Decision d{o["id"].toString(), o["why"].toString().simplified(), action == "save", action == "leave"};
+        if (d.id.isEmpty() || d.why.isEmpty() || (!d.save && !d.leave && action != "dismiss"))
+            return invalid("Each suggestion needs its id, \"why\", and the action \"save\", \"dismiss\" or \"leave\".");
         if (used.contains(d.id))
             return invalid("The plan decides " + d.id + " more than once.");
         used.insert(d.id);
@@ -789,13 +794,13 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
     const auto areas = Scopes(db).excludedAreas();
     if (!areas)
         return areas.outcome();
-    const auto undone = broughtBack(db);
-    if (!undone)
-        return undone.outcome();
+    const auto kept = keptForOwner(db);
+    if (!kept)
+        return kept.outcome();
     Store store(db, clock);
     const auto by = run.model.simplified() + ": ";
     int saved = 0, dismissed = 0;
-    QStringList done;
+    QStringList done, left;
     QJsonArray results;
     for (const auto &d : std::as_const(decisions)) {
         const auto outcome = [&]() -> Outcome {
@@ -806,13 +811,15 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
                 return p.outcome();
             bool ours = false;
             if (p) {
-                const auto allowed = decidable(db, *p, *areas, *undone);
+                const auto allowed = decidable(db, *p, *areas, *kept);
                 if (!allowed)
                     return allowed.outcome();
                 ours = *allowed;
             }
             if (!ours)
                 return Outcome::notFound("No suggestion " + d.id + " that an agent may decide.");
+            if (d.leave)
+                return {};
             const auto reason = onBehalfReason((run.automatic ? "automatic audit by " : "") + by + d.why);
             const auto result = d.save ? store.accept(d.id, Actor::user(), {}, reason).outcome()
                                        : store.reject(d.id, Actor::user(), reason).outcome();
@@ -820,24 +827,28 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
         }();
         if (outcome.code() == ResultCode::Busy || outcome.code() == ResultCode::Error)
             return outcome;
-        QJsonObject result{{"id", d.id}, {"state", !outcome ? "skipped" : d.save ? "saved" : "dismissed"}};
-        if (outcome) {
+        QJsonObject result{{"id", d.id}, {"state", !outcome ? "skipped" : d.leave ? "left" : d.save ? "saved" : "dismissed"}};
+        if (outcome && d.leave) {
+            left << d.id;
+        } else if (outcome) {
             ++(d.save ? saved : dismissed);
             done << d.id;
         } else
             result["message"] = outcome.message();
         results.append(result);
     }
-    QJsonObject report{{"dry_run", run.dryRun}, {"saved", saved}, {"dismissed", dismissed}, {"suggestions", results}};
+    QJsonObject report{{"dry_run", run.dryRun}, {"saved", saved}, {"dismissed", dismissed}, {"left", left.size()},
+                       {"suggestions", results}};
     if (run.dryRun) {
         all.rollback();
         return report;
     }
-    if (!done.isEmpty()) {
+    if (!done.isEmpty() || !left.isEmpty()) {
         const auto stamp = formatTime(clock.now()).remove('-').remove(':');
         const auto batch = "session:" + run.agent + '/' + kSession + stamp + '-' + ids::newProposalId().mid(2);
-        BRAIN_TRY(recordDecisions(store, {batch, formatTime(clock.now()), run.model.simplified(), saved, dismissed, done}));
-        report["batch"] = batch;
+        BRAIN_TRY(recordDecisions(store, {batch, formatTime(clock.now()), run.model.simplified(), saved, dismissed, done, left}));
+        if (!done.isEmpty())
+            report["batch"] = batch;
     }
     BRAIN_TRY(all.commit());
     return report;

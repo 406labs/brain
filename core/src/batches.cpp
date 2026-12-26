@@ -158,14 +158,15 @@ DecisionRun decisionRun(const QString &stored)
 {
     const auto o = QJsonDocument::fromJson(stored.toUtf8()).object();
     return {o["batch"].toString(), o["at"].toString(), o["model"].toString(), o["saved"].toInt(), o["dismissed"].toInt(),
-            o["ids"].toVariant().toStringList()};
+            o["ids"].toVariant().toStringList(), o["left"].toVariant().toStringList()};
 }
 } // namespace
 
 Outcome recordDecisions(Store &store, const DecisionRun &run)
 {
     const QJsonObject o{{"batch", run.key}, {"at", run.at}, {"model", run.model}, {"saved", run.saved},
-                        {"dismissed", run.dismissed}, {"ids", QJsonArray::fromStringList(run.proposalIds)}};
+                        {"dismissed", run.dismissed}, {"ids", QJsonArray::fromStringList(run.proposalIds)},
+                        {"left", QJsonArray::fromStringList(run.left)}};
     return store.setSetting(settingKey(decidedPrefix, run.key), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
 }
 

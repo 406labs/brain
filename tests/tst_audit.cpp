@@ -229,6 +229,26 @@ class AuditTest : public QObject
         QVERIFY(!undoBatch(f.db, batch));
         VERIFY_OK(f.store->accept(stale.id, theUser()));
     }
+    void whatAnAgentLeavesIsTheOwners()
+    {
+        TestStore f;
+        const auto wish = suggested(f, "Crates should always face north."), other = suggested(f, "Quinces keep until March.");
+        auto run = automatic();
+        run.dryRun = true;
+        VERIFY_OK(decideSuggestions(f.db, verdicts({verdict(wish, "leave")}), run, f.clock));
+        QCOMPARE(offered(f).size(), 2);
+        const auto done = decideSuggestions(f.db, verdicts({verdict(wish, "leave")}), automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["left"].toInt(), 1);
+        QVERIFY(!done->contains("batch"));
+        QCOMPARE(fate(f, wish), ProposalStatus::Pending);
+        QCOMPARE(offered(f), QStringList{other.id});
+        QCOMPARE((*auditSuggestions(f.db))["for_user"].toInt(), 1);
+        const auto again = decideSuggestions(f.db, verdicts({verdict(wish, "save")}), automatic(), f.clock);
+        VERIFY_OK(again);
+        QCOMPARE((*again)["saved"].toInt(), 0);
+        VERIFY_OK(f.store->accept(wish.id, theUser()));
+    }
     void suggestionPlansAreChecked()
     {
         TestStore f;

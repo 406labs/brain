@@ -465,8 +465,8 @@ QJsonValue run(QString cmd, Args &a)
             Array rows;
             for (const auto &run : take(decisionRuns(db)).mid(0, 20)) {
                 Object row{{"at", run.at}, {"model", run.model}, {"saved", run.saved}, {"dismissed", run.dismissed},
-                           {"undone", run.undone}};
-                if (!run.undone)
+                           {"left", run.left.size()}, {"undone", run.undone}};
+                if (!run.undone && !run.proposalIds.isEmpty())
                     row["undo"] = "brain inbox undo " + run.key;
                 rows.append(row);
             }
