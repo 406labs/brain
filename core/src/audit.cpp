@@ -185,6 +185,12 @@ Result<Change> parseChange(const QJsonValue &value, const QString &why)
         if (!fields)
             return fields.outcome();
         c.request.fields = *fields;
+        // As it will be saved, because the validity check compares it as text.
+        if (auto &until = c.request.fields.validUntil) {
+            until = until->trimmed();
+            if (!parseTime(*until))
+                return invalid("valid_until must be a UTC time such as 2027-01-31T23:59:59Z.");
+        }
     } else
         return invalid("A change either archives a note or updates it with \"fields\".");
     return c;

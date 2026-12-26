@@ -242,6 +242,10 @@ class AuditTest : public QObject
         change["duplicate_of"] = QJsonObject{{"id", keep.id}, {"rev", expired->rev}};
         QCOMPARE(state(applied(f, plan({finding({change})}), approved())), "skipped");
         QCOMPARE(state(applied(f, plan({finding({archive(*f.store->get(extra.id)), update(*expired, {{"title", "Pruning"}})})}), approved())), "skipped");
+        // Spaces are trimmed when saving, so they must not hide a past date from the check.
+        for (const auto &space : {QString(" "), QString(QChar(0xa0))})
+            QCOMPARE(state(applied(f, plan({finding({archive(*f.store->get(extra.id)), update(*expired, {{"valid_until", space + "2001-01-01T00:00:00Z"}})})}), approved())), "skipped");
+        QVERIFY(!applyAudit(f.db, plan({finding({update(*expired, {{"valid_until", "2027-12-01"}})})}), approved()));
         QCOMPARE(state(applied(f, plan({finding({archive(*f.store->get(extra.id)), update(*expired, {{"valid_until", "2027-12-01T00:00:00Z"}})})}), approved())), "saved");
     }
     void privateTextStaysPrivate()
@@ -294,7 +298,8 @@ class AuditTest : public QObject
         QCOMPARE(f.store->proposals()->size(), 1);
         QCOMPARE(state(applied(f, plan(first), automatic())), "skipped");
         // Nor does an archive wait that relies on another note.
-        auto twin = archive(own);
+        const auto fresh = mine(f, "Merge after the checks pass, then tell Ana.");
+        auto twin = archive(fresh);
         twin["duplicate_of"] = QJsonObject{{"id", copy.id}, {"rev", copy.rev}};
         QCOMPARE(state(applied(f, plan({finding({twin})}), automatic())), "skipped");
         QCOMPARE(f.store->proposals()->size(), 1);
