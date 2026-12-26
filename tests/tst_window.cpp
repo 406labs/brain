@@ -734,6 +734,15 @@ class WindowTest : public QObject
         QVERIFY(without["Music"] != first["Books"]);
         QCOMPARE(add("books", 1).size(), 1);
         QCOMPARE(colors()["Books"], first["Books"]);
+        // A second window with an older view can't take a saved color or move one.
+        VERIFY_OK(f.store->setSetting("map_colors", R"({"topic:Books":0})"));
+        Window other;
+        QVERIFY(other.open());
+        QVERIFY(other.addMapSlots({{"topic:Garden", 0}, {"topic:Books", 1}, {"topic:Music", 2}}));
+        QCOMPARE(other.mapSlots(), (QVariantMap{{"topic:Books", 0}, {"topic:Music", 2}}));
+        const auto shared = colors();
+        QCOMPARE(shared["Books"], first["Books"]);
+        QCOMPARE(QSet<QString>(shared.begin(), shared.end()).size(), 4);
         // Unusable saved values are ignored instead of breaking the map.
         VERIFY_OK(f.store->setSetting("map_colors", "not json"));
         const auto reset = colors();
