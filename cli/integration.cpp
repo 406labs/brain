@@ -22,6 +22,7 @@
 #include <brain/recallstats.h>
 #include <brain/documents.h>
 #include <brain/store.h>
+#include <brain/t3threads.h>
 #include <cstdlib>
 namespace brain
 {
@@ -476,9 +477,14 @@ int hook(QString op, QString agent)
     const bool omittedFolder = op == "stop" && !payload.contains("cwd");
     if (session.isEmpty() || (!omittedFolder && !QDir::isAbsolutePath(cwd)) || !providerFor(agent))
         return 0;
-    const auto &threadEnv = providerFor(agent)->threadEnv;
-    const auto thread = threadEnv.isEmpty() ? QString() : qEnvironmentVariable(threadEnv.toLatin1().constData());
     const auto request = op == "prompt" ? payload["prompt"].toString() : QString();
+    const auto *spec = providerFor(agent);
+    QString thread;
+    if (!spec->threadEnv.isEmpty())
+        thread = qEnvironmentVariable(spec->threadEnv.toLatin1().constData());
+    else if (Learning::agentMessage(request) || Learning::statusUpdate(request))
+        // Only these prompts depend on who started the thread, so no other one pays for the lookup.
+        thread = t3::threadFor(spec->t3Driver, session);
     const bool internal = Learning::internalPrompt(request);
     // Learning reads what an agent asks for in a thread it runs. Recall stays quiet either way.
     if (internal && !(Learning::agentThread(thread) && Learning::agentMessage(request)))

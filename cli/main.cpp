@@ -27,6 +27,7 @@
 #include <brain/review.h>
 #include <brain/search.h>
 #include <brain/store.h>
+#include <brain/t3threads.h>
 #include <brain/version.h>
 
 using namespace brain;
@@ -462,8 +463,7 @@ QJsonValue run(QString cmd, Args &a)
             if (a.has("dry-run")) {
                 plan["scheduler"] = learningScheduler + " runs every minute at login for each agent with learning on";
                 plan["notice"] = "After 10 idle minutes, send short prompt and reply excerpts to " +
-                                 spec->name + " using your allowance." +
-                                 (spec->threadEnv.isEmpty() ? "" : " This includes T3 Code threads that agents start.");
+                                 spec->name + " using your allowance. This includes T3 Code threads that agents start.";
                 return plan;
             }
             if (spec->checkSubscription && extractorFor(*spec).quota().blocked)
@@ -750,6 +750,7 @@ QJsonValue run(QString cmd, Args &a)
                       {"memories", take(s.list()).size()},
                       {"pending", take(s.proposals()).size()},
                       {"model", activeModel(db)},
+                      {"t3_threads", t3::status()},
                       {"hooks", hookStatus()}};
     }
     auto result = change(cmd, a, s, scopes);

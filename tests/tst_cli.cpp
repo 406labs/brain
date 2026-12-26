@@ -70,6 +70,7 @@ class CliTest : public QObject
         env.insert("BRAIN_DATA_DIR", test + "/data");
         env.insert("BRAIN_CACHE_DIR", test + "/cache");
         env.insert("CODEX_HOME", test + "/codex");
+        env.insert("T3CODE_HOME", test + "/t3");
         env.insert("CLAUDE_CONFIG_DIR", test + "/claude");
         env.insert("QT_QPA_PLATFORM", "offscreen");
         env.insert("QT_QUICK_BACKEND", "software");
@@ -252,6 +253,7 @@ class CliTest : public QObject
         json({"backup"});
         json({"export", "--markdown", tmp.filePath("export")});
         QCOMPARE(json({"doctor"}).object()["integrity"].toString(), "ok");
+        QCOMPARE(json({"doctor"}).object()["t3_threads"].toString(), "not found");
         call({"add", "password=veryLongValue123", "--area", "general"}, 3);
         QVERIFY(!error.contains("veryLongValue"));
     }

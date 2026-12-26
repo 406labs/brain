@@ -10,11 +10,11 @@ const QList<Provider> &providers()
         {"codex", "Codex", ImportFormat::TaskSections, UsageMeter::WeeklyPercentage, Protocol::CodexExec,
          "CODEX_HOME", "hooks.json", "CODEX_THREAD_ID", "", "turn_id",
          // One long-lived Codex server runs every thread and keeps the first one's T3CODE_THREAD_ID.
-         "",
+         "", "codex",
          "", ".learning.lock", "Review the new Stop hook in Codex with /hooks.",
          "Review and trust Brain's hooks in Codex with /hooks.", true, false, true},
         {"claude", "Claude", ImportFormat::ProjectFiles, UsageMeter::RunCount, Protocol::ClaudePrint,
-         "CLAUDE_CONFIG_DIR", "settings.json", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "prompt_id", "T3CODE_THREAD_ID",
+         "CLAUDE_CONFIG_DIR", "settings.json", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "prompt_id", "T3CODE_THREAD_ID", "claudeAgent",
          "claude/", ".learning.claude.lock",
          "Start a fresh Claude Code session to use the new hook.", "", false, true, true}
     };
