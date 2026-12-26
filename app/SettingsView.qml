@@ -893,6 +893,34 @@ Item {
                     }
                 }
                 Line {}
+                SettingRow {
+                    name: "Audit the whole library"
+                    description: "Has an agent read every note and check it against your repositories, GitHub and this Mac. Paste the prompt into Claude Code or Codex with a strong model. Haiku and Luna are refused. Notes are sent to that agent’s provider, except private and sealed ones and those from excluded projects."
+                    ColumnLayout {
+                        spacing: 8
+                        ActionButton {
+                            objectName: "copyAuditPrompt"
+                            Layout.alignment: Qt.AlignRight
+                            text: "Copy prompt"
+                            Accessible.description: "Reports first and waits for your approval"
+                            onClicked: brain.copy("audit")
+                        }
+                        ActionButton {
+                            objectName: "copyAutomaticAuditPrompt"
+                            Layout.alignment: Qt.AlignRight
+                            quiet: true
+                            text: "Copy automatic prompt"
+                            Accessible.description: "For a scheduled task"
+                            onClicked: brain.copy("audit-auto")
+                        }
+                    }
+                }
+                CopyText {
+                    Layout.bottomMargin: 18
+                    font.pixelSize: 13
+                    text: "The first prompt reports and waits for your approval. The automatic one is for a scheduled task: it fixes clear problems and leaves changes to your own notes for you to decide. Brain makes a backup before either one changes anything, and you can undo the whole audit."
+                }
+                Line {}
                 CopyText {
                     Layout.topMargin: 20
                     visible: !view.host.brainPaused

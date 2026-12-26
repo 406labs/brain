@@ -773,6 +773,32 @@ Result<QStringList> Scopes::excludedProjects()
     return roots;
 }
 
+Result<QStringList> Scopes::excludedAreas()
+{
+    const auto roots = excludedProjects();
+    if (!roots)
+        return roots.outcome();
+    QStringList areas;
+    for (const auto &root : *roots) {
+        // From the path alone: the checkout, or the sibling that makes it a pair, may be gone.
+        const auto name = repoNameOf(root);
+        if (name.isEmpty())
+            continue;
+        areas << "project/" + name;
+        if (const auto parent = repoNameOf(QFileInfo(root).absolutePath());
+            !parent.isEmpty() && (name == "frontend" || name == "backend"))
+            areas << "project/" + parent + "/" + name;
+    }
+    // Earlier versions stored Stop sharing without the path. Since nothing says which project it
+    // was, every project counts.
+    auto legacy = m_db.prepare("SELECT 1 FROM settings WHERE key GLOB 'repo-recall/*' AND value='' LIMIT 1");
+    if (legacy.next())
+        areas << "project";
+    if (legacy.failed())
+        return legacy.outcome();
+    return areas;
+}
+
 Result<ScopeDecision> Scopes::decide(const QString &folder)
 {
     const Result<QList<ScopeRule>> all = rules();
