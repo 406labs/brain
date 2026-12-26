@@ -306,7 +306,7 @@ Outcome Database::open(const QString &path, const Options &options)
     if (m_options.busyTimeoutMs < 0)
         m_options.busyTimeoutMs = 0;
 
-    return m_options.mode == Mode::ReadOnly ? openReadOnly() : openReadWrite();
+    return m_options.mode == Mode::ReadWrite ? openReadWrite() : openReadOnly();
 }
 
 Outcome Database::readPragmaInt(const char *sql, int *value)
@@ -452,6 +452,11 @@ Outcome Database::openReadOnly()
     if (detail::registerSqlFunctions(m_db) != SQLITE_OK)
         return fail(QStringLiteral("cannot set up the database connection"));
 
+    // Belt and braces on top of SQLITE_OPEN_READONLY.
+    sqlite3_exec(m_db, "PRAGMA query_only = ON", nullptr, nullptr, nullptr);
+    if (m_options.mode == Mode::Foreign)
+        return Outcome::success();
+
     int version = 0;
     if (!readPragmaInt("PRAGMA user_version", &version))
         return fail(QStringLiteral("cannot read the database"));
@@ -484,8 +489,6 @@ Outcome Database::openReadOnly()
         return Outcome::error(QStringLiteral("%1 is not a Brain database").arg(path));
     }
 
-    // Belt and braces on top of SQLITE_OPEN_READONLY.
-    sqlite3_exec(m_db, "PRAGMA query_only = ON", nullptr, nullptr, nullptr);
     return Outcome::success();
 }
 

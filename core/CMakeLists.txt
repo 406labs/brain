@@ -58,6 +58,8 @@ add_library(brain-core STATIC
     src/types.cpp
     src/validation.cpp
     src/validation_p.h
+    include/brain/t3threads.h
+    src/t3threads.cpp
     src/version.cpp
     include/brain/notifications.h
     src/notifications.cpp

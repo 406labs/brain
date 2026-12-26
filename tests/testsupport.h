@@ -11,7 +11,8 @@
 
 #include <memory>
 
-// Points Brain at a fresh temporary folder. Tests never touch the real data or cache folders.
+// Points Brain at a fresh temporary folder. Tests never touch the real data or cache folders,
+// nor T3 Code's.
 class TestEnv
 {
 public:
@@ -20,6 +21,7 @@ public:
         Q_ASSERT(m_dir.isValid());
         qputenv("BRAIN_DATA_DIR", m_dir.filePath(QStringLiteral("data")).toUtf8());
         qputenv("BRAIN_CACHE_DIR", m_dir.filePath(QStringLiteral("cache")).toUtf8());
+        qputenv("T3CODE_HOME", m_dir.filePath(QStringLiteral("t3")).toUtf8());
     }
 
     brain::Paths paths() const { return brain::Paths::fromEnvironment(); }

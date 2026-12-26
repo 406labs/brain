@@ -87,6 +87,8 @@ public:
         // other connection is open), SQLite creates them next to the database, and the open fails
         // with a clear error if the folder is not writable.
         ReadOnly,
+        // ReadOnly for another app's database: no Brain schema is expected in it.
+        Foreign,
     };
 
     struct Options
@@ -116,7 +118,7 @@ public:
     void close();
 
     bool isOpen() const { return m_db != nullptr; }
-    bool isReadOnly() const { return m_options.mode == Mode::ReadOnly; }
+    bool isReadOnly() const { return m_options.mode != Mode::ReadWrite; }
     QString path() const { return m_path; }
     int busyTimeoutMs() const { return m_options.busyTimeoutMs; }
 

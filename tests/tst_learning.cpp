@@ -13,6 +13,7 @@
 #include <brain/privacy.h>
 #include <brain/search.h>
 #include <brain/scopes.h>
+#include <brain/t3threads.h>
 using namespace brain;
 
 class LearningTest : public QObject
@@ -901,6 +902,50 @@ class LearningTest : public QObject
         QVERIFY(Learning::fromAgentThread("Learning (agent thread) / orchard"));
         QVERIFY(!Learning::fromAgentThread("Learning / orchard"));
     }
+    // T3 Code's record of which thread runs each session, as far as Brain reads it.
+    static void t3Threads(const QList<QStringList> &rows)
+    {
+        Database t3;
+        VERIFY_OK(t3.open(t3::databasePath()));
+        VERIFY_OK(t3.exec("CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_threads("
+                          "provider_thread_id TEXT PRIMARY KEY,thread_id TEXT,driver TEXT,payload_json TEXT NOT NULL)"));
+        for (const auto &row : rows) {
+            auto q = t3.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES(hex(randomblob(8)),?1,?2,?3)");
+            const QJsonObject native{{"nativeThreadRef", QJsonObject{{"nativeId", row[1]}}}};
+            QVERIFY(q.bind(1, row[2]).bind(2, row[0]).bind(3, QString::fromUtf8(QJsonDocument(native).toJson())).run());
+        }
+    }
+    void t3ThreadsAreLookedUp()
+    {
+        TestEnv env;
+        QCOMPARE(t3::status(), "not found");
+        QCOMPARE(t3::threadFor("codex", "one"), "");
+        QVERIFY(!QFileInfo::exists(t3::databasePath()));
+        t3Threads({{"codex", "one", "mcp:launch:05e426ac"}, {"claudeAgent", "two", "mcp:launch:other"},
+                   {"codex", "twice", "mcp:launch:a"}, {"codex", "twice", "mcp:launch:b"}});
+        QCOMPARE(t3::status(), "ok");
+        QCOMPARE(t3::threadFor("codex", "one"), "mcp:launch:05e426ac");
+        QCOMPARE(t3::threadFor("codex", "two"), "");
+        QCOMPARE(t3::threadFor("codex", "twice"), "");
+        QCOMPARE(t3::threadFor("codex", ""), "");
+        // A T3 Code update that renames things must not break the hook, and doctor has to say so.
+        {
+            Database t3;
+            VERIFY_OK(t3.open(t3::databasePath()));
+            VERIFY_OK(t3.exec("ALTER TABLE orchestration_v2_projection_provider_threads RENAME COLUMN driver TO agent"));
+        }
+        QCOMPARE(t3::threadFor("codex", "one"), "");
+        QVERIFY(t3::status().contains("driver"));
+    }
+    void foreignDatabasesAreOnlyRead()
+    {
+        TestEnv env;
+        t3Threads({});
+        Database t3;
+        VERIFY_OK(t3.open(t3::databasePath(), {Database::Mode::Foreign, 20}));
+        QVERIFY(t3.isReadOnly());
+        QVERIFY(!t3.exec("DELETE FROM orchestration_v2_projection_provider_threads"));
+    }
     void agentThreadsAreCaptured()
     {
         const QString theirs = "mcp:launch:05e426ac", users = "500d6792-5090-48f7-aa5a-7bc898dc4c8c";
@@ -912,16 +957,21 @@ class LearningTest : public QObject
             VERIFY_OK(learner.configure("enable"));
             const auto project = f.env.root() + "/orchard";
             QVERIFY(QDir().mkpath(project + "/.git"));
+            // Codex keeps the first thread's variable for every thread, so only T3's record tells them apart.
+            if (spec.id == "codex")
+                t3Threads({{"codex", "agents", theirs}, {"codex", "users", users}});
             int n = 0;
             auto send = [&](const QString &prompt, const QString &thread, const QString &cwd) {
                 auto turn = payload();
+                turn["session_id"] = thread == theirs ? "agents" : thread == users ? "users" : "unknown";
+                const auto variable = spec.id == "codex" ? theirs : thread;
                 turn[spec.turnField] = QString::number(++n);
                 turn["cwd"] = cwd;
                 turn["prompt"] = prompt;
                 turn["last_assistant_message"] = "Reply " + QString::number(n);
                 // Recall still ignores them.
-                QVERIFY(hook(f, spec.id, "prompt", turn, thread).isEmpty());
-                QVERIFY(hook(f, spec.id, "stop", turn, thread).isEmpty());
+                QVERIFY(hook(f, spec.id, "prompt", turn, variable).isEmpty());
+                QVERIFY(hook(f, spec.id, "stop", turn, variable).isEmpty());
             };
             send(fromAgent("Fix the pump."), theirs, project);
             send(status, theirs, project);
@@ -937,17 +987,21 @@ class LearningTest : public QObject
             q.bind(1, spec.id);
             while (q.next())
                 rows << q.text(0) + "|" + q.text(1) + "|" + q.text(2);
-            QStringList expected{"user|Which rows did you prune?|Reply 8"};
-            // Codex has no reliable thread id, so its agent-run threads stay out.
-            if (spec.id == "claude")
-                expected = QStringList{"agent|Fix the pump.|Reply 1", "agent||Reply 2"} + expected;
-            QCOMPARE(rows, expected);
+            QCOMPARE(rows, (QStringList{"agent|Fix the pump.|Reply 1", "agent||Reply 2",
+                                        "user|Which rows did you prune?|Reply 8"}));
         }
+    }
+    void agentThreadsTeachOnlyProjectKnowledge_data()
+    {
+        QTest::addColumn<QString>("agent");
+        for (const auto &spec : providers())
+            QTest::newRow(qPrintable(spec.id)) << spec.id;
     }
     void agentThreadsTeachOnlyProjectKnowledge()
     {
+        QFETCH(QString, agent);
         TestStore f;
-        Learning learner(f.db, "claude");
+        Learning learner(f.db, agent);
         VERIFY_OK(learner.configure("enable"));
         VERIFY_OK(learner.configure("routine"));
         const auto project = f.env.root() + "/orchard";
@@ -957,7 +1011,7 @@ class LearningTest : public QObject
         int n = 0;
         auto say = [&](const QString &prompt, const QString &reply, const QString &thread, qint64 at) {
             auto turn = payload();
-            turn["prompt_id"] = QString::number(++n);
+            turn[providerFor(agent)->turnField] = QString::number(++n);
             turn["cwd"] = project;
             turn["prompt"] = prompt;
             turn["last_assistant_message"] = reply;
@@ -987,7 +1041,7 @@ class LearningTest : public QObject
                 item("preference", wish, wish, "global"),
                 item("fact", wish, wish, "project"),
                 item("reference", "The pump manual is in the shed cupboard.", cause, "project")}}};
-        }, "claude"};
+        }, agent};
         VERIFY_OK(learner.process(worker, 900));
         VERIFY_OK(learner.process(worker, 901));
         VERIFY_OK(learner.process(worker, 902));
