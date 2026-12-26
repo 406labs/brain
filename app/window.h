@@ -193,6 +193,39 @@ class Window : public QObject
         if (!saved) fail(saved.message());
         return saved.ok();
     }
+    // Which color each map topic was given, by its place in the palette.
+    Q_INVOKABLE QVariantMap mapSlots()
+    {
+        const auto value = store.setting("map_colors");
+        return value ? readSlots(*value) : QVariantMap();
+    }
+    // Runs on its own when a topic appears, so a failure is not shown and the next refresh retries.
+    // Only adds. Another window may have saved since the caller looked, so what is saved wins and a
+    // place it already took is skipped; that topic gets a free one on the next refresh.
+    Q_INVOKABLE bool addMapSlots(const QVariantMap &places)
+    {
+        const auto value = store.setting("map_colors");
+        if (!value) return false;
+        auto all = readSlots(*value);
+        QSet<int> taken;
+        for (const auto &place : std::as_const(all)) taken.insert(place.toInt());
+        for (auto it = places.begin(); it != places.end(); ++it) {
+            const int place = it->toInt();
+            if (all.contains(it.key()) || taken.contains(place)) continue;
+            all.insert(it.key(), place);
+            taken.insert(place);
+        }
+        return store.setSetting("map_colors", QJsonDocument(QJsonObject::fromVariantMap(all)).toJson(QJsonDocument::Compact)).ok();
+    }
+    static QVariantMap readSlots(const QString &json)
+    {
+        QVariantMap places;
+        const auto saved = QJsonDocument::fromJson(json.toUtf8()).object();
+        for (auto it = saved.begin(); it != saved.end(); ++it)
+            if (const int place = it->toInt(-1); place >= 0)
+                places.insert(it.key(), place);
+        return places;
+    }
     Q_INVOKABLE QVariantMap floatingMap()
     {
         auto read = [this](const QString &key, const QString &fallback) {

@@ -686,6 +686,68 @@ class WindowTest : public QObject
         QVERIFY(!visualItem(root,"mapTopicBadge")->isVisible());
         QCOMPARE(f.store->get(note->id)->rev,note->rev);
     }
+    void projectColorsStay()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        int made = 0;
+        const auto add = [&](const QString &project, int count) {
+            QStringList ids;
+            for (int i = 0; i < count; ++i) {
+                auto note = f.store->create(draft(QString("Sample %1 for the map.").arg(made++), "project/" + project), theUser());
+                if (note) ids << note->id;
+            }
+            return ids;
+        };
+        const auto bookIds = add("books", 3);
+        QCOMPARE(bookIds.size(), 3);
+        QCOMPARE(add("garden", 2).size(), 2);
+        // Opens a new window each time, as after a restart.
+        const auto colors = [&] {
+            Window w;
+            QHash<QString, QString> result;
+            if (!w.open()) return result;
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("brain", &w);
+            engine.load(QUrl("qrc:/Main.qml"));
+            if (engine.rootObjects().isEmpty()) return result;
+            for (const auto &group : engine.rootObjects().first()->property("clusters").toList())
+                result.insert(group.toMap()["name"].toString(), group.toMap()["color"].toString());
+            return result;
+        };
+        const auto first = colors();
+        QCOMPARE(first.size(), 2);
+        QVERIFY(first["Books"] != first["Garden"]);
+        // Another project outgrows it, and a new one becomes the largest.
+        QCOMPARE(add("garden", 4).size(), 4);
+        QCOMPARE(add("travel", 9).size(), 9);
+        const auto grown = colors();
+        QCOMPARE(grown.size(), 3);
+        QCOMPARE(grown["Books"], first["Books"]);
+        QCOMPARE(grown["Garden"], first["Garden"]);
+        QCOMPARE(QSet<QString>(grown.begin(), grown.end()).size(), 3);
+        // A project with nothing left keeps its color for when it returns.
+        for (const auto &id : bookIds) VERIFY_OK(f.store->archive(id, 1, theUser()));
+        QCOMPARE(add("music", 1).size(), 1);
+        const auto without = colors();
+        QVERIFY(!without.contains("Books"));
+        QVERIFY(without["Music"] != first["Books"]);
+        QCOMPARE(add("books", 1).size(), 1);
+        QCOMPARE(colors()["Books"], first["Books"]);
+        // A second window with an older view can't take a saved color or move one.
+        VERIFY_OK(f.store->setSetting("map_colors", R"({"topic:Books":0})"));
+        Window other;
+        QVERIFY(other.open());
+        QVERIFY(other.addMapSlots({{"topic:Garden", 0}, {"topic:Books", 1}, {"topic:Music", 2}}));
+        QCOMPARE(other.mapSlots(), (QVariantMap{{"topic:Books", 0}, {"topic:Music", 2}}));
+        const auto shared = colors();
+        QCOMPARE(shared["Books"], first["Books"]);
+        QCOMPARE(QSet<QString>(shared.begin(), shared.end()).size(), 4);
+        // Unusable saved values are ignored instead of breaking the map.
+        VERIFY_OK(f.store->setSetting("map_colors", "not json"));
+        const auto reset = colors();
+        QCOMPARE(QSet<QString>(reset.begin(), reset.end()).size(), 4);
+    }
     void largeCollection()
     {
         TestStore f;
