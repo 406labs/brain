@@ -100,9 +100,51 @@ Result<QList<Proposal>> everyProposal(Store &store)
     return store.proposals(all);
 }
 
-// Why an automatic run must leave this note alone, or nothing.
-Result<QString> decided(Store &store, const QList<Proposal> &proposals, const Memory &m)
+QString checkKey(qint64 id)
 {
+    return "check/" + QString::number(id);
+}
+
+// Asked again on every run, an agent would sooner or later save what an earlier one rightly left alone.
+Result<QStringList> keptForOwner(Database &db)
+{
+    const auto runs = decisionRuns(db);
+    if (!runs)
+        return runs.outcome();
+    QStringList ids;
+    for (const auto &run : *runs) {
+        ids << run.left;
+        if (run.undone)
+            ids << run.ids;
+    }
+    return ids;
+}
+
+// Notes whose check waits for the owner. A change to one would ask them about it twice.
+Result<QSet<QString>> notesLeft(Database &db)
+{
+    const auto kept = keptForOwner(db);
+    if (!kept)
+        return kept.outcome();
+    const auto open = NoteChecks(db).open();
+    if (!open)
+        return open.outcome();
+    QSet<QString> ids;
+    for (const auto &f : *open) {
+        if (!kept->contains(checkKey(f.id)))
+            continue;
+        ids << f.note.id;
+        if (f.other)
+            ids << f.other->id;
+    }
+    return ids;
+}
+
+// Why an automatic run must leave this note alone, or nothing.
+Result<QString> decided(Store &store, const QList<Proposal> &proposals, const QSet<QString> &left, const Memory &m)
+{
+    if (left.contains(m.id))
+        return QStringLiteral("a check of it is waiting in Activity");
     for (const auto &p : proposals) {
         if (p.targetId.value_or("") != m.id)
             continue;
@@ -125,7 +167,7 @@ Result<QString> decided(Store &store, const QList<Proposal> &proposals, const Me
 }
 
 // A note as an agent reads it, with what it has to know before changing it.
-Result<QJsonObject> noteRow(Database &db, Store &store, const QList<Proposal> &proposals, const Memory &m)
+Result<QJsonObject> noteRow(Database &db, Store &store, const QList<Proposal> &proposals, const QSet<QString> &left, const Memory &m)
 {
     QJsonObject row{{"id", m.id}, {"rev", m.rev}, {"area", m.area}, {"kind", toText(m.kind)}, {"title", m.title},
                     {"body", m.body}, {"keywords", m.keywords}, {"created", m.createdAt.left(10)},
@@ -141,7 +183,7 @@ Result<QJsonObject> noteRow(Database &db, Store &store, const QList<Proposal> &p
         return files.outcome();
     if (*files)
         row["files"] = true;
-    const auto hold = decided(store, proposals, m);
+    const auto hold = decided(store, proposals, left, m);
     if (!hold)
         return hold.outcome();
     if (!hold->isEmpty())
@@ -456,9 +498,12 @@ Result<QJsonArray> auditNotes(Database &db, const QString &where, bool allowPriv
     const auto proposals = everyProposal(store);
     if (!proposals)
         return proposals.outcome();
+    const auto left = notesLeft(db);
+    if (!left)
+        return left.outcome();
     QJsonArray rows;
     for (const auto &m : library->notes) {
-        const auto note = noteRow(db, store, *proposals, m);
+        const auto note = noteRow(db, store, *proposals, *left, m);
         if (!note)
             return note.outcome();
         auto row = *note;
@@ -553,6 +598,9 @@ Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const Audi
     const auto earlier = everyProposal(store);
     if (!earlier)
         return earlier.outcome();
+    const auto left = notesLeft(db);
+    if (!left)
+        return left.outcome();
     int saved = 0, waiting = 0;
     QString batch;
     QJsonArray results;
@@ -647,7 +695,7 @@ Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const Audi
                     return Outcome::rejected(RejectReason::NotAllowed, m->id + " has files attached, so undoing the audit "
                                              "would leave its new text in place. The user can edit it in Brain.");
                 if (run.automatic) {
-                    const auto hold = decided(store, *earlier, *m);
+                    const auto hold = decided(store, *earlier, *left, *m);
                     if (!hold)
                         return hold.outcome();
                     if (!hold->isEmpty())
@@ -696,21 +744,6 @@ Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const Audi
 
 namespace
 {
-// Asked again on every run, an agent would sooner or later save what an earlier one rightly left alone.
-Result<QStringList> keptForOwner(Database &db)
-{
-    const auto runs = decisionRuns(db);
-    if (!runs)
-        return runs.outcome();
-    QStringList ids;
-    for (const auto &run : *runs) {
-        ids << run.left;
-        if (run.undone)
-            ids << run.ids;
-    }
-    return ids;
-}
-
 // Whether an agent may decide a suggestion in the owner's place. Its text must be one an audit may read,
 // and nothing about it may call for the owner.
 Result<bool> decidable(Database &db, const Proposal &p, const QStringList &excludedAreas, const QStringList &kept)
@@ -732,11 +765,6 @@ Result<bool> decidable(Database &db, const Proposal &p, const QStringList &exclu
     if (!reasons)
         return reasons.outcome();
     return reasons->isEmpty();
-}
-
-QString checkKey(qint64 id)
-{
-    return "check/" + QString::number(id);
 }
 
 bool decidable(const NoteFinding &f, const QStringList &excludedAreas, const QStringList &kept)
@@ -848,6 +876,9 @@ Result<QJsonObject> auditSuggestions(Database &db)
     const auto proposals = everyProposal(store);
     if (!open || !proposals)
         return !open ? open.outcome() : proposals.outcome();
+    const auto left = notesLeft(db);
+    if (!left)
+        return left.outcome();
     QJsonArray checks;
     int moreChecks = 0;
     for (const auto &f : *open) {
@@ -866,7 +897,7 @@ Result<QJsonObject> auditSuggestions(Database &db)
         for (const auto *m : {&f.note, f.other ? &*f.other : nullptr}) {
             if (!m)
                 continue;
-            const auto note = noteRow(db, store, *proposals, *m);
+            const auto note = noteRow(db, store, *proposals, *left, *m);
             if (!note)
                 return note.outcome();
             notes.append(*note);

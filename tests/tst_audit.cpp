@@ -361,6 +361,12 @@ class AuditTest : public QObject
         // The advice names the note to archive.
         QCOMPARE(found.advice, found.note.id == a.id ? found.other->id : found.note.id);
         QCOMPARE((*auditSuggestions(f.db))["checks"].toArray().size(), 0);
+        // The full audit doesn't ask the owner about the same notes again, unless they are there to approve it.
+        QVERIFY((*auditNotes(f.db, {}, false))[0].toObject()["hold"].toString().contains("waiting in Activity"));
+        const auto p = plan({finding({archive(a)})});
+        QCOMPARE(state(applied(f, p, automatic())), "skipped");
+        QCOMPARE((*auditSuggestions(f.db))["for_user"].toInt(), 1);
+        QCOMPARE(state(applied(f, p, approved())), "saved");
     }
     void correctingANoteEndsItsCheck()
     {
