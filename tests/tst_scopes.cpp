@@ -1121,6 +1121,13 @@ void ScopesTest::usableAreas_data()
     QTest::newRow("denied above, own name") << QStringList{"work/client"} << QStringList{"work"} << "work/client" << false;
     QTest::newRow("the same repository denied") << QStringList{"projects/<repo>"} << QStringList{"projects/<repo>"} << "projects/tasker" << false;
     QTest::newRow("part of a repository denied") << QStringList{"work/<repo>"} << QStringList{"work/<repo>/hr"} << "work/api/hr" << false;
+    // No folder turns into these repository names.
+    const QStringList perRepo{"projects/<repo>"};
+    QTest::newRow("repository ending in a hyphen") << perRepo << none << "projects/tasker-" << false;
+    QTest::newRow("longest repository name") << perRepo << none << "projects/" + QString(60, 'a') << true;
+    QTest::newRow("repository name too long") << perRepo << none << "projects/" + QString(61, 'a') << false;
+    QTest::newRow("name twice") << QStringList{"projects/<repo>-<repo>"} << none << "projects/my-app-my-app" << true;
+    QTest::newRow("two names") << QStringList{"projects/<repo>-<repo>"} << none << "projects/my-app-other" << false;
     // A bare <repo> matches any word, so it names nothing.
     QTest::newRow("bare repository") << QStringList{"<repo>"} << none << "tasker" << true;
     QTest::newRow("bare repository, typo") << QStringList{"<repo>"} << none << "projects/tasker" << false;

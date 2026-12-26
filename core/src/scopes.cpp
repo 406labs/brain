@@ -221,16 +221,22 @@ int depth(const QString &areaName)
     return areaName == kEveryArea ? -1 : int(areaName.size());
 }
 
-// The repository names under which an entry could cover `areaName`: work/<repo> covers work/api/docs
-// in the repository api.
-QStringList reposReaching(const QString &entry, const QString &areaName)
+// The repository in which an entry covers `areaName`, or empty if there is none: work/<repo> covers
+// work/api/docs in the repository api.
+QString repoReaching(const QString &entry, const QString &areaName)
 {
     if (!entry.contains(kRepoToken))
         return {};
     const QString candidate = areaName.section(QLatin1Char('/'), 0, entry.count(QLatin1Char('/')));
-    const QString pattern = QRegularExpression::escape(entry).replace(
-        QRegularExpression::escape(kRepoToken), QStringLiteral("([a-z0-9][a-z0-9._-]*)"));
-    return QRegularExpression(QRegularExpression::anchoredPattern(pattern)).match(candidate).capturedTexts().mid(1);
+    // Every <repo> in one entry stands for the same name.
+    QString pattern = QRegularExpression::escape(entry);
+    const QString token = QRegularExpression::escape(kRepoToken);
+    pattern.replace(pattern.indexOf(token), token.size(), QStringLiteral("([a-z0-9][a-z0-9._-]*)"));
+    pattern.replace(token, QStringLiteral("\\1"));
+    const QString name = QRegularExpression(QRegularExpression::anchoredPattern(pattern)).match(candidate).captured(1);
+    // Folder names are cleaned up and cut to length, so some names belong to no repository. The
+    // added letter keeps a name that was cut right after a hyphen.
+    return areaSegment(name) == name || areaSegment(name + QLatin1Char('x')) == name ? name : QString();
 }
 
 // ---- patterns
@@ -627,7 +633,7 @@ Outcome Scopes::checkArea(const QString &areaName)
         folder.path = rule.pattern = QStringLiteral("/folder");
         QStringList repos{QString()};
         for (const QString &entry : std::as_const(rule.areasAllowed))
-            repos << reposReaching(entry, areaName);
+            repos << repoReaching(entry, areaName);
         // An entry names an area only if its top level is spelled out.
         ScopeRule named = rule;
         named.areasAllowed.removeIf([](const QString &entry) {
