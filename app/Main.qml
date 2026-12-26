@@ -268,6 +268,9 @@ ApplicationWindow {
     // The same for suggestions beside a similar note, by the card's check.
     property string similarAdvice: "{}"
     readonly property var similarPicks: JSON.parse(similarAdvice)
+    // Text the owner opened. Kept here because a refresh rebuilds the cards.
+    property var unfolded: ({})
+    function unfold(key) { unfolded = Object.assign({}, unfolded, {[key]: !unfolded[key]}) }
     // Suggestions waiting for a decision, for the Activity header.
     property int suggestionCount: 0
     property bool editing: false
@@ -602,9 +605,22 @@ ApplicationWindow {
         view.positionViewAtIndex(index, ListView.Beginning);
         const item = view.itemAtIndex(index);
         if (item && found >= 0 && mark.offset > 0) {
-            view.contentY = item.y + Math.min(mark.offset, item.height - 1);
-            view.returnToBounds();
+            const place = () => {
+                view.contentY = item.y + Math.min(mark.offset, item.height - 1);
+                view.returnToBounds();
+            };
+            place();
+            // A rebuilt card gets its full height only when the window lays it out for the next frame.
+            if (view.contentY < item.y + mark.offset)
+                settle = { view, item, index, place };
         }
+    }
+    property var settle: null
+    onAfterAnimating: {
+        if (!settle) return;
+        const { view, item, index, place } = settle;
+        settle = null;
+        if (item && view.itemAtIndex(index) === item) place();
     }
     // Pending suggestions and recent saves, each keyed by the Activity group it belongs to.
     function activityRows() {
@@ -2189,14 +2205,14 @@ ApplicationWindow {
                                 // What an edit or a replacement would change. A forget's own text is already that note's.
                                 readonly property string before: !savedView && m.target_id && m.previous?.body !== m.body ? m.previous?.body || "" : ""
                                 // Text folds only when that hides a good part of it.
-                                property bool open: false
+                                readonly property bool open: !!unfolded[m.id]
                                 readonly property int foldAbove: 6
                                 readonly property bool foldsText: !comparing && wholeText.lineCount > foldAbove
                                 readonly property bool foldsBefore: wholeBefore.lineCount > foldAbove
                                 width: ListView.view.width - 12
                                 spacing: 9
                                 Text { id: wholeText; visible: false; width: suggestion.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; font.pixelSize: 15; text: excerpt(suggestion.m) }
-                                Text { id: wholeBefore; visible: false; width: suggestion.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; font: beforeText.font; text: beforeText.text }
+                                Text { id: wholeBefore; visible: false; width: suggestion.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; font: beforeText.font; text: suggestion.before }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     Layout.topMargin: 9
@@ -2244,7 +2260,8 @@ ApplicationWindow {
                                         Layout.topMargin: 4
                                         spacing: 10
                                         // Long notes start at their first lines; both panels expand together.
-                                        property bool full: false
+                                        readonly property string key: suggestion.m.id + "/" + modelData.otherId
+                                        readonly property bool full: !!unfolded[key]
                                         property bool cutMine: false
                                         property bool cutTheirs: false
                                         readonly property var pick: similarPicks[modelData.check] || {}
@@ -2262,7 +2279,7 @@ ApplicationWindow {
                                                 visible: alike.full || alike.cutMine || alike.cutTheirs
                                                 quiet: true
                                                 text: alike.full ? "Show less" : "Show full notes"
-                                                onClicked: alike.full = !alike.full
+                                                onClicked: unfold(alike.key)
                                             }
                                         }
                                         // New on the left (top when narrow), saved on the right, so the
@@ -2434,7 +2451,7 @@ ApplicationWindow {
                                         quiet: true
                                         objectName: "details-" + suggestion.m.id
                                         text: suggestion.open ? "Show less" : "Show more"
-                                        onClicked: suggestion.open = !suggestion.open
+                                        onClicked: unfold(suggestion.m.id)
                                     }
                                     Item {
                                         Layout.fillWidth: true

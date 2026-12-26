@@ -4344,6 +4344,36 @@ class WindowTest : public QObject
         QTRY_VERIFY(find("full-" + lengthy));
         QVERIFY(!find("preview-" + lengthy));
     }
+    void foldsReplacedTextOverSixLines()
+    {
+        for (int lines : {5, 6, 7}) {
+            TestStore f;
+            Window w;
+            QVERIFY(w.open());
+            QStringList text;
+            for (int i = 0; i < lines; ++i)
+                text << QString("Row %1 has beans.").arg(QChar('a' + i));
+            auto old = f.store->create(draft(text.join('\n'), "project/garden"), theUser());
+            VERIFY_OK(old);
+            auto r = addRequest("Every row has peas now.", "project/garden");
+            r.action = ProposalAction::Supersede;
+            r.targetId = old->id;
+            auto p = f.store->propose(r, Actor::forAgent("claude", "garden"));
+            VERIFY_OK(p);
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("brain", &w);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(root && QTest::qWaitForWindowExposed(root));
+            QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+            const auto shown = [&](const QString &name) { auto i = visualItem(root, name); return i && i->isVisible() ? i : nullptr; };
+            QTRY_VERIFY(shown("before-" + p->id));
+            QTest::qWait(50);
+            QCOMPARE(!!shown("details-" + p->id), lines > 6);
+            QCOMPARE(shown("before-" + p->id)->property("truncated").toBool(), lines > 6);
+        }
+    }
     void similarAdviceNeverMovesAChoice()
     {
         TestStore f;
@@ -4420,11 +4450,23 @@ class WindowTest : public QObject
             if (!shots.isEmpty())
                 QVERIFY(root->grabWindow().save(QDir(shots).filePath("similar-" + a.choice + ".png")));
         }
-        // Dropped with the note's next edit, still in place.
-        VERIFY_OK(f.db.exec("DELETE FROM similar_advice"));
-        QTRY_VERIFY_WITH_TIMEOUT(!find("similarAdvice"), 6000);
+        // Rebuilding the cards, as a pick for another finding does, keeps the text open and the place.
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(p->id)), Q_ARG(QVariant, QVariant(true))));
         QTest::qWait(150);
         QCOMPARE(places(), before);
+        QVERIFY(!find("similarMine")->property("truncated").toBool());
+        // Another window edits the note: the pick goes, the new text shows, and a new pick appears.
+        MemoryFields edit;
+        edit.body = plan + " The gate squeaks.";
+        VERIFY_OK(f.store->update(old->id, 1, edit, theUser()));
+        QTRY_VERIFY_WITH_TIMEOUT(find("similarTheirs") && find("similarTheirs")->property("text").toString().endsWith("The gate squeaks."), 6000);
+        QVERIFY(!find("similarAdvice") && highlighted().isEmpty());
+        VERIFY_OK(adviseSimilar(f.db, similarCheck(p->id, similarNotes(f.db, *p)->first()), "dismiss", "It has the gate.", "codex"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("similarAdviceWhy") && find("similarAdviceWhy")->property("text").toString() == "It has the gate.", 6000);
+        QCOMPARE(highlighted(), QStringList{"similarDismiss"});
+        // The note is a little longer now; the owner still reads the same part of the card.
+        QCOMPARE(list->property("contentY").toDouble(), bottom);
+        list->setProperty("contentY", list->property("contentHeight").toDouble() - list->height());
         QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
         click("similarBoth");
         QTRY_COMPARE(f.store->proposal(p->id)->status, ProposalStatus::Accepted);

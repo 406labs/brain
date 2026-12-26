@@ -1011,6 +1011,107 @@ class LearningTest : public QObject
         QCOMPARE(f.store->proposals(all)->size(), 1);
         QCOMPARE(learner.status(910)["queued"].toInt(), 0);
     }
+    // One agent-run turn through capture and extraction, under routine saving.
+    void agentTurn(TestStore &f, const QString &folder, const QString &request, const QString &reply, const QJsonObject &result,
+                   int *runs = nullptr)
+    {
+        Learning learner(f.db, "claude");
+        VERIFY_OK(learner.configure("enable"));
+        VERIFY_OK(learner.configure("routine"));
+        auto turn = payload();
+        turn["cwd"] = folder;
+        turn["prompt_id"] = "one";
+        turn["prompt"] = fromAgent(request);
+        turn["last_assistant_message"] = reply;
+        VERIFY_OK(learner.capture(turn, false, 100, "mcp:launch:05e426ac"));
+        VERIFY_OK(learner.capture(turn, true, 101, "mcp:launch:05e426ac"));
+        Extractor worker{[] { return Allowance{}; }, [&](QJsonArray) {
+            if (runs)
+                ++*runs;
+            return result;
+        }, "claude"};
+        VERIFY_OK(learner.process(worker, 900));
+    }
+    void agentThreadsNeedReplyEvidence_data()
+    {
+        QTest::addColumn<QString>("title");
+        QTest::addColumn<QString>("body");
+        QTest::addColumn<QString>("quote");
+        QTest::addColumn<int>("proposed");
+        QTest::addColumn<int>("saved");
+        const QString said = "The pump stalls because the relay opens before the valve.";
+        const QString asked = "The pump stalls because its fuse is loose.";
+        QTest::newRow("reply") << "The pump" << said << said << 1 << 1;
+        QTest::newRow("request only") << "The pump" << asked << asked << 0 << 0;
+        QTest::newRow("no quote") << "The pump" << said << "" << 0 << 0;
+        QTest::newRow("prefers") << "Tabs" << "The user prefers tabs for orchard files." << said << 0 << 0;
+        QTest::newRow("passive") << "Tabs" << "Tabs are preferred in orchard files." << said << 0 << 0;
+        QTest::newRow("asked") << "Reviews" << "The owner has explicitly asked for two reviews." << said << 0 << 0;
+        QTest::newRow("title") << "The user wants tabs" << "Orchard files are indented with tabs." << said << 0 << 0;
+        QTest::newRow("spanish") << "Tabs" << "El usuario prefiere tabuladores en los archivos." << said << 0 << 0;
+        // About an app's user, or maybe the owner: it waits for a decision.
+        QTest::newRow("app user") << "Logout" << "The user is logged out when the token expires." << said << 1 << 0;
+        QTest::newRow("compound") << "User tokens" << "User token refresh requires a second call." << said << 1 << 1;
+    }
+    void agentThreadsNeedReplyEvidence()
+    {
+        QFETCH(QString, title);
+        QFETCH(QString, body);
+        QFETCH(QString, quote);
+        TestStore f;
+        const auto project = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(project + "/.git"));
+        auto o = note(body);
+        o["title"] = title;
+        o["kind"] = "fact";
+        o["quote"] = quote;
+        agentTurn(f, project, "Check this. The pump stalls because its fuse is loose.",
+                  finding("The fuse is fine. The pump stalls because the relay opens before the valve."), {{"memories", QJsonArray{o}}});
+        ProposalFilter all;
+        all.status.reset();
+        QTEST(int(f.store->proposals(all)->size()), "proposed");
+        QTEST(int(f.store->list()->size()), "saved");
+    }
+    void agentThreadsNeedAProject()
+    {
+        TestStore f;
+        const auto plain = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(plain));
+        const QString cause = "The pump stalls because the relay opens before the valve.";
+        auto o = note(cause);
+        o["kind"] = "fact";
+        o["quote"] = cause;
+        int runs = 0;
+        agentTurn(f, plain, "Find the cause.", finding(cause), {{"memories", QJsonArray{o}}}, &runs);
+        QCOMPARE(runs, 0);
+        QVERIFY(f.store->proposals()->isEmpty() && f.store->list()->isEmpty());
+    }
+    void agentTurnsDoNotHideTheUsers()
+    {
+        TestStore f;
+        const auto project = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(project + "/.git"));
+        const auto reply = finding("The pump stalls because the relay opens before the valve.");
+        int runs = 0;
+        agentTurn(f, project, "Why does the pump stall?", reply, {{"memories", QJsonArray{}}}, &runs);
+        QCOMPARE(runs, 1);
+        Learning learner(f.db, "claude");
+        auto turn = payload();
+        turn["session_id"] = "mine";
+        turn["prompt_id"] = "one";
+        turn["cwd"] = project;
+        turn["prompt"] = "Why does the pump stall?";
+        turn["last_assistant_message"] = reply;
+        VERIFY_OK(learner.capture(turn, false, 1000));
+        VERIFY_OK(learner.capture(turn, true, 1001));
+        Extractor worker{[] { return Allowance{}; }, [&](QJsonArray input) {
+            ++runs;
+            [&] { QVERIFY(!input[0].toObject().contains("agent_thread")); }();
+            return QJsonObject{{"memories", QJsonArray{}}};
+        }, "claude"};
+        VERIFY_OK(learner.process(worker, 2000));
+        QCOMPARE(runs, 2);
+    }
     void extractionPromptDoesNotInviteEmptyRuns()
     {
         // Short sessions still hold settled decisions; an "empty when unsure" rule made one extractor skip them.

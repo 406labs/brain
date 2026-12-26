@@ -472,8 +472,9 @@ Outcome Learning::capture(const QJsonObject &p, bool completed, qint64 now, cons
     if (turn.isEmpty())
         return countEvents(db, key("capture/missing_id"), 1);
     const auto project = safeProject(p["cwd"].toString());
-    // What agents tell each other is only kept as project knowledge.
-    if (byAgent && (project == "Personal" || project == unverified + "Personal"))
+    // What agents tell each other is only kept as project knowledge, and a plain folder's name is no project.
+    if (byAgent && (project == "Personal" || project == unverified + "Personal" ||
+                    (!project.startsWith(unverified) && Scopes::resolve(p["cwd"].toString()).projectPath().isEmpty())))
         return {};
     Transaction tx(db);
     BRAIN_TRY(tx.status());
@@ -865,8 +866,10 @@ Outcome Learning::process(Extractor provider, qint64 now)
         auto prompt = ownWords(rows.text(1)), reply = rows.text(2);
         if (size + prompt.size() + reply.size() > 14000)
             break;
+        // The same words mean more from the user, so an agent's turn must not mark theirs as seen.
         auto digest = QString::fromLatin1(
-            QCryptographicHash::hash(project.toUtf8() + '\0' + prompt.toUtf8() + '\0' + reply.toUtf8(), QCryptographicHash::Sha256)
+            QCryptographicHash::hash((byAgent ? QByteArray("agent\0", 6) : QByteArray()) + project.toUtf8() + '\0' +
+                                         prompt.toUtf8() + '\0' + reply.toUtf8(), QCryptographicHash::Sha256)
                 .toHex());
         digest.prepend(spec->settingPrefix);
         auto known = db.prepare("SELECT 1 FROM learning_seen WHERE digest=?");
@@ -914,15 +917,19 @@ Outcome Learning::process(Extractor provider, qint64 now)
     };
     return metered(provider, now, prepare, LearningWork::Chat, [&](qint64 run, const QJsonObject &extracted) -> Outcome {
         const auto memories = extracted["memories"].toArray();
+        const auto areaName = "project/" + projectName.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
         for (const auto &item : extracted["outdated"].toArray()) {
             const auto o = item.toObject();
             const auto quote = o["quote"].toString().trimmed();
             const int index = o["note"].toInt() - 1;
             // As with new memories, only words that are really in the conversation count as evidence.
             const bool said = quote.size() >= 15 && std::any_of(input.cbegin(), input.cend(), [&](const QJsonValue &turn) {
-                return turn["question"].toString().contains(quote) || turn["reply"].toString().contains(quote);
+                return (!byAgent && turn["question"].toString().contains(quote)) || turn["reply"].toString().contains(quote);
             });
-            if (said && index >= 0 && index < shown.size())
+            // The finding shows its quote wherever the note is readable, so an agent's thread only
+            // speaks about its own project's notes.
+            const bool about = !byAgent || (!uncertain && index >= 0 && index < shown.size() && shown[index].area == areaName);
+            if (said && about && index >= 0 && index < shown.size())
                 BRAIN_TRY(NoteChecks(db).recordChat(shown[index], quote, o["reason"].toString(), agent, now));
         }
         const auto batch = "learn_" + QUuid::createUuid().toString(QUuid::Id128).left(14);
@@ -941,8 +948,6 @@ Outcome Learning::process(Extractor provider, qint64 now)
             p.fields.title = title;
             p.fields.body = body;
             p.fields.kind = *kind;
-            auto slug = projectName.toLower().replace(QRegularExpression("[^a-z0-9._/-]+"), "-");
-            const auto areaName = "project/" + slug;
             // Outside a project there is nothing narrower to file under.
             const bool global = o["scope"].toString() == "global" || projectName == "Personal";
             if (*kind == Kind::Preference && (global || globalPreference(body)))
@@ -962,22 +967,39 @@ Outcome Learning::process(Extractor provider, qint64 now)
             // An assistant saying "I prefer" must never become the user's preference.
             const bool preferenceLike =
                 *kind == Kind::Preference || preferenceLanguage.match(body.simplified()).hasMatch();
-            // Another agent wrote these requests. Nothing in them is the user's preference, and they
-            // say nothing about other projects.
-            if (byAgent) {
-                const bool knowledge = *kind == Kind::Fact || *kind == Kind::Decision || *kind == Kind::Procedure;
-                if (!knowledge || preferenceLike || !area::isValid(areaName))
-                    continue;
-                p.fields.area = areaName;
-            }
-            bool quoted = false, fromUser = false, sourced = false;
+            bool quoted = false, fromUser = false, sourced = false, replied = false;
             for (auto turn : input) {
                 const auto question = turn.toObject()["question"].toString();
                 quoted |= question == body;
                 if (quote.size() >= 15) {
                     fromUser |= question.contains(quote);
-                    sourced |= question.contains(quote) || turn.toObject()["reply"].toString().contains(quote);
+                    replied |= turn.toObject()["reply"].toString().contains(quote);
                 }
+            }
+            sourced = fromUser || replied;
+            // Another agent wrote these requests. Only a reply is evidence, nothing here says what the
+            // user wants, and nothing is known about other projects.
+            bool aboutUser = false;
+            if (byAgent) {
+                static const QRegularExpression wish(
+                    R"(\bprefer(?:s|red|ring|ence|ences|ably|ir|imos|encia|encias|ido|ida)?\b|\bprefier\w+|)"
+                    R"(\b(?:user|owner|usuario|dueño|propietario)['’]s (?:rules?|wish(?:es)?|choices?|decisions?)\b|)"
+                    R"(\b(?:user|owner|usuario|dueño|propietario) (?:(?:has|had|also|now|always|never|explicitly|usually|)"
+                    R"(does not|doesn['’]t|did not|didn['’]t|ha|no) ){0,2})"
+                    R"((?:wants?|wanted|likes?|liked|dislikes?|asked|requested|requires?|required|insists?|insisted|)"
+                    R"(decides?|decided|chose|chosen|approves?|approved|rejected|said|says|told|expects?|expected|)"
+                    R"(quiere|pidió|pedido|decidió|decidido|eligió|aprobó|dijo|dicho|espera)\b)",
+                    QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+                static const QRegularExpression person(
+                    R"(\b(?:the|el|la) (?:user|owner|usuario|dueño|propietario)\b|\b(?:wants|likes|dislikes|insists|quiere)\b)",
+                    QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+                const auto text = (title + "\n" + body).simplified();
+                const bool knowledge = *kind == Kind::Fact || *kind == Kind::Decision || *kind == Kind::Procedure;
+                if (!knowledge || preferenceLike || !replied || !area::isValid(areaName) || wish.match(text).hasMatch())
+                    continue;
+                // It can also be about an app's user, so the owner decides.
+                aboutUser = person.match(text).hasMatch();
+                p.fields.area = areaName;
             }
             const bool supported = preferenceLike ? quoted || fromUser : sourced;
             static const QRegularExpression preference("^(I prefer |I like |Prefiero |Me gusta )",
@@ -986,7 +1008,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
             const bool reviewed = o["review"].toBool(true) || o["change"].toBool(true);
             // Most notes: everything with real evidence that is not sensitive. Instruction-like
             // text, overlaps with saved notes and conflicting values stay in Suggestions below.
-            const bool routine = policy == "routine" && supported && *kind != Kind::Event;
+            const bool routine = policy == "routine" && supported && !aboutUser && *kind != Kind::Event;
             const bool candidate = !sensitive && (routine || (policy == "auto" && direct && !reviewed));
             // An auto-saved title reaches recall without a human checking it.
             // Keep a subject from the note, never an independent provider claim.

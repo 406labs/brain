@@ -168,7 +168,11 @@ A new suggestion that resembles a saved note asks the same kind of question, so 
 
 ### Learning and project attribution
 
-Brain skips known next-message prediction requests, context handoffs and T3 agent relays. Scheduled T3 tasks and automatic status updates get no recall on their prompts, and Brain excludes them from learning. An agent in a scheduled task can still run `brain search`. The next enabled worker run also clears recognized automated entries from the temporary queue. Saved notes and suggestions are unaffected. Recognition uses specific message prefixes and can miss future formats.
+Brain skips known next-message prediction requests, context handoffs and T3 agent relays. Scheduled T3 tasks and automatic status updates get no recall on their prompts, and Brain excludes them from learning.
+
+There is one exception: Claude threads that another agent starts in T3 Code. You rarely type there, so Brain learns from the replies to agent messages and status updates. The text of a status update is never stored or sent, and replies under 300 characters are skipped. Brain keeps only facts, decisions and procedures that a reply supports, files them under the thread's Git project, and never treats them as your preferences. Agent-started Codex threads are not covered.
+
+An agent in a scheduled task can still run `brain search`. The next enabled worker run also clears recognized automated entries from the temporary queue. Saved notes and suggestions are unaffected. Recognition uses specific message prefixes and can miss future formats.
 
 A final reply needs the same provider, session and turn ID as its prompt. A missing working folder on Stop keeps the project captured at submission. Relative paths and conflicting projects cannot complete a turn. Linked Git worktrees use the main checkout. If Git metadata is unavailable in a T3 checkout, Brain can suggest a project from the folder layout but keeps the resulting suggestion private and skips automatic saving. This fallback never grants folder access.
 

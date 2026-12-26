@@ -144,6 +144,18 @@ QString similarCheck(const QString &proposalId, const SimilarNote &note)
     return QStringLiteral("%1/%2/%3").arg(proposalId, note.id).arg(note.rev);
 }
 
+// The note an edit or a replacement would change, if the suggestion still fits it. Once that note
+// moves on, the suggestion can't be saved as it reads.
+static Result<bool> fitsTarget(Store &store, const Proposal &p)
+{
+    if (p.action == ProposalAction::Add || !p.targetId)
+        return true;
+    const auto target = store.get(*p.targetId);
+    if (!target)
+        return target.outcome().isNotFound() ? Result<bool>(false) : Result<bool>(target.outcome());
+    return target->status == MemoryStatus::Active && target->rev == p.targetRev.value_or(target->rev);
+}
+
 Result<QString> adviceReason(const QString &why, const QString &agent)
 {
     constexpr int limit = 300;
@@ -167,6 +179,8 @@ Result<QList<SimilarAdvice>> similarAdvice(Database &db)
     auto q = db.prepare("SELECT a.proposal_id,a.memory_id,a.memory_rev,a.choice,a.why,a.agent FROM similar_advice a "
                         "JOIN proposals p ON p.id=a.proposal_id AND p.status='pending' "
                         "JOIN memories m ON m.id=a.memory_id AND m.rev=a.memory_rev AND m.status='active' "
+                        "WHERE p.target_id IS NULL OR EXISTS(SELECT 1 FROM memories t WHERE t.id=p.target_id "
+                        "AND t.status='active' AND t.rev=coalesce(p.target_rev,t.rev)) "
                         "ORDER BY a.proposal_id,a.memory_id");
     while (q.next())
         list.append({similarCheck(q.text(0), {q.text(1), {}, {}, q.intValue(2)}), q.text(3), q.text(4), q.text(5)});
@@ -186,10 +200,14 @@ Outcome adviseSimilar(Database &db, const QString &check, const QString &choice,
     Transaction tx(db);
     BRAIN_TRY(tx.status());
     const auto gone = Outcome::notFound("No open suggestion has that check. It may be settled, or the saved note changed.");
-    const auto proposal = Store(db).proposal(check.section('/', 0, 0));
+    Store store(db);
+    const auto proposal = store.proposal(check.section('/', 0, 0));
     if (!proposal)
         return proposal.outcome().isNotFound() ? gone : proposal.outcome();
-    if (proposal->status != ProposalStatus::Pending)
+    const auto fits = fitsTarget(store, *proposal);
+    if (!fits)
+        return fits.outcome();
+    if (proposal->status != ProposalStatus::Pending || !*fits)
         return gone;
     const auto notes = similarNotes(db, *proposal);
     if (!notes)
@@ -225,8 +243,18 @@ Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(c
         const auto reasons = reviewReasons(db, p);
         if (!reasons)
             return reasons.outcome();
-        const bool readable = allows(p.effectiveArea) && p.fields.sensitivity != Sensitivity::Sealed &&
-                              (allowPrivate || !reasons->contains(review::sensitive()));
+        bool readable = allows(p.effectiveArea) && p.fields.sensitivity != Sensitivity::Sealed &&
+                        (allowPrivate || !reasons->contains(review::sensitive()));
+        // An edit says something about the note it changes, which can belong to another project.
+        if (p.action != ProposalAction::Add && p.targetId) {
+            const auto target = store.getForAgent(*p.targetId, allowPrivate);
+            if (!target && !target.outcome().isNotFound())
+                return target.outcome();
+            readable = readable && target && allows(target->area);
+        }
+        const auto fits = fitsTarget(store, p);
+        if (!fits)
+            return fits.outcome();
         for (const auto &n : *notes) {
             if (reasons->contains(review::conflictWith(n.id)))
                 continue;
@@ -238,6 +266,8 @@ Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(c
                     ++*outside;
                 continue;
             }
+            if (!*fits)
+                continue;
             SimilarCard card{p, n, note->area, similarCheck(p.id, n), {}};
             for (const auto &a : *advice)
                 if (a.check == card.check)
