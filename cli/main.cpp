@@ -49,7 +49,7 @@ const QMap<QString, QString> usage{
               "[--area A] [--agent NAME] — accept takes [--reviewed] [--on-behalf WHY] | reject ID... [--reason R] | "
               "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
-    {"checks", "[status|on|off]"},
+    {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (advice for the user, who decides in Activity)"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
     {"budget", "[--session-start-bytes N] [--prompt-bytes N] [--prompt-memories N] [--session-bytes N] | reset"},
     {"backup", ""},
@@ -639,14 +639,43 @@ QJsonValue run(QString cmd, Args &a)
         return take(stats.report(a.number("limit", 10), a.number("days", 30)));
     }
     if (cmd == "checks") {
-        a.allow();
         NoteChecks checks(db);
+        // A finding quotes its notes, so a folder sees only those it could read with `brain get`.
+        const auto scope = take(scopes.decide(a.opt("cwd", QDir::currentPath())));
+        const auto allows = [&](const QString &area) { return scope.allows(area); };
+        if (a.words.value(0) == "recommend") {
+            a.pop();
+            a.allow({"keep", "why", "agent", "cwd"});
+            const auto id = a.one().toLongLong();
+            const auto keep = a.opt("keep");
+            require(id > 0 && !keep.isEmpty() && a.has("why"));
+            const auto open = take(checks.open());
+            const auto f = std::find_if(open.cbegin(), open.cend(), [&](const auto &x) {
+                return x.id == id && allows(x.note.area) && (!x.other || allows(x.other->area));
+            });
+            if (f == open.cend())
+                throw Outcome::notFound("No open finding has that number here. Run brain checks again: it may be "
+                                        "settled, changed or in another project.");
+            // The user reads what stays, while settling names what goes.
+            const QString choice = f->other ? keep == "both"            ? QString("keep")
+                                              : keep == f->note.id      ? f->other->id
+                                              : keep == f->other->id    ? f->note.id
+                                                                        : QString()
+                                   : keep == f->note.id ? QString("keep")
+                                   : keep == "none"     ? f->note.id
+                                                        : QString();
+            check(checks.advise(id, choice, Args::input(a.opt("why")),
+                                a.opt("agent", qEnvironmentVariable("BRAIN_AGENT", detectedAgent()))));
+            return take(checks.status(allows));
+        }
+        a.allow({"cwd", "all"});
+        require(!a.has("cwd") || !a.has("all"));
         const auto op = a.words.isEmpty() ? QString("status") : a.one();
         if (op == "on" || op == "off")
             check(checks.setEnabled(op == "on"));
         else
             require(op == "status");
-        return take(checks.status());
+        return take(a.has("all") ? checks.status() : checks.status(allows));
     }
     if (cmd == "backup" || cmd == "reindex" || cmd == "doctor") {
         a.allow();

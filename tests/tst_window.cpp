@@ -3704,6 +3704,40 @@ class WindowTest : public QObject
             QTest::qWait(150);
             QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheck.png")));
         }
+        // An agent can recommend a side. The open card picks it up, and the owner still decides.
+        QVERIFY(!find("noteCheckAdvice") && !find("noteCheckKeep0")->property("primary").toBool());
+        click("copyReviewPrompt");
+        const auto prompt = QGuiApplication::clipboard()->text();
+        QVERIFY(prompt.contains("checks recommend CHECK --keep ID") && prompt.contains("Do not edit or archive any note"));
+        const auto finding = checks.open()->first();
+        const QStringList choices{"noteCheckKeep0", "noteCheckKeep1", "noteCheckBoth"};
+        const auto places = [&] {
+            QList<QRectF> list;
+            for (const auto &name : choices)
+                list << find(name)->mapRectToScene(find(name)->boundingRect());
+            return list;
+        };
+        const auto before = places();
+        const auto why = QString("The code merges on green. ").repeated(11).trimmed();
+        VERIFY_OK(checks.advise(finding.id, finding.other->id, why, "codex"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdvice"), 6000);
+        QCOMPARE(find("noteCheckAdvice")->property("text").toString(), "Codex recommends keeping only “" + finding.note.title.chopped(1) + "”.");
+        QCOMPARE(find("noteCheckAdviceWhy")->property("text").toString(), why);
+        // It arrived by itself, so no choice may have moved under the pointer.
+        QTest::qWait(150);
+        QCOMPARE(places(), before);
+        VERIFY_OK(checks.advise(finding.id, finding.other->id, why, "claude"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdvice")->property("text").toString().startsWith("Claude recommends"), 6000);
+        QVERIFY(find("noteCheckKeep0")->property("primary").toBool());
+        QVERIFY(!find("noteCheckKeep1")->property("primary").toBool() && !find("noteCheckBoth")->property("primary").toBool());
+        QCOMPARE(w.pending(), 1);
+        if (!shots.isEmpty()) {
+            QTest::qWait(150);
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheckAdvice.png")));
+        }
+        VERIFY_OK(checks.advise(finding.id, "keep", "They cover different branches.", "someone"));
+        QTRY_COMPARE_WITH_TIMEOUT(find("noteCheckAdvice")->property("text").toString(), "An agent recommends keeping both.", 6000);
+        QVERIFY(find("noteCheckBoth")->property("primary").toBool() && !find("noteCheckKeep0")->property("primary").toBool());
         click("noteCheckBoth");
         QTRY_COMPARE(w.pending(), 0);
         QTRY_VERIFY(!find("noteCheckCard"));
@@ -3729,6 +3763,10 @@ class WindowTest : public QObject
         QTRY_VERIFY(find("noteCheckChat"));
         QVERIFY(find("noteCheckChat")->property("text").toString().contains("we stopped merging that way"));
         QVERIFY(!find("noteCheckSide1"));
+        VERIFY_OK(checks.advise(checks.open()->first().id, kept, "The chat replaced it.", "claude"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdvice"), 6000);
+        QCOMPARE(find("noteCheckAdvice")->property("text").toString(), "Claude recommends archiving this note.");
+        QVERIFY(find("noteCheckKeep0")->property("primary").toBool() && !find("noteCheckBoth")->property("primary").toBool());
         click("noteCheckEdit0");
         QTRY_VERIFY(root->property("editing").toBool());
         QCOMPARE(root->property("current").toMap()["id"].toString(), kept);

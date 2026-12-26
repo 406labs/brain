@@ -270,6 +270,29 @@ CREATE TABLE note_checks(
 CREATE UNIQUE INDEX note_checks_pair ON note_checks(note_id, coalesce(other_id, ''));
 CREATE INDEX note_checks_other ON note_checks(other_id);
 )sql"},
+        {9, R"sql(
+-- What an agent recommends for a finding: 'keep', or the id of the note to archive. It only advises,
+-- and only on the two revisions it read. Agents name a finding by its id, so AUTOINCREMENT keeps a
+-- deleted finding's id from going to another one. Adding that takes a new table.
+CREATE TABLE note_checks_new(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  note_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE, note_hash TEXT NOT NULL,
+  other_id TEXT REFERENCES memories(id) ON DELETE CASCADE, other_hash TEXT NOT NULL DEFAULT '',
+  verdict TEXT NOT NULL CHECK(verdict IN ('fine','conflict','outdated','duplicate')),
+  stale_id TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+  quote TEXT NOT NULL DEFAULT '', other_quote TEXT NOT NULL DEFAULT '',
+  agent TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('unread','suspected','doubtful','open','settled')),
+  attempts INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL,
+  advice TEXT NOT NULL DEFAULT '', advice_why TEXT NOT NULL DEFAULT '', advice_agent TEXT NOT NULL DEFAULT '',
+  advice_rev INTEGER NOT NULL DEFAULT 0, advice_other_rev INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO note_checks_new(id,note_id,note_hash,other_id,other_hash,verdict,stale_id,reason,quote,other_quote,agent,state,attempts,checked_at)
+SELECT id,note_id,note_hash,other_id,other_hash,verdict,stale_id,reason,quote,other_quote,agent,state,attempts,checked_at FROM note_checks;
+DROP TABLE note_checks;
+ALTER TABLE note_checks_new RENAME TO note_checks;
+CREATE UNIQUE INDEX note_checks_pair ON note_checks(note_id, coalesce(other_id, ''));
+CREATE INDEX note_checks_other ON note_checks(other_id);
+)sql"},
     };
     return list;
 }

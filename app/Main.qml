@@ -263,6 +263,8 @@ ApplicationWindow {
     property var libraryHints: ({})
     readonly property var currentHint: page === 0 && detailOpen && !editing ? libraryHints[current.id] : null
     property int pending: 0
+    // The agents' recommendations Activity shows now.
+    property string recommendations: ""
     // Suggestions waiting for a decision, for the Activity header.
     property int suggestionCount: 0
     property bool editing: false
@@ -483,6 +485,15 @@ ApplicationWindow {
         toast.open();
         refresh("", true);
     }
+    // What an agent recommends for a finding. It never decides: the matching button only stands out.
+    function adviceText(check) {
+        if (!check.advice) return "";
+        const by = (check.adviceAgent ? caption(check.adviceAgent) : "An agent") + " recommends ";
+        const sides = check.sides;
+        if (sides.length < 2) return by + (check.advice === "keep" ? "keeping this note." : "archiving this note.");
+        if (check.advice === "keep") return by + "keeping both.";
+        return by + "keeping only “" + sides.find(s => s.id !== check.advice).title.replace(/\.$/, "") + "”.";
+    }
     function settleCheck(m, choice) {
         const sides = m.check.sides;
         if (brain.settleCheck(m.id, choice, sides[0].rev, sides[1]?.rev || 0)) {
@@ -607,8 +618,10 @@ ApplicationWindow {
         const oldIndex = groups.findIndex(g => g.key === groupKey);
         const notes = keepPlace ? anchor(reviewList, session.items, "id") : null;
         const sidebar = keepPlace ? anchor(groupList, groups, "key") : null;
-        if (inbox)
+        if (inbox) {
             pending = brain.pending();
+            recommendations = brain.recommendations();
+        }
         if (page === 0 && !searching) {
             const rows = brain.browse(false,"active","")
             keepColors(rows)
@@ -956,7 +969,8 @@ ApplicationWindow {
             readLearning();
             if ((page===0 || !visible) && !editing && !exportPicker.visible && !fileText.visible && brain.libraryChanged()) refresh(current.id)
             let value = brain.pending();
-            if (value !== pending && inbox && !editing)
+            const advice = inbox ? brain.recommendations() : recommendations;
+            if ((value !== pending || advice !== recommendations) && inbox && !editing)
                 refresh(current.id, inbox);
             pending = value;
         }
@@ -1909,6 +1923,13 @@ ApplicationWindow {
                                 onClicked: undoBatch(session.items[0].import_batch_id)
                             }
                             Btn {
+                                objectName: "copyReviewPrompt"
+                                visible: !!session.items[0]?.check
+                                text: "Copy review prompt"
+                                quiet: true
+                                onClicked: brain.copy("decide")
+                            }
+                            Btn {
                                 objectName: "undoReceipt"
                                 visible: savedView && session.batch.startsWith("session:") && !session.items[0]?.import_batch_id
                                 text: "Undo batch"
@@ -1921,7 +1942,7 @@ ApplicationWindow {
                             text: reviewMode === 2 ? "Headings, keywords and references from an import that didn’t become notes. Dismiss any you don’t need."
                                 : savedView ? (session.acceptedBy === "agent" && session.items[0]?.decidedReason ? caption(session.items[0].decidedReason) + ". " : "") +
                                               (session.items.some(m => m.canUndoSave) ? "Undo save moves just that note to Archive." : "These memories are in your library.")
-                                : session.items[0]?.check ? "Agents keep using " + (session.items[0].check.sides.length > 1 ? "both notes" : "this note") + " until you decide."
+                                : session.items[0]?.check ? "Agents keep using " + (session.items[0].check.sides.length > 1 ? "both notes" : "this note") + " until you decide. Not sure? Paste the review prompt into an agent in this project."
                                 : session.section === "needs" ? "This needs your own decision before agents can use it."
                                 : session.imported ? "Agents can’t use these until you save them."
                                 : ""
@@ -2081,10 +2102,13 @@ ApplicationWindow {
                                                 }
                                                 Item { Layout.fillHeight: true }
                                                 Btn {
+                                                    // Settling names the note that goes.
+                                                    readonly property string goes: checked.other ? checked.other.id : checked.modelData.id
                                                     objectName: "noteCheckKeep" + checked.index
                                                     Layout.topMargin: 6
+                                                    primary: checkCard.check.advice === goes
                                                     text: checked.other ? "Keep only this" : "Archive note"
-                                                    onClicked: settleCheck(checkCard.m, checked.other ? checked.other.id : checked.modelData.id)
+                                                    onClicked: settleCheck(checkCard.m, goes)
                                                 }
                                             }
                                         }
@@ -2094,9 +2118,34 @@ ApplicationWindow {
                                     objectName: "noteCheckBoth"
                                     Layout.alignment: Qt.AlignHCenter
                                     Layout.bottomMargin: 12
+                                    primary: checkCard.check.advice === "keep"
                                     text: (checkCard.check.sides || []).length > 1 ? "Both are right" : "Still right"
                                     onClicked: settleCheck(checkCard.m, "keep")
                                 }
+                            }
+                        }
+                        // Below the choices and outside the scrolling part: it can arrive while the owner is
+                        // about to click, so it must not move a button.
+                        ColumnLayout {
+                            visible: checkCard.visible && !!checkCard.check.advice
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Rule {}
+                            Txt {
+                                objectName: "noteCheckAdvice"
+                                Layout.fillWidth: true
+                                Layout.topMargin: 6
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                font.weight: Font.DemiBold
+                                text: parent.visible ? adviceText(checkCard.check) : ""
+                            }
+                            Txt {
+                                objectName: "noteCheckAdviceWhy"
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: checkCard.check.adviceWhy || ""
                             }
                         }
                         ListView {

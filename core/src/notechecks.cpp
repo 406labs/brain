@@ -19,6 +19,7 @@ const QString kEnabledKey = QStringLiteral("checks/enabled");
 // Conflicts seen in practice sat within a note's four nearest neighbours, from either side.
 constexpr int kNeighbours = 4;
 constexpr int kPassage = 8;
+constexpr int kAdvice = 300;
 constexpr qint64 kKeptFor = 30 * 86400;
 
 // The exact text: contentHash ignores case, which matters in a path or a command. Moving a note to
@@ -367,7 +368,9 @@ Result<QList<NoteFinding>> NoteChecks::open(bool hints)
 {
     QList<NoteFinding> found;
     auto rows = m_db.prepare("SELECT c.id,c.note_id,c.note_hash,coalesce(c.other_id,''),c.other_hash,c.verdict,c.stale_id,"
-                             "c.reason,c.quote,c.other_quote,c.agent,c.checked_at,c.state='open' FROM note_checks c "
+                             "c.reason,c.quote,c.other_quote,c.agent,c.checked_at,c.state='open',c.advice,c.advice_why,c.advice_agent,"
+                             "c.advice_rev,c.advice_other_rev "
+                             "FROM note_checks c "
                              "WHERE c.state='open' OR (?1 AND c.state IN ('suspected','doubtful')) "
                              "ORDER BY c.checked_at DESC, c.id DESC");
     rows.bind(1, int(hints));
@@ -396,6 +399,11 @@ Result<QList<NoteFinding>> NoteChecks::open(bool hints)
         f.agent = rows.text(10);
         f.at = rows.int64Value(11);
         f.confirmed = rows.intValue(12);
+        if (f.note.rev == rows.intValue(16) && (f.other ? f.other->rev : 0) == rows.intValue(17)) {
+            f.advice = rows.text(13);
+            f.adviceWhy = rows.text(14);
+            f.adviceAgent = rows.text(15);
+        }
         found.append(f);
     }
     BRAIN_TRY(rows.outcome());
@@ -424,7 +432,38 @@ Outcome NoteChecks::settle(qint64 id, const QString &choice, int noteRev, int ot
     return tx.commit();
 }
 
-Result<QJsonObject> NoteChecks::status()
+Outcome NoteChecks::advise(qint64 id, const QString &choice, const QString &why, const QString &agent)
+{
+    const auto reason = why.simplified();
+    if (reason.isEmpty() || reason.size() > kAdvice)
+        return Outcome::rejected(RejectReason::Validation,
+                                 QStringLiteral("Say why in at most %1 characters.").arg(kAdvice));
+    if (const auto check = SecretFilter::check(reason); !check)
+        return Outcome::rejected(RejectReason::Secret, "The reason " + check.reason());
+    // Printed and shown like the reason, and it can come from the command line.
+    if (agent.isEmpty() || agent.size() > 40 || agent != agent.simplified())
+        return Outcome::rejected(RejectReason::Validation, "The agent name must have 1 to 40 characters.");
+    if (const auto check = SecretFilter::check(agent); !check)
+        return Outcome::rejected(RejectReason::Secret, "The agent name " + check.reason());
+    Transaction tx(m_db);
+    BRAIN_TRY(tx.status());
+    auto findings = open();
+    if (!findings)
+        return findings.outcome();
+    const auto f = std::find_if(findings->cbegin(), findings->cend(), [&](const auto &x) { return x.id == id; });
+    if (f == findings->cend())
+        return Outcome::notFound("No open finding has that number. It may be settled, or its notes changed.");
+    if (choice != "keep" && choice != f->note.id && !(f->other && choice == f->other->id))
+        return Outcome::rejected(RejectReason::Validation, "Choose one of the finding's own notes.");
+    auto q = m_db.prepare("UPDATE note_checks SET advice=?2,advice_why=?3,advice_agent=?4,advice_rev=?5,"
+                          "advice_other_rev=?6 WHERE id=?1");
+    if (!q.bind(1, id).bind(2, choice).bind(3, reason).bind(4, agent).bind(5, f->note.rev)
+             .bind(6, f->other ? f->other->rev : 0).run())
+        return q.outcome();
+    return tx.commit();
+}
+
+Result<QJsonObject> NoteChecks::status(const std::function<bool(const QString &area)> &allows)
 {
     int left = 0;
     auto pairs = waiting(0, &left);
@@ -434,19 +473,35 @@ Result<QJsonObject> NoteChecks::status()
     if (!findings)
         return findings.outcome();
     QJsonArray list;
+    int outside = 0;
     for (const auto &f : *findings) {
-        QJsonObject o{{"verdict", f.verdict}, {"reason", f.reason}, {"id", f.note.id}, {"title", f.note.title}};
+        if (allows && !(allows(f.note.area) && (!f.other || allows(f.other->area)))) {
+            ++outside;
+            continue;
+        }
+        QJsonObject o{{"check", f.id}, {"verdict", f.verdict}, {"reason", f.reason}, {"id", f.note.id},
+                      {"title", f.note.title}, {"area", f.note.area}};
         if (f.other) {
             o["passages"] = QJsonArray{f.quote, f.otherQuote};
             o["other_id"] = f.other->id;
             o["other_title"] = f.other->title;
+            o["other_area"] = f.other->area;
         } else
             o["chat"] = f.quote;
         if (!f.staleId.isEmpty())
             o["stale"] = f.staleId;
+        if (!f.advice.isEmpty())
+            o["recommendation"] = QJsonObject{
+                {"keep", f.advice != "keep" ? (!f.other ? "none" : f.advice == f.note.id ? f.other->id : f.note.id)
+                         : f.other          ? "both"
+                                            : f.note.id},
+                {"why", f.adviceWhy}, {"agent", f.adviceAgent}};
         list.append(o);
     }
-    return QJsonObject{{"enabled", enabled(m_db)}, {"waiting", left}, {"findings", list}};
+    QJsonObject result{{"enabled", enabled(m_db)}, {"waiting", left}, {"findings", list}};
+    if (allows)
+        result["outside"] = outside;
+    return result;
 }
 
 QHash<QString, QString> NoteChecks::warnings(Database &db, const QStringList &ids,

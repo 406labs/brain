@@ -94,6 +94,71 @@ class NoteChecksTest : public QObject
         QCOMPARE(input.first()["pair"].toInt(), 1);
         QVERIFY(!QJsonDocument(input).toJson().contains(a.id.toUtf8()));
     }
+    void recommendationsOnlyAdvise()
+    {
+        TestStore f;
+        const auto a = save(f, green), b = save(f, asked);
+        NoteChecks checks(f.db);
+        flag(f, 2);
+        const auto id = checks.open()->first().id;
+        QVERIFY(checks.open()->first().advice.isEmpty());
+        QVERIFY(!checks.status()->value("findings").toArray().first().toObject().contains("recommendation"));
+
+        VERIFY_OK(checks.advise(id, a.id, "The owner's rule is newer.", "codex"));
+        auto o = checks.status()->value("findings").toArray().first().toObject();
+        QCOMPARE(o["check"].toInteger(), id);
+        QCOMPARE(o["area"].toString(), "project/orchard");
+        QCOMPARE(o["other_area"].toString(), "project/orchard");
+        // Settling names the note to archive. The recommendation reads the other way: what stays.
+        QCOMPARE(o["recommendation"].toObject()["keep"].toString(), b.id);
+        VERIFY_OK(checks.advise(id, "keep", "They cover\ndifferent branches.", "claude"));
+        o = checks.status()->value("findings").toArray().first().toObject();
+        QCOMPARE(o["recommendation"].toObject()["keep"].toString(), "both");
+        QCOMPARE(checks.open()->first().adviceWhy, "They cover different branches.");
+        QCOMPARE(checks.open()->first().adviceAgent, "claude");
+        for (const auto &m : {a, b}) {
+            QCOMPARE(f.store->get(m.id)->rev, 1);
+            QCOMPARE(f.store->get(m.id)->status, MemoryStatus::Active);
+        }
+
+        QVERIFY(checks.advise(id, "m_00000000", "Neither.", "claude").isRejected());
+        QVERIFY(checks.advise(id, "keep", "  ", "claude").isRejected());
+        QVERIFY(checks.advise(id, "keep", QString(301, 'x'), "claude").isRejected());
+        QVERIFY(checks.advise(id, "keep", "The key is ghp_" + QString("a1B2c3D4e5F6").repeated(3), "claude").isRejected());
+        QVERIFY(checks.advise(id, "keep", "Fine.", "ghp_" + QString("a1B2c3D4e5F6").repeated(3)).isRejected());
+        for (const auto &name : {QString(), QString(41, 'x'), QString("two\nlines")})
+            QVERIFY(checks.advise(id, "keep", "Fine.", name).isRejected());
+        QCOMPARE(checks.open()->first().adviceAgent, "claude");
+        QVERIFY(checks.advise(id + 1, "keep", "Another finding.", "claude").isNotFound());
+        QCOMPARE(checks.open()->first().adviceWhy, "They cover different branches.");
+
+        // It was about the old wording, so it must not reappear once the edited pair is flagged again.
+        MemoryPatch patch;
+        patch.body = green + " Never on Fridays.";
+        VERIFY_OK(f.store->update(a.id, 1, patch, theUser()));
+        QVERIFY(checks.advise(id, "keep", "Too late.", "claude").isNotFound());
+        flag(f, 2);
+        QCOMPARE(checks.open()->size(), 1);
+        QVERIFY(checks.open()->first().advice.isEmpty());
+        // The new finding has its own number, so a late answer to the old one can't land on it.
+        QVERIFY(checks.open()->first().id > id);
+        QVERIFY(checks.advise(id, "keep", "Too late.", "claude").isNotFound());
+
+        // The same text again is still a change since the agent read it.
+        VERIFY_OK(checks.advise(checks.open()->first().id, "keep", "Fridays are covered.", "claude"));
+        QCOMPARE(checks.open()->first().advice, "keep");
+        for (const auto &text : {QString("Something else entirely."), *patch.body}) {
+            MemoryPatch next;
+            next.body = text;
+            VERIFY_OK(f.store->update(a.id, f.store->get(a.id)->rev, next, theUser()));
+        }
+        QCOMPARE(checks.open()->size(), 1);
+        QVERIFY(checks.open()->first().advice.isEmpty());
+
+        const auto again = checks.open()->first();
+        VERIFY_OK(checks.settle(again.id, "keep", again.note.rev, again.other->rev));
+        QVERIFY(checks.advise(again.id, "keep", "Already decided.", "claude").isNotFound());
+    }
     void usesEmbeddings()
     {
         TestStore f;
