@@ -333,19 +333,21 @@ QString suggestionsPrompt(const QString &cli)
         "- Correct the notes if your evidence settles it: write a second plan, FIXES.json, as\n"
         "{\"findings\":[{\"why\":\"what is wrong and the evidence\",\"changes\":[{\"id\":\"m_…\",\"rev\":1,\"action\":\"archive\"},"
         "{\"id\":\"m_…\",\"rev\":2,\"action\":\"update\",\"fields\":{\"title\":\"…\",\"body\":\"…\"}}]}]}\n"
-        "Prefer correcting a note over archiving it, and archive one only if nothing in it is still true and useful, or after "
+        "If two notes say the same, merge them into one. Prefer correcting a note over archiving it, and archive one only if nothing in it is still true and useful, or after "
         "moving that into the other note in the same finding. `body` replaces the whole text. Use each note once.\n"
         "- If both notes are right, for example because they cover different cases, add to the first plan: "
         "\"checks\":[{\"check\":12,\"action\":\"keep_both\",\"why\":\"…\"}]. For a check with one note, this keeps that note.\n"
-        "- Leave it to me if the notes state different wishes of mine, if you can't settle it, or if a note that has to change "
-        "is marked `yours`, `hold` or `files`: {\"check\":12,\"action\":\"leave\",\"recommend\":\"m_…\",\"why\":\"…\"}. `recommend` is "
-        "the note to keep, `both` or `none`, and I see it with your reason.\n"
+        "- Leave it to me if the notes state different wishes of mine for the same case, if you can't settle it, or if a note that has to change "
+        "is marked `yours`, `hold` or `files`: {\"check\":12,\"action\":\"leave\",\"recommend\":\"m_…\",\"why\":\"…\"}. `recommend` "
+        "is the id of the note to keep, or `both`. For a check with one note, it is that note's id to keep it, or `none` to "
+        "archive it. I see it with your reason.\n"
         "8. Rehearse each plan you wrote: `%1 audit apply PLAN.json --auto --model YOUR-MODEL --dry-run --json`. Look at whatever "
-        "it skipped, and leave a check to me if its correction is refused or would wait. Then run it without `--dry-run`, "
-        "FIXES.json first. Don't use `inbox accept` or `inbox reject`, or work around a refusal.\n"
+        "it skipped. If a correction is skipped or `waiting`, take it out of FIXES.json and leave its check to me instead, or I "
+        "would have to decide it twice. Then run each plan without `--dry-run`, FIXES.json first. Don't use `inbox accept` or `inbox reject`, or work around a refusal.\n"
         "9. Delete your temporary files and finish with a short report: what you saved, how many you dismissed and why, which "
         "notes you corrected, what you left, how many more wait for me (`for_user`), and the undo command of each result that "
-        "has one. `%1 audit history` shows the one for suggestions and checks again.\n").arg(cli);
+        "has one. The result of FIXES.json is the only place that shows its command; `%1 audit history` shows the other one "
+        "again. Also name any other note you saw that looks outdated. The full audit fixes those.\n").arg(cli);
 }
 
 Outcome checkAuditModel(const QString &model)
@@ -740,7 +742,8 @@ QString checkKey(qint64 id)
 bool decidable(const NoteFinding &f, const QStringList &excludedAreas, const QStringList &kept)
 {
     return !kept.contains(checkKey(f.id)) && visible(f.note, excludedAreas, false) &&
-           (!f.other || visible(*f.other, excludedAreas, false));
+           // Without a second note the evidence is a chat, and nothing says which project that was in.
+           (f.other ? visible(*f.other, excludedAreas, false) : excludedAreas.isEmpty());
 }
 
 struct CheckDecision {

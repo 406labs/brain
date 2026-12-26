@@ -309,6 +309,38 @@ class AuditTest : public QObject
         QCOMPARE((*again)["checks"].toArray()[0].toObject()["state"].toString(), "skipped");
         VERIFY_OK(NoteChecks(f.db).settle(id, a.id, 1, 1));
     }
+    void undoSkipsChecksWhoseNotesChanged()
+    {
+        TestStore f;
+        const auto a = mine(f, "Merge the orchard pull request when checks are green.");
+        mine(f, "Merge the orchard pull request only after the owner says so.");
+        const auto done = decideSuggestions(f.db, settle(conflict(f), "keep_both"), automatic(), f.clock);
+        VERIFY_OK(done);
+        const auto edited = f.store->update(a.id, a.rev, draft("Merge on Mondays.", {}), theUser());
+        VERIFY_OK(edited);
+        const auto back = undoBatch(f.db, (*done)["batch"].toString());
+        VERIFY_OK(back);
+        QCOMPARE((*back)["reopened"].toInt(), 0);
+        QCOMPARE((*back)["skipped"].toArray().size(), 1);
+        VERIFY_OK(f.store->revertTo(a.id, edited->rev, a.rev, theUser(), "Back"));
+        QCOMPARE(NoteChecks(f.db).open()->size(), 0);
+    }
+    void chatEvidenceWaitsOnceAProjectIsExcluded()
+    {
+        TestStore f;
+        const auto m = mine(f, "Merge pull requests when checks are green.", Sensitivity::Normal, "general");
+        VERIFY_OK(NoteChecks(f.db).recordChat(m, "merge whenever you like now", "The rule was dropped.", "claude", 10));
+        const auto offered = (*auditSuggestions(f.db))["checks"].toArray();
+        QCOMPARE(offered.size(), 1);
+        QCOMPARE(offered[0].toObject()["chat"].toArray(), QJsonArray{"merge whenever you like now"});
+        const auto id = offered[0].toObject()["check"].toInteger();
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
+        QCOMPARE((*auditSuggestions(f.db))["checks"].toArray().size(), 0);
+        QCOMPARE((*decideSuggestions(f.db, settle(id, "keep_both"), automatic(), f.clock))["kept_both"].toInt(), 0);
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "on"));
+        QCOMPARE((*decideSuggestions(f.db, settle(id, "leave", "none"), automatic(), f.clock))["left"].toInt(), 1);
+        QCOMPARE(NoteChecks(f.db).open()->first().advice, m.id);
+    }
     void leftChecksCarryARecommendation()
     {
         TestStore f;

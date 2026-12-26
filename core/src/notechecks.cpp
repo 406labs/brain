@@ -444,7 +444,9 @@ Result<bool> NoteChecks::reopen(qint64 id)
     if (!findings)
         return findings.outcome();
     const bool back = std::any_of(findings->cbegin(), findings->cend(), [&](const auto &f) { return f.id == id; });
-    BRAIN_TRY(tx.commit());
+    // Left open for an older text, it would come back if someone restored that text.
+    if (back)
+        BRAIN_TRY(tx.commit());
     return back;
 }
 
