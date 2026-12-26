@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 
 #include <algorithm>
 #include <tuple>
@@ -218,6 +219,19 @@ bool under(const QString &areaName, const QString &ancestor)
 int depth(const QString &areaName)
 {
     return areaName == kEveryArea ? -1 : int(areaName.size());
+}
+
+// The allowed entry as it reads in a repository where it covers `areaName`, or empty if there is no
+// such repository: work/<repo> covers work/api/docs as work/api.
+QString entryReaching(const QString &entry, const QString &areaName)
+{
+    if (!entry.contains(kRepoToken))
+        return under(areaName, entry) ? entry : QString();
+    const QString candidate = areaName.section(QLatin1Char('/'), 0, entry.count(QLatin1Char('/')));
+    const QString pattern = QRegularExpression::escape(entry).replace(
+        QRegularExpression::escape(kRepoToken), QStringLiteral("[a-z0-9][a-z0-9._-]*"));
+    const QRegularExpression whole(QRegularExpression::anchoredPattern(pattern));
+    return whole.match(candidate).hasMatch() ? candidate : QString();
 }
 
 // ---- patterns
@@ -596,6 +610,46 @@ Outcome Scopes::removeRule(qint64 id, const Actor &by)
     if (m_db.changes() != 1)
         return Outcome::notFound(QStringLiteral("there is no scope rule %1").arg(id));
     return tx.commit();
+}
+
+Outcome Scopes::checkArea(const QString &areaName)
+{
+    if (area::isStandard(areaName))
+        return Outcome::success();
+    const auto all = rules();
+    if (!all)
+        return all.outcome();
+
+    bool byWildcard = false;
+    for (const ScopeRule &rule : *all) {
+        ScopeDecision named, any;
+        for (const QString &entry : rule.areasAllowed) {
+            const QString concrete = entryReaching(entry, areaName);
+            if (concrete.isEmpty())
+                continue;
+            any.allowedAreas << concrete;
+            // An entry names an area only if its top level is spelled out.
+            if (entry != kEveryArea && !entry.section(QLatin1Char('/'), 0, 0).contains(kRepoToken))
+                named.allowedAreas << concrete;
+        }
+        // A deny for <repo> leaves the area readable from other repositories.
+        for (const QString &entry : rule.areasDenied) {
+            if (!entry.contains(kRepoToken))
+                any.deniedAreas << entry;
+        }
+        named.deniedAreas = any.deniedAreas;
+        if (named.allows(areaName))
+            return Outcome::success();
+        byWildcard = byWildcard || any.allows(areaName);
+    }
+
+    const QString likely = area::likelyStandard(areaName);
+    if (byWildcard && likely.isEmpty())
+        return Outcome::success();
+    return invalid(QStringLiteral("folders do not recall the area '%1'.%2 Use prefs, general or project/NAME, "
+                                  "or an area that one of the user's folder rules allows by name.")
+                       .arg(shown(areaName), likely.isEmpty() ? QString()
+                                                              : QStringLiteral(" Did you mean '%1'?").arg(likely)));
 }
 
 ResolvedFolder Scopes::resolve(const QString &folder)

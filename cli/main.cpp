@@ -857,8 +857,8 @@ int main(int argc, char **argv)
         out << "AREA: prefs (the user's habits everywhere), general, or project/NAME (one project).\n"
                "K: fact|preference|decision|procedure|person|event|reference.\n"
                "Agent changes await inbox approval. inbox accept skips suggestions that need the user's decision\n"
-               "(instruction-like, sensitive, changes a user's note, conflicts with another note); --reviewed\n"
-               "accepts them once the user has read them. --on-behalf WHY records that the user asked an agent to\n"
+               "(instruction-like, sensitive, changes a user's note, conflicts with another note, unusable area);\n"
+               "--reviewed accepts them once the user has read them. --on-behalf WHY records that the user asked an agent to\n"
                "save them; inbox undo BATCH reverses a whole batch. Claude Code and Codex sessions are attributed automatically;\n"
                "otherwise use --agent NAME and --session ID.\n";
         return 0;

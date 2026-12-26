@@ -3,6 +3,7 @@
 #include "brain/area.h"
 #include "brain/database.h"
 #include "brain/proposalflags.h"
+#include "brain/scopes.h"
 #include "brain/secretfilter.h"
 #include "brain/store.h"
 #include "internal_p.h"
@@ -19,6 +20,7 @@ namespace review {
 QString instructionLike() { return flags::instructionLike(); }
 QString sensitive() { return QStringLiteral("sensitive"); }
 QString changesYourNote() { return QStringLiteral("changes-your-note"); }
+QString unusableArea() { return QStringLiteral("unusable-area"); }
 QString conflictWith(const QString &id) { return QStringLiteral("conflict:") + id; }
 } // namespace review
 
@@ -398,6 +400,15 @@ Result<QStringList> reviewReasons(Database &db, const Proposal &p)
 
     if (target && (target->origin == Origin::User || target->provenance == Provenance::UserConfirmed))
         reasons << review::changesYourNote();
+
+    // Older suggestions may name such an area. Holding them keeps one from failing a whole group.
+    if (p.fields.area && (!target || *p.fields.area != target->area)) {
+        const auto usable = Scopes(db).checkArea(*p.fields.area);
+        if (usable.isRejected())
+            reasons << review::unusableArea();
+        else if (!usable)
+            return usable;
+    }
 
     auto found = conflicts(db, p);
     if (!found)

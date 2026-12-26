@@ -4,6 +4,7 @@
 #include "brain/contenthash.h"
 #include "brain/privacy.h"
 #include "brain/reconcile.h"
+#include "brain/scopes.h"
 #include "brain/proposalflags.h"
 #include "brain/search.h"
 #include "brain/secretfilter.h"
@@ -261,6 +262,13 @@ public:
         BRAIN_TRY(validation::normalize(fields));
         BRAIN_TRY(validation::normalizeReason(reason));
         return validation::checkSecrets(fields, reason);
+    }
+
+    // Refuses to file a note where folders do not recall it. `current` is the area the note already
+    // has: an older note keeps it through an edit, so it stays editable and can be moved later.
+    Outcome checkArea(const std::optional<QString> &areaName, const QString &current = QString())
+    {
+        return !areaName || *areaName == current ? Outcome::success() : Scopes(db).checkArea(*areaName);
     }
 
     // ---- rows
@@ -763,6 +771,7 @@ Result<Memory> Store::create(const MemoryDraft &draft, const Actor &by, const QS
 
     Transaction tx(d->db);
     BRAIN_TRY(tx.status());
+    BRAIN_TRY(d->checkArea(fields.area));
     const Result<Memory> created = d->createLocked(fields, Authorship(), Change{by.label(), reason}, std::nullopt);
     if (!created)
         return created;
@@ -784,6 +793,7 @@ Result<Memory> Store::update(const QString &id, int expectedRev, const MemoryPat
     const Result<Memory> current = d->loadAtRev(id, expectedRev);
     if (!current)
         return current;
+    BRAIN_TRY(d->checkArea(fields.area, current->area));
     const Result<Memory> updated =
         d->updateLocked(*current, fields, Change{by.label(), reason}, Provenance::UserConfirmed);
     if (!updated)
@@ -808,6 +818,7 @@ Result<SupersedeResult> Store::supersede(const QString &id, int expectedRev, con
     const Result<Memory> old = d->loadAtRev(id, expectedRev);
     if (!old)
         return old.outcome();
+    BRAIN_TRY(d->checkArea(fields.area, old->area));
     const Result<SupersedeResult> result =
         d->supersedeLocked(*old, fields, Authorship(), Change{by.label(), reason}, false);
     if (!result)
@@ -1014,6 +1025,7 @@ Result<Proposal> Store::propose(const ProposalRequest &request, const Actor &by)
         p.targetId = loaded->id;
         p.targetRev = loaded->rev;
     }
+    BRAIN_TRY(d->checkArea(fields.area, target ? target->area : QString()));
 
     // What the reviewer and the similarity check will look at.
     QString newTitle;
@@ -1208,6 +1220,8 @@ Result<AcceptResult> Store::accept(const QString &proposalId, const Actor &by, c
         }
         target = *current;
     }
+    // Checked again: it may have been proposed before this check, or under a rule that is gone.
+    BRAIN_TRY(d->checkArea(merged.area, target ? target->area : QString()));
 
     AcceptResult result;
     QString decisionReason = textEdited ? QStringLiteral("accepted with edits") : QString();

@@ -320,7 +320,8 @@ ApplicationWindow {
             return [m.check.verdict === "duplicate" ? "Two notes say the same" : m.check.verdict === "outdated" ? "May be outdated" : "Two notes disagree"];
         return [reasons.includes("instruction-like") ? "Contains instructions" : "",
                 reasons.some(r => r.startsWith("conflict:")) ? "Contradicts another note" : "",
-                reasons.includes("changes-your-note") ? "Changes a note you wrote or confirmed" : ""].filter(Boolean);
+                reasons.includes("changes-your-note") ? "Changes a note you wrote or confirmed" : "",
+                reasons.includes("unusable-area") ? "Area that folders don’t recall" : ""].filter(Boolean);
     }
     function decisionTag(m) {
         const labels = reviewLabels(m);
@@ -2251,7 +2252,8 @@ ApplicationWindow {
                                     // Similar notes still in the library get their own card below.
                                     text: [suggestion.m.reviewReason, ...(suggestion.m.flags || []).filter(x => !x.startsWith("similar:") || !suggestion.m.similar).map(x => x === "instruction-like" ? "Contains instructions" : x.startsWith("similar:") ? "Similar to an existing memory" : x),
                                            ...((suggestion.m.needsReview || []).some(r => r.startsWith("conflict:")) ? ["Contradicts another note"] : []),
-                                           ...((suggestion.m.needsReview || []).includes("changes-your-note") ? ["Changes a note you wrote or confirmed"] : [])].filter(Boolean).join("  ·  ")
+                                           ...((suggestion.m.needsReview || []).includes("changes-your-note") ? ["Changes a note you wrote or confirmed"] : []),
+                                           ...((suggestion.m.needsReview || []).includes("unusable-area") ? ["Area that folders don’t recall"] : [])].filter(Boolean).join("  ·  ")
                                     color: win.warningInk
                                     Layout.fillWidth: true
                                     wrapMode: Text.Wrap

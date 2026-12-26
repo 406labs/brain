@@ -19,6 +19,7 @@ namespace review {
 QString instructionLike(); // "instruction-like": reads as an instruction to an agent
 QString sensitive();       // "sensitive": would be saved private or sealed
 QString changesYourNote(); // "changes-your-note": edits, replaces or forgets a note the user wrote or confirmed
+QString unusableArea();    // "unusable-area": filed where folders do not recall it; saving it as is fails
 QString conflictWith(const QString &id); // "conflict:<id>": states a different value for the same claim
 } // namespace review
 

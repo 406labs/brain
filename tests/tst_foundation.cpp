@@ -32,6 +32,8 @@ private slots:
     void areaGrammar_data();
     void areaGrammar();
     void areaInheritance();
+    void likelyArea_data();
+    void likelyArea();
     void areaLists();
     void enumsRoundTripThroughText();
     void unknownEnumTextIsAValidationRejection();
@@ -246,6 +248,36 @@ void FoundationTest::areaInheritance()
     QVERIFY(!area::isAtOrUnder(QStringLiteral("money"), QString()));
 
     QCOMPARE(area::normalized(QStringLiteral("  Work/Selector ")), QStringLiteral("work/selector"));
+}
+
+void FoundationTest::likelyArea_data()
+{
+    QTest::addColumn<QString>("text");
+    QTest::addColumn<QString>("likely");
+    QTest::newRow("plural") << "projects/tasker" << "project/tasker";
+    QTest::newRow("deep") << "projects/shop/frontend" << "project/shop/frontend";
+    QTest::newRow("short") << "proj/tasker" << "project/tasker";
+    QTest::newRow("dropped letter") << "projct/x" << "project/x";
+    QTest::newRow("changed letter") << "projekt/x" << "project/x";
+    QTest::newRow("swapped letters") << "porject/x" << "project/x";
+    QTest::newRow("no name") << "project" << "project/NAME";
+    QTest::newRow("plural without a name") << "projects" << "project/NAME";
+    QTest::newRow("preferences") << "preferences" << "prefs";
+    QTest::newRow("pref") << "pref/git" << "prefs/git";
+    QTest::newRow("general") << "genral" << "general";
+    QTest::newRow("standard project") << "project/projects" << "";
+    QTest::newRow("standard prefs") << "prefs" << "";
+    QTest::newRow("standard general") << "general/x" << "";
+    for (const char *own : {"health", "money/car", "people/ana", "work/projects", "home", "travel", "refs", "press",
+                            "product/x", "projector", "a", "generic"})
+        QTest::newRow(own) << own << "";
+}
+
+void FoundationTest::likelyArea()
+{
+    QFETCH(QString, text);
+    QFETCH(QString, likely);
+    QCOMPARE(area::likelyStandard(text), likely);
 }
 
 void FoundationTest::areaLists()
