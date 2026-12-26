@@ -7,6 +7,7 @@
 #include <brain/documents.h>
 #include <brain/embedder.h>
 #include <brain/learning.h>
+#include <brain/notechecks.h>
 #include <brain/scopes.h>
 using namespace brain;
 
@@ -88,6 +89,29 @@ class AuditTest : public QObject
         for (const auto &row : (*auditSuggestions(f.db))["suggestions"].toArray())
             ids << row.toObject()["id"].toString();
         return ids;
+    }
+    // Two notes that Brain's own check found in conflict, twice, as it takes to reach Activity.
+    qint64 conflict(TestStore &f)
+    {
+        NoteChecks checks(f.db);
+        for (int i = 0; i < 2; ++i) {
+            const auto pairs = checks.waiting(1);
+            if (!pairs || pairs->size() != 1)
+                return 0;
+            const QJsonObject found{{"pair", 1}, {"verdict", "conflict"}, {"stale", "none"}, {"quote_a", pairs->first().a.body},
+                                    {"quote_b", pairs->first().b.body}, {"reason", "The notes give different rules."}};
+            if (!checks.record(*pairs, {{"checked", 1}, {"findings", QJsonArray{found}}}, "claude", 1000 + i))
+                return 0;
+        }
+        const auto open = checks.open();
+        return open && open->size() == 1 ? open->first().id : 0;
+    }
+    QJsonObject settle(qint64 check, const QString &action, const QString &recommend = {})
+    {
+        QJsonObject o{{"check", check}, {"action", action}, {"why", "They cover different cases."}};
+        if (!recommend.isEmpty())
+            o["recommend"] = recommend;
+        return {{"checks", QJsonArray{o}}};
     }
     ProposalStatus fate(TestStore &f, const Proposal &p) { return f.store->proposal(p.id)->status; }
     QString state(const QJsonObject &report, int i = 0) { return report["findings"].toArray()[i].toObject()["state"].toString(); }
@@ -248,6 +272,123 @@ class AuditTest : public QObject
         VERIFY_OK(again);
         QCOMPARE((*again)["saved"].toInt(), 0);
         VERIFY_OK(f.store->accept(wish.id, theUser()));
+    }
+    void noteChecksAreSettledAndUndone()
+    {
+        TestStore f;
+        const auto a = mine(f, "Merge the orchard pull request when checks are green."),
+                   b = mine(f, "Merge the orchard pull request only after the owner says so.");
+        const auto id = conflict(f);
+        QVERIFY(id > 0);
+        const auto row = (*auditSuggestions(f.db))["checks"].toArray()[0].toObject();
+        QCOMPARE(row["check"].toInteger(), id);
+        QCOMPARE(row["notes"].toArray().size(), 2);
+        QVERIFY(row["notes"].toArray()[0].toObject()["yours"].toBool());
+        QCOMPARE(row["passages"].toArray().size(), 2);
+
+        auto run = automatic();
+        run.dryRun = true;
+        VERIFY_OK(decideSuggestions(f.db, settle(id, "keep_both"), run, f.clock));
+        QCOMPARE(NoteChecks(f.db).open()->size(), 1);
+        const auto done = decideSuggestions(f.db, settle(id, "keep_both"), automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["kept_both"].toInt(), 1);
+        QCOMPARE(NoteChecks(f.db).open()->size(), 0);
+        QCOMPARE(status(f, a), MemoryStatus::Active);
+        QCOMPARE(status(f, b), MemoryStatus::Active);
+        // Back in Activity, and the owner's from now on.
+        const auto back = undoBatch(f.db, (*done)["batch"].toString());
+        VERIFY_OK(back);
+        QCOMPARE((*back)["reopened"].toInt(), 1);
+        QCOMPARE(NoteChecks(f.db).open()->size(), 1);
+        const auto now = *auditSuggestions(f.db);
+        QCOMPARE(now["checks"].toArray().size(), 0);
+        QCOMPARE(now["for_user"].toInt(), 1);
+        const auto again = decideSuggestions(f.db, settle(id, "keep_both"), automatic(), f.clock);
+        VERIFY_OK(again);
+        QCOMPARE((*again)["checks"].toArray()[0].toObject()["state"].toString(), "skipped");
+        VERIFY_OK(NoteChecks(f.db).settle(id, a.id, 1, 1));
+    }
+    void undoSkipsChecksWhoseNotesChanged()
+    {
+        TestStore f;
+        const auto a = mine(f, "Merge the orchard pull request when checks are green.");
+        mine(f, "Merge the orchard pull request only after the owner says so.");
+        const auto done = decideSuggestions(f.db, settle(conflict(f), "keep_both"), automatic(), f.clock);
+        VERIFY_OK(done);
+        const auto edited = f.store->update(a.id, a.rev, draft("Merge on Mondays.", {}), theUser());
+        VERIFY_OK(edited);
+        const auto back = undoBatch(f.db, (*done)["batch"].toString());
+        VERIFY_OK(back);
+        QCOMPARE((*back)["reopened"].toInt(), 0);
+        QCOMPARE((*back)["skipped"].toArray().size(), 1);
+        VERIFY_OK(f.store->revertTo(a.id, edited->rev, a.rev, theUser(), "Back"));
+        QCOMPARE(NoteChecks(f.db).open()->size(), 0);
+    }
+    void chatEvidenceWaitsOnceAProjectIsExcluded()
+    {
+        TestStore f;
+        const auto m = mine(f, "Merge pull requests when checks are green.", Sensitivity::Normal, "general");
+        VERIFY_OK(NoteChecks(f.db).recordChat(m, "merge whenever you like now", "The rule was dropped.", "claude", 10));
+        const auto offered = (*auditSuggestions(f.db))["checks"].toArray();
+        QCOMPARE(offered.size(), 1);
+        QCOMPARE(offered[0].toObject()["chat"].toArray(), QJsonArray{"merge whenever you like now"});
+        const auto id = offered[0].toObject()["check"].toInteger();
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
+        QCOMPARE((*auditSuggestions(f.db))["checks"].toArray().size(), 0);
+        QCOMPARE((*decideSuggestions(f.db, settle(id, "keep_both"), automatic(), f.clock))["kept_both"].toInt(), 0);
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "on"));
+        QCOMPARE((*decideSuggestions(f.db, settle(id, "leave", "none"), automatic(), f.clock))["left"].toInt(), 1);
+        QCOMPARE(NoteChecks(f.db).open()->first().advice, m.id);
+    }
+    void leftChecksCarryARecommendation()
+    {
+        TestStore f;
+        const auto a = mine(f, "Merge the orchard pull request when checks are green.");
+        mine(f, "Merge the orchard pull request only after the owner says so.");
+        const auto id = conflict(f);
+        QVERIFY(id > 0);
+        for (const auto &bad : {settle(id, "leave"), settle(id, "keep_both", "both"), settle(id, "archive", a.id), settle(0, "keep_both")})
+            QVERIFY(!decideSuggestions(f.db, bad, automatic(), f.clock));
+        const auto wrong = decideSuggestions(f.db, settle(id, "leave", "m_elsewhere"), automatic(), f.clock);
+        VERIFY_OK(wrong);
+        QCOMPARE((*wrong)["left"].toInt(), 0);
+        const auto done = decideSuggestions(f.db, settle(id, "leave", a.id), automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["left"].toInt(), 1);
+        QVERIFY(!done->contains("batch"));
+        const auto found = NoteChecks(f.db).open()->first();
+        // The advice names the note to archive.
+        QCOMPARE(found.advice, found.note.id == a.id ? found.other->id : found.note.id);
+        QCOMPARE((*auditSuggestions(f.db))["checks"].toArray().size(), 0);
+        // The full audit doesn't ask the owner about the same notes again, unless they are there to approve it.
+        QVERIFY((*auditNotes(f.db, {}, false))[0].toObject()["hold"].toString().contains("waiting in Activity"));
+        const auto p = plan({finding({archive(a)})});
+        QCOMPARE(state(applied(f, p, automatic())), "skipped");
+        QCOMPARE((*auditSuggestions(f.db))["for_user"].toInt(), 1);
+        QCOMPARE(state(applied(f, p, approved())), "saved");
+    }
+    void correctingANoteEndsItsCheck()
+    {
+        TestStore f;
+        const auto a = learned(f, "Merge the orchard pull request when checks are green."),
+                   b = learned(f, "Merge the orchard pull request only after the owner says so.");
+        QVERIFY(conflict(f) > 0);
+        applied(f, plan({finding({archive(a), update(b, {{"body", "Merge the orchard pull request after the owner says so."}})})}), automatic());
+        QCOMPARE((*auditSuggestions(f.db))["checks"].toArray().size(), 0);
+    }
+    void excludedProjectsKeepTheirChecks()
+    {
+        TestStore f;
+        mine(f, "Merge the orchard pull request when checks are green.");
+        mine(f, "Merge the orchard pull request only after the owner says so.");
+        const auto id = conflict(f);
+        QVERIFY(id > 0);
+        VERIFY_OK(f.store->setSetting("repo-recall/abc", "off:/tmp/orchard"));
+        QCOMPARE((*auditSuggestions(f.db))["checks"].toArray().size(), 0);
+        const auto r = decideSuggestions(f.db, settle(id, "keep_both"), automatic(), f.clock);
+        VERIFY_OK(r);
+        QCOMPARE((*r)["kept_both"].toInt(), 0);
     }
     void suggestionPlansAreChecked()
     {

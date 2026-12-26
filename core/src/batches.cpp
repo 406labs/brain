@@ -4,6 +4,7 @@
 #include "brain/database.h"
 #include "brain/documents.h"
 #include "brain/imports.h"
+#include "brain/notechecks.h"
 #include "brain/secretfilter.h"
 #include "brain/store.h"
 
@@ -157,7 +158,7 @@ namespace {
 DecisionRun decisionRun(const QString &stored)
 {
     const auto o = QJsonDocument::fromJson(stored.toUtf8()).object();
-    return {o["batch"].toString(), o["at"].toString(), o["model"].toString(), o["saved"].toInt(), o["dismissed"].toInt(),
+    return {o["batch"].toString(), o["at"].toString(), o["model"].toString(), o["saved"].toInt(), o["dismissed"].toInt(), o["kept_both"].toInt(),
             o["ids"].toVariant().toStringList(), o["left"].toVariant().toStringList()};
 }
 } // namespace
@@ -165,7 +166,7 @@ DecisionRun decisionRun(const QString &stored)
 Outcome recordDecisions(Store &store, const DecisionRun &run)
 {
     const QJsonObject o{{"batch", run.key}, {"at", run.at}, {"model", run.model}, {"saved", run.saved},
-                        {"dismissed", run.dismissed}, {"ids", QJsonArray::fromStringList(run.proposalIds)},
+                        {"dismissed", run.dismissed}, {"kept_both", run.keptBoth}, {"ids", QJsonArray::fromStringList(run.ids)},
                         {"left", QJsonArray::fromStringList(run.left)}};
     return store.setSetting(settingKey(decidedPrefix, run.key), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
 }
@@ -199,6 +200,16 @@ Result<QJsonObject> undoDecisions(Database &db, const QString &key, const QStrin
     int archived = 0, reopened = 0;
     QJsonArray skipped;
     for (const auto &id : ids) {
+        if (id.startsWith("check/")) {
+            const auto open = NoteChecks(db).reopen(id.section('/', 1).toLongLong());
+            if (!open)
+                return open.outcome();
+            if (*open)
+                ++reopened;
+            else
+                skipped.append(id);
+            continue;
+        }
         const auto p = store.proposal(id);
         if (!p)
             return p.outcome();
@@ -252,7 +263,7 @@ Result<QJsonObject> undoBatch(Database &db, const QString &key)
     if (!decided)
         return decided.outcome();
     if (!decided->isEmpty())
-        return undoDecisions(db, key, decisionRun(*decided).proposalIds);
+        return undoDecisions(db, key, decisionRun(*decided).ids);
 
     Transaction tx(db);
     BRAIN_TRY(tx.status());

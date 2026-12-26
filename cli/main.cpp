@@ -465,8 +465,8 @@ QJsonValue run(QString cmd, Args &a)
             Array rows;
             for (const auto &run : take(decisionRuns(db)).mid(0, 20)) {
                 Object row{{"at", run.at}, {"model", run.model}, {"saved", run.saved}, {"dismissed", run.dismissed},
-                           {"left", run.left.size()}, {"undone", run.undone}};
-                if (!run.undone && !run.proposalIds.isEmpty())
+                           {"kept_both", run.keptBoth}, {"left", run.left.size()}, {"undone", run.undone}};
+                if (!run.undone && !run.ids.isEmpty())
                     row["undo"] = "brain inbox undo " + run.key;
                 rows.append(row);
             }
@@ -489,7 +489,7 @@ QJsonValue run(QString cmd, Args &a)
         if (name == "-" ? !file.open(stdin, QIODevice::ReadOnly) : !file.open(QIODevice::ReadOnly))
             throw Outcome::notFound("Can't read " + name + ".");
         const auto plan = take(parseAuditPlan(file.readAll()));
-        if (plan.contains("suggestions")) {
+        if (plan.contains("suggestions") || plan.contains("checks")) {
             // No backup: undo reverses every decision, and frequent runs would push out older backups.
             require(!audit.allowPrivate);
             audit.dryRun = a.has("dry-run");

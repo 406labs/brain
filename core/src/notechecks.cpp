@@ -432,6 +432,24 @@ Outcome NoteChecks::settle(qint64 id, const QString &choice, int noteRev, int ot
     return tx.commit();
 }
 
+Result<bool> NoteChecks::reopen(qint64 id)
+{
+    Transaction tx(m_db);
+    BRAIN_TRY(tx.status());
+    // A pair the model found fine is settled too, but was never a finding.
+    auto q = m_db.prepare("UPDATE note_checks SET state='open' WHERE id=?1 AND state='settled' AND verdict<>'fine'");
+    if (!q.bind(1, id).run())
+        return q.outcome();
+    const auto findings = open();
+    if (!findings)
+        return findings.outcome();
+    const bool back = std::any_of(findings->cbegin(), findings->cend(), [&](const auto &f) { return f.id == id; });
+    // Left open for an older text, it would come back if someone restored that text.
+    if (back)
+        BRAIN_TRY(tx.commit());
+    return back;
+}
+
 Outcome NoteChecks::advise(qint64 id, const QString &choice, const QString &why, const QString &agent)
 {
     const auto reason = adviceReason(why, agent);
