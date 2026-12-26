@@ -683,7 +683,10 @@ class CliTest : public QObject
     }
     void auditReadsAndAppliesTheLibrary()
     {
-        const auto manual = call({"audit"}), automatic = call({"audit", "--auto"});
+        const auto manual = call({"audit"}), automatic = call({"audit", "--auto"}), waiting = call({"audit", "--suggestions"});
+        QVERIFY(waiting.contains("audit suggestions --json") && automatic.contains("audit --suggestions"));
+        QVERIFY(!manual.contains("audit --suggestions"));
+        call({"audit", "--auto", "--suggestions"}, 2);
         QVERIFY(manual.contains("stop and wait for my answer") && !manual.contains("--auto"));
         QVERIFY(automatic.contains("--auto --model") && !automatic.contains("wait for my answer"));
         // Printing the prompt needs no library.
@@ -715,6 +718,17 @@ class CliTest : public QObject
         call({"audit", "apply", file, "--model", "claude-haiku-5-5", "--approved", "Yes."}, 3);
         call({"audit", "apply", file, "--model", "gpt-6-luna", "--auto"}, 3);
         call({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 3, "not json");
+        // Suggestions go through the same command, but a hand-made one is the user's to decide.
+        const auto own = json({"add", "Herons nest by the lock.", "--area", "project/boatyard"}).object()["id"].toString();
+        const auto queue = json({"audit", "suggestions"}).object();
+        QCOMPARE(queue["suggestions"].toArray().size(), 0);
+        QCOMPARE(queue["for_user"].toInt(), 1);
+        const auto verdict = QJsonDocument(QJsonObject{{"suggestions", QJsonArray{QJsonObject{{"id", own}, {"action", "dismiss"},
+                                                                                             {"why", "Old."}}}}}).toJson();
+        call({"audit", "apply", "-", "--model", "claude-opus-5-6", "--approved", "Yes.", "--private"}, 2, verdict);
+        QCOMPARE(json({"audit", "apply", "-", "--model", "claude-opus-5-6", "--auto"}, 0, verdict).object()["dismissed"].toInt(), 0);
+        QCOMPARE(json({"inbox", "list"}).array().size(), 1);
+        call({"inbox", "reject", own});
         const auto rehearsal = json({"audit", "apply", file, "--model", "claude-opus-5-6", "--dry-run"}).object();
         QCOMPARE(rehearsal["saved"].toInt(), 2);
         QCOMPARE(json({"user", "history", old}).array().size(), 1);
