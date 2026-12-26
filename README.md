@@ -170,7 +170,7 @@ A new suggestion that resembles a saved note asks the same kind of question, so 
 
 Brain skips known next-message prediction requests, context handoffs and T3 agent relays. Scheduled T3 tasks and automatic status updates get no recall on their prompts, and Brain excludes them from learning.
 
-There is one exception: Claude threads that another agent starts in T3 Code. You rarely type there, so Brain learns from the replies to agent messages and status updates. The text of a status update is never stored or sent, and replies under 300 characters are skipped. Brain keeps only facts, decisions and procedures that a reply supports, files them under the thread's Git project, and never treats them as your preferences. Agent-started Codex threads are not covered.
+There is one exception: Claude threads that another agent starts in T3 Code. You rarely type there, so Brain learns from the replies to agent messages and status updates. The text of a status update is never stored or sent, and replies under 300 characters are skipped. Brain keeps only facts, decisions and procedures that a reply supports, files them under the thread's Git project, and never treats them as your preferences. They always wait in Activity for you, whatever your save policy. Agent-started Codex threads are not covered.
 
 An agent in a scheduled task can still run `brain search`. The next enabled worker run also clears recognized automated entries from the temporary queue. Saved notes and suggestions are unaffected. Recognition uses specific message prefixes and can miss future formats.
 

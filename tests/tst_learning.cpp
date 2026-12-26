@@ -999,16 +999,19 @@ class LearningTest : public QObject
         QVERIFY(sent[1][0].toObject()["agent_thread"].toBool());
         QCOMPARE(sent[1][2].toObject()["question"].toString(), "");
         QVERIFY(!QJsonDocument(sent[1]).toJson().contains("Secret build name"));
-        const auto saved = f.store->list();
-        VERIFY_OK(saved);
-        QCOMPARE(saved->size(), 1);
-        QCOMPARE(saved->first().body, cause);
-        // A claim about every project still only counts for the thread's own.
-        QCOMPARE(saved->first().area, "project/orchard");
-        QCOMPARE(saved->first().sourceRef.value_or(""), "Learning (agent thread) / orchard");
+        // Even with routine saving on, it waits: the user never read this thread.
+        QVERIFY(f.store->list()->isEmpty());
         ProposalFilter all;
         all.status.reset();
-        QCOMPARE(f.store->proposals(all)->size(), 1);
+        const auto proposed = f.store->proposals(all);
+        VERIFY_OK(proposed);
+        QCOMPARE(proposed->size(), 1);
+        QCOMPARE(proposed->first().status, ProposalStatus::Pending);
+        QCOMPARE(proposed->first().fields.body.value_or(""), cause);
+        // A claim about every project still only counts for the thread's own.
+        QCOMPARE(proposed->first().effectiveArea, "project/orchard");
+        QCOMPARE(proposed->first().sourceRef.value_or(""), "Learning (agent thread) / orchard");
+        QCOMPARE(proposed->first().reason, "From a thread that an agent ran");
         QCOMPARE(learner.status(910)["queued"].toInt(), 0);
     }
     // One agent-run turn through capture and extraction, under routine saving.
@@ -1038,20 +1041,20 @@ class LearningTest : public QObject
         QTest::addColumn<QString>("body");
         QTest::addColumn<QString>("quote");
         QTest::addColumn<int>("proposed");
-        QTest::addColumn<int>("saved");
         const QString said = "The pump stalls because the relay opens before the valve.";
         const QString asked = "The pump stalls because its fuse is loose.";
-        QTest::newRow("reply") << "The pump" << said << said << 1 << 1;
-        QTest::newRow("request only") << "The pump" << asked << asked << 0 << 0;
-        QTest::newRow("no quote") << "The pump" << said << "" << 0 << 0;
-        QTest::newRow("prefers") << "Tabs" << "The user prefers tabs for orchard files." << said << 0 << 0;
-        QTest::newRow("passive") << "Tabs" << "Tabs are preferred in orchard files." << said << 0 << 0;
-        QTest::newRow("asked") << "Reviews" << "The owner has explicitly asked for two reviews." << said << 0 << 0;
-        QTest::newRow("title") << "The user wants tabs" << "Orchard files are indented with tabs." << said << 0 << 0;
-        QTest::newRow("spanish") << "Tabs" << "El usuario prefiere tabuladores en los archivos." << said << 0 << 0;
-        // About an app's user, or maybe the owner: it waits for a decision.
-        QTest::newRow("app user") << "Logout" << "The user is logged out when the token expires." << said << 1 << 0;
-        QTest::newRow("compound") << "User tokens" << "User token refresh requires a second call." << said << 1 << 1;
+        QTest::newRow("reply") << "The pump" << said << said << 1;
+        QTest::newRow("request only") << "The pump" << asked << asked << 0;
+        QTest::newRow("no quote") << "The pump" << said << "" << 0;
+        QTest::newRow("prefers") << "Tabs" << "The user prefers tabs for orchard files." << said << 0;
+        QTest::newRow("asked") << "Reviews" << "The owner has explicitly asked for two reviews." << said << 0;
+        QTest::newRow("title") << "The user wants tabs" << "Orchard files are indented with tabs." << said << 0;
+        QTest::newRow("spanish") << "Tabs" << "La usuaria pidió tabuladores en los archivos." << said << 0;
+        // Wording can't settle these, so the user does. None is ever saved by itself.
+        QTest::newRow("indirect") << "Tabs" << "Per user request, orchard files use tabs." << said << 1;
+        QTest::newRow("wrong claim, real quote") << "The pump" << asked << said << 1;
+        QTest::newRow("window name") << "Settings" << "The Preferences window stores settings in SQLite." << said << 1;
+        QTest::newRow("technical") << "IPv6" << "The resolver prefers IPv6 when both protocols are available." << said << 1;
     }
     void agentThreadsNeedReplyEvidence()
     {
@@ -1070,19 +1073,23 @@ class LearningTest : public QObject
         ProposalFilter all;
         all.status.reset();
         QTEST(int(f.store->proposals(all)->size()), "proposed");
-        QTEST(int(f.store->list()->size()), "saved");
+        QVERIFY(f.store->list()->isEmpty());
     }
     void agentThreadsNeedAProject()
     {
         TestStore f;
-        const auto plain = f.env.root() + "/orchard";
-        QVERIFY(QDir().mkpath(plain));
+        const auto plain = f.env.root() + "/orchard", broken = f.env.root() + "/harbour";
+        QVERIFY(QDir().mkpath(plain) && QDir().mkpath(broken));
+        QFile pointer(broken + "/.git");
+        QVERIFY(pointer.open(QIODevice::WriteOnly) && pointer.write("gitdir: /nowhere/at/all") > 0);
+        pointer.close();
         const QString cause = "The pump stalls because the relay opens before the valve.";
         auto o = note(cause);
         o["kind"] = "fact";
         o["quote"] = cause;
         int runs = 0;
         agentTurn(f, plain, "Find the cause.", finding(cause), {{"memories", QJsonArray{o}}}, &runs);
+        agentTurn(f, broken, "Find the cause.", finding(cause), {{"memories", QJsonArray{o}}}, &runs);
         QCOMPARE(runs, 0);
         QVERIFY(f.store->proposals()->isEmpty() && f.store->list()->isEmpty());
     }

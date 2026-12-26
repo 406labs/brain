@@ -692,7 +692,16 @@ class CliTest : public QObject
         const auto seen = mine({"checks", "--cwd", yard});
         QCOMPARE(seen["other_id"].toString(), note);
         QVERIFY(!seen.contains("recommendation"));
+        QVERIFY(seen["proposed"].toObject()["body"].toString().endsWith("the river and the road."));
         QVERIFY(!mine({"checks", "--all"}).isEmpty());
+        // An edit carries only what it changes, so it names the note it changes.
+        const auto other = json({"user", "add", "KILN-80 ash goes to the yard bins on Friday mornings.", "--area", "general"}).object()["id"].toString();
+        const auto edit = json({"update", other, "--rev", "1", "--text", "KILN-79 firing takes nine hours in the brick kiln beside the river bank.", "--area", "project/brickyard"}).object()["id"].toString();
+        for (const auto &v : json({"checks", "--cwd", yard}).object()["suggestions"].toArray())
+            if (v.toObject()["id"].toString() == edit)
+                QCOMPARE(v.toObject()["target_id"].toString(), other);
+        QVERIFY(call({"checks", "--cwd", yard, "--json"}).contains(edit.toUtf8()));
+        call({"inbox", "reject", edit});
         // Another project's folder learns only that there is something.
         const auto text = call({"checks", "--cwd", elsewhere, "--json"});
         QVERIFY(!text.contains("KILN-79") && !text.contains("brickyard") && !text.contains(idea.toUtf8()));

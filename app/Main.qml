@@ -610,17 +610,22 @@ ApplicationWindow {
                 view.returnToBounds();
             };
             place();
-            // A rebuilt card gets its full height only when the window lays it out for the next frame.
+            // A rebuilt card gets its full height only when the window lays it out for the next frames.
             if (view.contentY < item.y + mark.offset)
-                settle = { view, item, index, place };
+                settle = { view, item, index, place, wanted: mark.offset, at: view.contentY, tries: 5 };
         }
     }
     property var settle: null
     onAfterAnimating: {
-        if (!settle) return;
-        const { view, item, index, place } = settle;
+        const s = settle;
+        if (!s) return;
         settle = null;
-        if (item && view.itemAtIndex(index) === item) place();
+        // Anyone who scrolled meanwhile stays where they went.
+        if (!s.item || s.view.moving || s.view.contentY !== s.at || s.view.itemAtIndex(s.index) !== s.item) return;
+        s.view.forceLayout();
+        s.place();
+        if (s.view.contentY < s.item.y + s.wanted && --s.tries)
+            settle = Object.assign(s, { at: s.view.contentY });
     }
     // Pending suggestions and recent saves, each keyed by the Activity group it belongs to.
     function activityRows() {
@@ -637,6 +642,7 @@ ApplicationWindow {
         loadRows(prefer,keepPlace,false)
     }
     function loadRows(prefer, keepPlace, searching) {
+        settle = null;
         const groupKey = session.key;
         const oldIndex = groups.findIndex(g => g.key === groupKey);
         const notes = keepPlace ? anchor(reviewList, session.items, "id") : null;

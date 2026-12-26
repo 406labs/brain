@@ -66,6 +66,10 @@ struct SimilarCard {
 Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(const QString &area)> &allows,
                                         bool allowPrivate, int *outside = nullptr);
 
+// Changes when a suggestion arrives or is decided, or when a note it edits or resembles changes.
+// Cheap enough to poll: it reads no text.
+Result<QString> suggestionStamp(Database &db);
+
 // The one-line reason for a recommendation, once it and the agent's name are safe to store and show.
 Result<QString> adviceReason(const QString &why, const QString &agent);
 

@@ -651,7 +651,10 @@ QJsonValue run(QString cmd, Args &a)
             for (const auto &c : take(similarCards(db, allows ? allows : [](const QString &) { return true; }, allowPrivate, &outside))) {
                 Object row{{"check", c.check}, {"action", toText(c.proposal.action)}, {"id", c.proposal.id},
                            {"title", c.proposal.fields.title.value_or(QString())}, {"area", c.proposal.effectiveArea},
+                           {"proposed", c.proposal.fields.toJson()},
                            {"other_id", c.note.id}, {"other_title", c.note.title}, {"other_area", c.noteArea}};
+                if (c.proposal.targetId)
+                    row["target_id"] = *c.proposal.targetId;
                 if (c.advice)
                     row["recommendation"] = Object{{"keep", c.advice->choice == "both"      ? QString("both")
                                                             : c.advice->choice == "replace" ? c.proposal.id

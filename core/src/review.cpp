@@ -7,6 +7,7 @@
 #include "brain/store.h"
 #include "internal_p.h"
 
+#include <QCryptographicHash>
 #include <QRegularExpression>
 
 #include <algorithm>
@@ -171,6 +172,21 @@ Result<QString> adviceReason(const QString &why, const QString &agent)
     if (const auto check = SecretFilter::check(agent); !check)
         return Outcome::rejected(RejectReason::Secret, "The agent name " + check.reason());
     return reason;
+}
+
+Result<QString> suggestionStamp(Database &db)
+{
+    auto q = db.prepare("SELECT p.id,(SELECT t.rev FROM memories t WHERE t.id=p.target_id),"
+                        "(SELECT group_concat(m.id||':'||m.rev) FROM json_each(p.flags) f "
+                        "JOIN memories m ON m.id=substr(f.value,9) WHERE f.value LIKE 'similar:%') "
+                        "FROM proposals p WHERE p.status='pending' ORDER BY p.id");
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    while (q.next())
+        for (int column = 0; column < 3; ++column)
+            hash.addData(q.text(column).toUtf8() + '\0');
+    if (q.failed())
+        return q.outcome();
+    return QString::fromLatin1(hash.result().toHex());
 }
 
 Result<QList<SimilarAdvice>> similarAdvice(Database &db)

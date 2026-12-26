@@ -379,6 +379,37 @@ class ReconcileTest : public QObject
         QCOMPARE(outside, 1);
         QCOMPARE(similarCards(f.db, everywhere, true)->size(), 1);
     }
+    void suggestionStampFollowsTheQueue()
+    {
+        TestStore f;
+        auto old = f.store->create(draft("The herb garden beside the kitchen door grows basil, thyme and rosemary.", "project/garden"), theUser());
+        auto target = f.store->create(draft("Sensors report hourly.", "project/garden"), theUser());
+        VERIFY_OK(old);
+        VERIFY_OK(target);
+        QStringList stamps{*suggestionStamp(f.db)};
+        const auto moved = [&] {
+            const auto next = *suggestionStamp(f.db);
+            const bool fresh = !stamps.contains(next) && next == *suggestionStamp(f.db);
+            stamps << next;
+            return fresh;
+        };
+        auto r = addRequest("The herb garden beside the kitchen door grows basil, thyme, rosemary and mint.", "project/garden");
+        r.action = ProposalAction::Update;
+        r.targetId = target->id;
+        auto p = f.store->propose(r, Actor::forAgent("codex", "s"));
+        VERIFY_OK(p);
+        QVERIFY(moved());
+        MemoryFields retitle;
+        retitle.title = "Renamed";
+        VERIFY_OK(f.store->update(old->id, 1, retitle, theUser()));
+        QVERIFY(moved());
+        VERIFY_OK(f.store->update(target->id, 1, retitle, theUser()));
+        QVERIFY(moved());
+        // One decided and one new: the count is the same, the queue is not.
+        VERIFY_OK(f.store->reject(p->id, theUser(), {}));
+        VERIFY_OK(f.store->propose(addRequest("The rain barrel collects water from the greenhouse roof.", "project/garden"), Actor::forAgent("codex", "s")));
+        QVERIFY(moved());
+    }
     void similarAdviceFollowsTheEditedNote()
     {
         TestStore f;

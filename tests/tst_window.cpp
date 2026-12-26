@@ -4407,7 +4407,7 @@ class WindowTest : public QObject
         QTRY_VERIFY(find("similarCard"));
         click("copyReviewPrompt");
         const auto prompt = QGuiApplication::clipboard()->text();
-        QVERIFY(prompt.contains("inbox show ID") && prompt.contains("do not accept or reject any suggestion"));
+        QVERIFY(prompt.contains("\"proposed\"") && prompt.contains("\"target_id\"") && !prompt.contains("inbox show") && prompt.contains("do not accept or reject any suggestion"));
         // Opened to the full text and scrolled down: an answer must not fold the notes or lose the place.
         click("similarExpand");
         QTRY_VERIFY(!find("similarMine")->property("truncated").toBool());
@@ -4466,6 +4466,26 @@ class WindowTest : public QObject
         QCOMPARE(highlighted(), QStringList{"similarDismiss"});
         // The note is a little longer now; the owner still reads the same part of the card.
         QCOMPARE(list->property("contentY").toDouble(), bottom);
+        // A resize in the same moment as an edit elsewhere keeps the place too.
+        const auto edited = [&](const QString &body) {
+            MemoryFields next;
+            next.body = body;
+            return f.store->update(old->id, f.store->get(old->id)->rev, next, theUser()).outcome();
+        };
+        const auto reload = [&] { return QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant(p->id)), Q_ARG(QVariant, QVariant(true))); };
+        for (int width : {1000, 1100}) {
+            VERIFY_OK(edited(plan + QString(" The gate squeaks at %1.").arg(QChar(width == 1000 ? 'a' : 'b'))));
+            root->resize(width, 650);
+            QVERIFY(reload());
+            QTest::qWait(150);
+            QVERIFY2(list->property("contentY").toDouble() >= bottom - 40, qPrintable(QString::number(list->property("contentY").toDouble())));
+        }
+        // Someone who scrolls before the next frame stays where they went.
+        VERIFY_OK(edited(plan + " The gate is quiet."));
+        QVERIFY(reload());
+        list->setProperty("contentY", 10);
+        QTest::qWait(150);
+        QCOMPARE(list->property("contentY").toDouble(), 10.);
         list->setProperty("contentY", list->property("contentHeight").toDouble() - list->height());
         QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
         click("similarBoth");
