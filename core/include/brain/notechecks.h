@@ -28,6 +28,8 @@ struct NoteFinding {
     QString quote, otherQuote; // from note and other, or from the chat
     QString agent;
     qint64 at = 0;
+    // An agent's recommendation, in settle()'s terms: "keep" or the id of the note to archive.
+    QString advice, adviceWhy, adviceAgent;
 };
 
 // Finds saved notes that contradict each other, repeat each other or went out of date.
@@ -76,8 +78,13 @@ public:
     Result<QList<NoteFinding>> open(bool hints = false);
     // choice is "keep" or the id of the note to archive. Revisions are those the owner saw.
     Outcome settle(qint64 id, const QString &choice, int noteRev, int otherRev = 0);
-    // Counts, and findings by note id and title for the CLI.
-    Result<QJsonObject> status();
+    // Records what an agent recommends for an open finding, replacing an earlier recommendation. The
+    // notes stay as they are: only settle() acts. It lasts until either note gets a new revision, even
+    // one that restores the old text.
+    Outcome advise(qint64 id, const QString &choice, const QString &why, const QString &agent);
+    // Counts, and findings by note id and title for the CLI. With `allows`, only findings whose notes
+    // are all in accepted areas; `outside` counts the rest.
+    Result<QJsonObject> status(const std::function<bool(const QString &area)> &allows = {});
     // A short warning for each of these notes that has an open finding. Reads only. It names the other
     // note only if `allows` accepts that note's area.
     static QHash<QString, QString> warnings(Database &db, const QStringList &ids,

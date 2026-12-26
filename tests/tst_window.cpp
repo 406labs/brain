@@ -3704,6 +3704,45 @@ class WindowTest : public QObject
             QTest::qWait(150);
             QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheck.png")));
         }
+        // An agent can recommend a side. The open card picks it up, and the owner still decides.
+        QVERIFY(!find("noteCheckAdvice") && !find("noteCheckKeep0")->property("primary").toBool());
+        click("copyReviewPrompt");
+        const auto prompt = QGuiApplication::clipboard()->text();
+        QVERIFY(prompt.contains("checks recommend CHECK --keep ID") && prompt.contains("Do not edit or archive any note"));
+        const auto finding = checks.open()->first();
+        const QStringList choices{"noteCheckKeep0", "noteCheckKeep1", "noteCheckBoth"};
+        const auto places = [&] {
+            QList<QRectF> list;
+            for (const auto &name : choices)
+                list << find(name)->mapRectToScene(find(name)->boundingRect());
+            return list;
+        };
+        const auto before = places();
+        const auto why = QString("The code merges on green. ").repeated(11).trimmed();
+        VERIFY_OK(checks.advise(finding.id, finding.other->id, why, "codex"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdvice"), 6000);
+        QCOMPARE(find("noteCheckAdvice")->property("text").toString(), "Codex recommends keeping only “" + finding.note.title.chopped(1) + "”.");
+        QCOMPARE(find("noteCheckAdviceWhy")->property("text").toString(), why);
+        // It arrived by itself, so no choice may have moved under the pointer.
+        QTest::qWait(150);
+        QCOMPARE(places(), before);
+        VERIFY_OK(checks.advise(finding.id, finding.other->id, why, "claude"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdvice")->property("text").toString().startsWith("Claude recommends"), 6000);
+        QVERIFY(find("noteCheckKeep0")->property("primary").toBool());
+        QVERIFY(!find("noteCheckKeep1")->property("primary").toBool() && !find("noteCheckBoth")->property("primary").toBool());
+        QCOMPARE(w.pending(), 1);
+        if (!shots.isEmpty()) {
+            QTest::qWait(150);
+            QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheckAdvice.png")));
+        }
+        // The same words, split differently between the agent and the reason.
+        VERIFY_OK(checks.advise(finding.id, "keep", "Review says both apply.", "codex"));
+        QTRY_COMPARE_WITH_TIMEOUT(find("noteCheckAdviceWhy")->property("text").toString(), "Review says both apply.", 6000);
+        VERIFY_OK(checks.advise(finding.id, "keep", "says both apply.", "codex Review"));
+        QTRY_COMPARE_WITH_TIMEOUT(find("noteCheckAdviceWhy")->property("text").toString(), "says both apply.", 6000);
+        VERIFY_OK(checks.advise(finding.id, "keep", "They cover different branches.", "someone"));
+        QTRY_COMPARE_WITH_TIMEOUT(find("noteCheckAdvice")->property("text").toString(), "An agent recommends keeping both.", 6000);
+        QVERIFY(find("noteCheckBoth")->property("primary").toBool() && !find("noteCheckKeep0")->property("primary").toBool());
         click("noteCheckBoth");
         QTRY_COMPARE(w.pending(), 0);
         QTRY_VERIFY(!find("noteCheckCard"));
@@ -3729,9 +3768,82 @@ class WindowTest : public QObject
         QTRY_VERIFY(find("noteCheckChat"));
         QVERIFY(find("noteCheckChat")->property("text").toString().contains("we stopped merging that way"));
         QVERIFY(!find("noteCheckSide1"));
+        VERIFY_OK(checks.advise(checks.open()->first().id, kept, "The chat replaced it.", "claude"));
+        QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdvice"), 6000);
+        QCOMPARE(find("noteCheckAdvice")->property("text").toString(), "Claude recommends archiving this note.");
+        QVERIFY(find("noteCheckKeep0")->property("primary").toBool() && !find("noteCheckBoth")->property("primary").toBool());
         click("noteCheckEdit0");
         QTRY_VERIFY(root->property("editing").toBool());
         QCOMPARE(root->property("current").toMap()["id"].toString(), kept);
+    }
+    void adviceNeverMovesAChoice()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        const auto filler = QString(" The orchard keeps a long list of merge rules for every pull request.").repeated(20);
+        auto green = f.store->create(draft("Merge the orchard pull request when checks are green." + filler, "project/orchard"), theUser());
+        auto asked = f.store->create(draft("Merge the orchard pull request only after the owner says so." + filler, "project/orchard"), theUser());
+        VERIFY_OK(green);
+        VERIFY_OK(asked);
+        NoteChecks checks(f.db);
+        for (int read = 0; read < 2; ++read) {
+            auto pairs = checks.waiting(16);
+            VERIFY_OK(pairs);
+            QCOMPARE(pairs->size(), 1);
+            VERIFY_OK(checks.record(*pairs, {{"checked", 1}, {"findings", QJsonArray{QJsonObject{{"pair", 1}, {"verdict", "conflict"},
+                {"stale", "none"}, {"quote_a", pairs->first().a.body.left(50)}, {"quote_b", pairs->first().b.body.left(50)},
+                {"reason", "One merges when green, the other waits for the owner."}}}}}, "claude", QDateTime::currentSecsSinceEpoch()));
+        }
+        const auto finding = checks.open()->first();
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        root->resize(1100, 650);
+        auto find = [root](const QString &name) {
+            auto item = visualItem(root, name);
+            return item && item->isVisible() ? item : nullptr;
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_VERIFY(find("noteCheckCard"));
+        QTest::qWait(200);
+        auto card = find("noteCheckCard");
+        const double bottom = card->property("contentHeight").toDouble() - card->height();
+        // The case that goes wrong: nothing below to scroll to, so a taller card would shift its content.
+        QVERIFY(bottom > 20);
+        card->setProperty("contentY", bottom);
+        QTest::qWait(100);
+        const auto places = [&] {
+            QList<QRectF> list;
+            for (const auto name : {"noteCheckKeep0", "noteCheckKeep1", "noteCheckBoth", "noteCheckCard"})
+                list << find(name)->mapRectToScene(find(name)->boundingRect());
+            return list;
+        };
+        const auto before = places();
+        const auto footer = find("noteCheckFooter")->mapRectToScene(find("noteCheckFooter")->boundingRect());
+        QVERIFY(footer.height() >= 100 && footer.bottom() <= root->height());
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        for (const auto &why : {QString("The code merges on green. ").repeated(11).trimmed(), QString("It merges."),
+                                QString("The owner decides here. ").repeated(12).trimmed()}) {
+            VERIFY_OK(checks.advise(finding.id, finding.other->id, why, "codex"));
+            QTRY_VERIFY_WITH_TIMEOUT(find("noteCheckAdviceWhy") && find("noteCheckAdviceWhy")->property("text").toString() == why, 6000);
+            QTest::qWait(150);
+            QCOMPARE(places(), before);
+            if (!shots.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(shots).filePath("noteCheckScrolled.png")));
+        }
+        // Dropping it again leaves everything in place too.
+        VERIFY_OK(f.db.exec("UPDATE note_checks SET advice=''"));
+        QTRY_VERIFY_WITH_TIMEOUT(!find("noteCheckAdvice"), 6000);
+        QTest::qWait(150);
+        QCOMPARE(places(), before);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, before[2].center().toPoint());
+        QTRY_COMPARE(w.pending(), 0);
+        QCOMPARE(f.store->get(green->id)->status, MemoryStatus::Active);
+        QCOMPARE(f.store->get(asked->id)->status, MemoryStatus::Active);
     }
     void reviewQueueByKeyboard()
     {

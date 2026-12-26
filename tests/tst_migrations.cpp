@@ -153,6 +153,7 @@ private slots:
     void statementWrapperBasics();
     void transactionRollsBackUnlessCommitted();
     void upgradeKeepsExistingSuggestionsOutOfNotifications();
+    void upgradeKeepsFindings();
 };
 
 void MigrationsTest::freshDatabaseHasTheWholeSchema()
@@ -165,8 +166,8 @@ void MigrationsTest::freshDatabaseHasTheWholeSchema()
 
     const auto version = db.schemaVersion();
     VERIFY_OK(version);
-    QCOMPARE(*version, 8);
-    QCOMPARE(Database::latestSchemaVersion(), 8);
+    QCOMPARE(*version, 9);
+    QCOMPARE(Database::latestSchemaVersion(), 9);
     QCOMPARE(count(db, "SELECT count(*) FROM settings"), 0);
 
     const QStringList tables = names(db, "table");
@@ -865,8 +866,43 @@ void MigrationsTest::upgradeKeepsExistingSuggestionsOutOfNotifications()
 
     Database db;
     VERIFY_OK(db.open(env.databasePath()));
-    QCOMPARE(*db.schemaVersion(), 8);
+    QCOMPARE(*db.schemaVersion(), 9);
     QCOMPARE(pragmaText(db, "SELECT value FROM settings WHERE key = 'notify/cursor'"), QStringLiteral("2"));
+}
+
+void MigrationsTest::upgradeKeepsFindings()
+{
+    TestEnv env;
+    VERIFY_OK(env.paths().ensureDataDir());
+    sqlite3 *raw = nullptr;
+    QCOMPARE(sqlite3_open(env.databasePath().toUtf8().constData(), &raw), SQLITE_OK);
+    std::vector<detail::Migration> before = detail::migrations();
+    while (before.back().version > 8)
+        before.pop_back();
+    VERIFY_OK(detail::applyMigrations(raw, before));
+    QCOMPARE(sqlite3_exec(raw,
+                          "INSERT INTO memories(id,rev,title,body,kind,area,sensitivity,status,origin,provenance,created_at,updated_at,content_hash) "
+                          "VALUES('m_12345678',1,'Merge','Merge when green','fact','general','normal','active','user','user-confirmed',"
+                          "'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','x');"
+                          "INSERT INTO note_checks(id,note_id,note_hash,verdict,stale_id,reason,quote,agent,state,attempts,checked_at) "
+                          "VALUES(7,'m_12345678','h','outdated','m_12345678','Changed','we stopped','claude','open',2,99);",
+                          nullptr, nullptr, nullptr),
+             SQLITE_OK);
+    QCOMPARE(sqlite3_close(raw), SQLITE_OK);
+
+    Database db;
+    VERIFY_OK(db.open(env.databasePath()));
+    QCOMPARE(count(db, "SELECT count(*) FROM note_checks WHERE id=7 AND note_hash='h' AND verdict='outdated' AND other_id IS NULL "
+                       "AND stale_id='m_12345678' AND reason='Changed' AND quote='we stopped' AND agent='claude' AND state='open' "
+                       "AND attempts=2 AND checked_at=99 AND advice='' AND advice_rev=0"), 1);
+    const auto indexes = names(db, "index");
+    QVERIFY(indexes.contains("note_checks_pair") && indexes.contains("note_checks_other"));
+    // A finding's number never goes to another one, including the numbers from before the upgrade.
+    VERIFY_OK(db.exec("DELETE FROM note_checks"));
+    VERIFY_OK(db.exec("INSERT INTO note_checks(note_id,note_hash,verdict,agent,state,checked_at) VALUES('m_12345678','h','fine','claude','settled',1)"));
+    QCOMPARE(count(db, "SELECT id FROM note_checks"), 8);
+    VERIFY_OK(db.exec("DELETE FROM memories"));
+    QCOMPARE(count(db, "SELECT count(*) FROM note_checks"), 0);
 }
 
 QTEST_GUILESS_MAIN(MigrationsTest)

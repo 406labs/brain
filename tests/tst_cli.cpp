@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <brain/database.h>
 #include <brain/notechecks.h>
+#include <brain/store.h>
 using namespace brain;
 
 class CliTest : public QObject
@@ -597,9 +598,85 @@ class CliTest : public QObject
         status = json({"checks"}).object();
         QCOMPARE(status["findings"].toArray().size(), 1);
         QCOMPARE(status["findings"].toArray().first().toObject()["reason"].toString(), "They disagree on when to merge.");
+        const auto check = QString::number(status["findings"].toArray().first().toObject()["check"].toInteger());
+        const auto advised = [&](const QString &keep) {
+            const auto o = json({"checks", "recommend", check, "--keep", keep, "--why", "Checked the KILN-77 settings."}).object();
+            return o["findings"].toArray().first().toObject()["recommendation"].toObject();
+        };
+        QCOMPARE(advised("both")["keep"].toString(), "both");
+        QCOMPARE(advised(asked)["keep"].toString(), asked);
+        QCOMPARE(advised(green)["keep"].toString(), green);
+        QCOMPARE(advised(green)["agent"].toString(), "codex");
+        // Two notes: "none" would archive both, which no button does.
+        call({"checks", "recommend", check, "--keep", "none", "--why", "Neither."}, 3);
+        call({"checks", "recommend", "999", "--keep", "both", "--why", "No such finding."}, 1);
+        call({"checks", "recommend", check, "--keep", "both"}, 2);
+        call({"checks", "recommend", check, "--why", "No pick."}, 2);
+        call({"checks", "--keep", "both"}, 2);
+        for (const auto &id : {green, asked})
+            QCOMPARE(json({"get", id}).object()["status"].toString(), "active");
         QVERIFY(!json({"checks", "off"}).object()["enabled"].toBool(true));
         QVERIFY(json({"checks", "on"}).object()["enabled"].toBool());
         call({"checks", "sometimes"}, 2);
+    }
+    void checksStayInTheirFolder()
+    {
+        const auto kiln = checkout("kilnyard"), elsewhere = checkout("boatyard");
+        const auto green = json({"user", "add", "KILN-78 pull requests merge when green", "--area", "project/kilnyard"}).object()["id"].toString();
+        const auto asked = json({"user", "add", "KILN-78 pull requests merge only when asked", "--area", "general"}).object()["id"].toString();
+        {
+            Database db;
+            QVERIFY(db.open(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+            QVERIFY(NoteChecks(db).recordChat(*Store(db).get(green), "we stopped merging that way", "The rule changed.", "claude", 1));
+            for (int read = 0; read < 2; ++read) {
+                NoteChecks checks(db);
+                auto pairs = checks.waiting(16);
+                QVERIFY(pairs);
+                QJsonArray found;
+                for (int i = 0; i < pairs->size(); ++i)
+                    if (const auto &p = pairs->at(i); QSet{p.a.id, p.b.id} == QSet{green, asked})
+                        found.append(QJsonObject{{"pair", i + 1}, {"verdict", "conflict"}, {"stale", "none"}, {"quote_a", p.a.body},
+                                                 {"quote_b", p.b.body}, {"reason", "They disagree on when to merge."}});
+                QCOMPARE(found.size(), 1);
+                QVERIFY(checks.record(*pairs, {{"checked", int(pairs->size())}, {"findings", found}}, "claude", 2));
+            }
+        }
+        // Both the pair, which has a global side, and the project's own note stay with the project.
+        const auto seen = json({"checks", "--cwd", kiln}).object();
+        QCOMPARE(seen["findings"].toArray().size(), 2);
+        QCOMPARE(seen["outside"].toInt(), 0);
+        const auto text = call({"checks", "--cwd", elsewhere, "--json"});
+        QVERIFY(!text.contains("KILN-78") && !text.contains("kilnyard") && !text.contains("stopped merging"));
+        QCOMPARE(json({"checks", "--cwd", elsewhere}).object()["outside"].toInt(), 2);
+        QCOMPARE(json({"checks", "--all"}).object()["findings"].toArray().size(), 2);
+        call({"checks", "--all", "--cwd", kiln}, 2);
+        for (const auto &v : seen["findings"].toArray()) {
+            const auto o = v.toObject();
+            const auto check = QString::number(o["check"].toInteger());
+            const auto keep = o.contains("other_id") ? QString("both") : QString("none");
+            call({"checks", "recommend", check, "--keep", keep, "--why", "Read it.", "--cwd", elsewhere}, 1);
+            json({"checks", "recommend", check, "--keep", keep, "--why", "Read it.", "--cwd", kiln});
+        }
+        for (const auto &v : json({"checks", "--cwd", kiln}).object()["findings"].toArray())
+            QCOMPARE(v.toObject()["recommendation"].toObject()["keep"].toString(), v.toObject().contains("other_id") ? "both" : "none");
+
+        // Access revoked while the command still waits for its reason.
+        QProcess slow;
+        slow.setProcessEnvironment(env);
+        slow.setWorkingDirectory(kiln);
+        slow.start(CLI_PATH, {"checks", "recommend", QString::number(seen["findings"].toArray().first().toObject()["check"].toInteger()),
+                              "--keep", "both", "--why", "-", "--json"});
+        QVERIFY(slow.waitForStarted());
+        QTest::qWait(500);
+        const auto rule = json({"scope", "add", kiln, "--allow", "general"}).object()["id"].toInteger();
+        slow.write("A late reason.");
+        slow.closeWriteChannel();
+        QVERIFY(slow.waitForFinished(12000));
+        QCOMPARE(slow.exitCode(), 1);
+        QVERIFY(!slow.readAllStandardOutput().contains("KILN-78"));
+        QCOMPARE(json({"checks", "--cwd", kiln}).object()["outside"].toInt(), 2);
+        QVERIFY(!call({"checks", "--all", "--json"}).contains("A late reason."));
+        call({"scope", "remove", QString::number(rule)});
     }
     void onlyTalkRulesOutsideProjects()
     {
