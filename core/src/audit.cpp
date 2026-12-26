@@ -304,7 +304,7 @@ QString suggestionsPrompt(const QString &cli)
         "7. Rehearse: `%1 audit apply PLAN.json --auto --model YOUR-MODEL --dry-run --json`. Look at whatever it skipped. Then "
         "run it without `--dry-run`. Don't use `inbox accept` or `inbox reject`, or work around a refusal.\n"
         "8. Delete your temporary files and finish with a short report: what you saved, how many you dismissed and why, what "
-        "you left, how many more wait for me (`for_user`), and the undo command from the result. `%1 audit history` shows that "
+        "you left, how many more wait for me (`for_user`), and the undo command if the result has one. `%1 audit history` shows that "
         "command again.\n").arg(cli);
 }
 
