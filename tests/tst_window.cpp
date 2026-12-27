@@ -79,7 +79,9 @@ class AtlasWindow : public Window
     Q_OBJECT
   public:
     QString modelName = "keyword";
+    QRect area{0, 25, 1440, 875};
     Q_INVOKABLE QString active() { return modelName; }
+    QRect launchArea() const override { return area; }
 };
 
 // A vertical fraction of the area the map fits into, between its floating
@@ -492,6 +494,8 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
         auto first = QString::number(rows->first().id);
         QVERIFY(surface->neighborhood(first).contains(QString::number(rows->at(1).id)));
+        // Titles stay hidden on a sealed map, so the line under the heading says how to see them.
+        QCOMPARE(map->findChild<QQuickItem *>("mapLegend")->property("text").toString(), "Color shows folder · Hover to see filenames");
         capture("collectionFlat");
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(surface->position(first)).toPoint());
         QTRY_COMPARE(view->property("openedId").toString(), first);
@@ -929,6 +933,72 @@ class WindowTest : public QObject
         root->setProperty("library",QVariantList{row});
         QTRY_VERIFY(surface->titleLabels().isEmpty());
     }
+    void windowRemembersItsSize()
+    {
+        // Centred below the title bar, and never larger than the screen.
+        QCOMPARE(desktop::centred(QSize(1240, 700), QRect(0, 25, 1440, 875)), QRect(100, 128, 1240, 700));
+        QCOMPARE(desktop::centred(QSize(1400, 840), QRect(0, 25, 1440, 875)), QRect(20, 58, 1400, 840));
+        QCOMPARE(desktop::centred(QSize(2400, 1300), QRect(1440, 0, 1512, 944)), QRect(1440, 32, 1512, 912));
+
+        TestStore f;
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        const auto launch = [&](const QRect &area, const std::function<void(QQuickWindow *)> &use) {
+            AtlasWindow w;
+            w.area = area;
+            QVERIFY(w.open());
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("brain", &w);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            QGuiApplication::setQuitOnLastWindowClosed(false);
+            auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(root && QTest::qWaitForWindowExposed(root));
+            use(root);
+        };
+        const auto saved = [&] { return *f.store->setting("window_size"); };
+        const QRect laptop(0, 25, 1440, 875), monitor(0, 25, 2560, 1415);
+
+        // Nothing to remember until it has been resized.
+        launch(laptop, [&](QQuickWindow *root) {
+            QCOMPARE(root->size(), QSize(1150, 742));
+            root->close();
+            QCOMPARE(saved(), QString());
+        });
+        launch(laptop, [&](QQuickWindow *root) {
+            root->resize(1240, 700);
+            QVERIFY(root->close());
+            QCOMPARE(saved(), QString("1240x700"));
+        });
+        launch(laptop, [&](QQuickWindow *root) {
+            QCOMPARE(root->geometry(), QRect(100, 128, 1240, 700));
+            // Hiding it for the floating map saves too, also when it goes back to an earlier size.
+            root->resize(1300, 760);
+            root->hide();
+            QCOMPARE(saved(), QString("1300x760"));
+            root->showNormal();
+            root->resize(1240, 700);
+            root->showMinimized();
+            QCOMPARE(saved(), QString("1240x700"));
+            // Full screen isn't a size to come back to.
+            root->showFullScreen();
+            root->resize(1440, 900);
+            root->close();
+            QCOMPARE(saved(), QString("1240x700"));
+        });
+        // A size from a larger screen fits the smaller one, and is still there on the larger one.
+        launch(monitor, [&](QQuickWindow *root) {
+            root->resize(2200, 1200);
+            root->close();
+        });
+        launch(laptop, [&](QQuickWindow *root) {
+            QCOMPARE(root->size(), QSize(1440, 843));
+            root->close();
+        });
+        launch(monitor, [&](QQuickWindow *root) { QCOMPARE(root->size(), QSize(2200, 1200)); });
+
+        VERIFY_OK(f.store->setSetting("window_size", "wide"));
+        launch(laptop, [&](QQuickWindow *root) { QCOMPARE(root->size(), QSize(1150, 742)); });
+    }
     void liveAgentChanges()
     {
         TestStore f;
@@ -1290,6 +1360,44 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(false))));
         root->resize(root->minimumSize());
         capture("mapLayoutMeaningNarrow");
+
+        // The learning status sits at the bottom left, in line with the switches.
+        auto map = root->findChild<QQuickItem *>("memoryMap");
+        auto status = root->findChild<QQuickItem *>("mapLearningStatus");
+        auto topics = visualItem(root, "topicsToggle");
+        QVERIFY(map && status && topics && topics->isVisible());
+        const auto place = [&](QQuickItem *item) { return item->mapRectToItem(map, item->boundingRect()); };
+        QCOMPARE(place(status).x(), 20.);
+        QCOMPARE(place(status).center().y(), place(topics).center().y());
+        QVERIFY(place(status).right() < place(topics).left());
+        // The open list leaves too little room, so it moves above them. A long message still fits.
+        root->setProperty("browseAll", true);
+        auto access = live(root);
+        access->setProperty("agent", "Claude");
+        access->setProperty("kind", "looked up");
+        access->setProperty("ids", QStringList(meaning.keys()).mid(0, 12));
+        auto message = visualItem(root, "mapLearningText");
+        QVERIFY(message);
+        QTRY_COMPARE(message->property("text").toString(), "Claude looked up 12 memories");
+        QTRY_VERIFY(place(status).bottom() < place(topics).top());
+        QTRY_VERIFY(!message->property("truncated").toBool());
+        QCOMPARE(place(status).x(), 20.);
+        // The dots and the topics panel stay clear of it.
+        QVERIFY(surface->height() - surface->property("bottomInset").toReal() < place(status).top());
+        capture("mapStatusBesideList");
+        click("topicsToggle");
+        auto panel = visualItem(root, "topicsPanel");
+        QTRY_VERIFY(panel->isVisible());
+        QVERIFY(place(panel).bottom() < place(status).top());
+        capture("mapStatusBesideTopics");
+        click("topicsToggle");
+        // With enough room, it sits beside them again and the longest message fits.
+        root->resize(1240, 742);
+        access->setProperty("ids", QStringList(meaning.keys()).mid(0, 12));
+        QTRY_COMPARE(message->property("text").toString(), "Claude looked up 12 memories");
+        QTRY_COMPARE(place(status).center().y(), place(topics).center().y());
+        QVERIFY(place(status).right() < place(topics).left());
+        QVERIFY(!message->property("truncated").toBool());
     }
     // Grouped by topic, linked notes trade places within their topic to sit close together.
     void topicLayoutShortensLines()
@@ -2401,6 +2509,9 @@ class WindowTest : public QObject
         root->setProperty("dataRows",rows);
         root->setProperty("topic","Garden");
         QCOMPARE(surface->position("701"),QPointF(-1,-1));
+        root->setProperty("topic","");
+        QTRY_VERIFY(visualItem(qobject_cast<QQuickWindow *>(root),"mapLegend")->property("text").toString().endsWith("700 shown, search to narrow"));
+        root->setProperty("topic","Garden");
         emit w.recalled("codex",{"701"});
         QVERIFY(surface->position("701")!=QPointF(-1,-1));
         QCOMPARE(surface->position("699"),QPointF(-1,-1));

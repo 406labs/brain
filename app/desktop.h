@@ -37,6 +37,14 @@ inline QPoint cornerPosition(QString corner, const QSize &size, const QRect &ava
     return {x, y};
 }
 
+// The middle of the screen, no larger than fits below a title bar.
+inline QRect centred(const QSize &size, const QRect &available, int titleBar = 32)
+{
+    const auto room = available.adjusted(0, titleBar, 0, 0);
+    const auto fits = size.boundedTo(room.size());
+    return {room.topLeft() + QPoint((room.width() - fits.width()) / 2, (room.height() - fits.height()) / 2), fits};
+}
+
 // Where a window may sit: anywhere, even mostly off screen, as long as a
 // grab-sized piece stays on some screen so it can be dragged back.
 inline QPoint keepReachable(const QRect &window, const QList<QRect> &screens, int grab = 48)
