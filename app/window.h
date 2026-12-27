@@ -87,6 +87,15 @@ class Window : public QObject
     }
     bool dirtyIndex = false;
     void fail(const QString &msg) { emit notice(msg); }
+    std::optional<QPoint> savedPoint(const QString &key)
+    {
+        const auto saved = store.setting(key);
+        const auto parts = saved ? saved->split(',') : QStringList();
+        if (parts.size() != 2) return {};
+        bool x = false, y = false;
+        const QPoint point(parts[0].toInt(&x), parts[1].toInt(&y));
+        return x && y ? std::optional(point) : std::nullopt;
+    }
     template <class T> bool ok(const Result<T> &r)
     {
         if (!r)
@@ -226,6 +235,17 @@ class Window : public QObject
                 places.insert(it.key(), place);
         return places;
     }
+    Q_INVOKABLE bool topicsOpen()
+    {
+        auto panel = store.setting("map_topics");
+        return panel && *panel == "open";
+    }
+    Q_INVOKABLE bool saveTopicsOpen(bool open)
+    {
+        const auto saved = store.setSetting("map_topics", open ? "open" : "closed");
+        if (!saved) fail(saved.message());
+        return saved.ok();
+    }
     Q_INVOKABLE QVariantMap floatingMap()
     {
         auto read = [this](const QString &key, const QString &fallback) {
@@ -238,13 +258,8 @@ class Window : public QObject
         QVariantMap map{{"enabled", read("floating_map", "off") == "on"},
                         {"corner", desktop::corners().contains(corner) ? corner : QString("top-right")},
                         {"size", qBound(floatingMin, read("floating_map_size", "240").toInt(), floatingMax)}};
-        const auto position = read("floating_map_position", "").split(',');
-        bool x = false, y = false;
-        if (position.size() == 2) {
-            const QPoint point(position[0].toInt(&x), position[1].toInt(&y));
-            if (x && y)
-                map.insert("position", point);
-        }
+        if (const auto position = savedPoint("floating_map_position"))
+            map.insert("position", *position);
         return map;
     }
     // Leaves the saved position alone when none is given.
@@ -272,20 +287,38 @@ class Window : public QObject
         if (!screen) screen = QGuiApplication::primaryScreen();
         return screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
     }
-    // Where the main window opens at its last size. Empty until it has been resized.
+    virtual QList<QRect> screenAreas() const
+    {
+        QList<QRect> areas;
+        for (auto screen : QGuiApplication::screens())
+            areas << screen->availableGeometry();
+        return areas;
+    }
+    // Overridden by tests, which have no title bars.
+    virtual int titleBarHeight() const { return desktop::titleBarHeight(); }
+    // The size and place the main window was left with. Without x and y until either has been saved.
     Q_INVOKABLE QVariantMap windowPlace()
     {
         const auto saved = store.setting("window_size");
         const auto parts = saved ? saved->split('x') : QStringList();
-        const QSize size = parts.size() == 2 ? QSize(parts[0].toInt(), parts[1].toInt()) : QSize();
-        if (size.isEmpty()) return {};
-        // Qt doesn't centre a window that nearly fills the screen, and the screen may be a smaller one now.
-        const auto place = desktop::centred(size, launchArea());
+        QSize size = parts.size() == 2 ? QSize(parts[0].toInt(), parts[1].toInt()) : QSize();
+        const auto position = savedPoint("window_position");
+        const bool resized = !size.isEmpty();
+        if (!resized) size = {1150, 742};
+        if (!resized && !position) return {{"width", size.width()}, {"height", size.height()}};
+        // Qt doesn't centre a window that nearly fills the screen, and the screens may be others now.
+        const auto place = desktop::reopened(size, position, screenAreas(), launchArea(), titleBarHeight());
         return {{"x", place.x()}, {"y", place.y()}, {"width", place.width()}, {"height", place.height()}};
     }
     Q_INVOKABLE bool saveWindowSize(int width, int height)
     {
         const auto saved = store.setSetting("window_size", QString("%1x%2").arg(width).arg(height));
+        if (!saved) fail(saved.message());
+        return saved.ok();
+    }
+    Q_INVOKABLE bool saveWindowPosition(int x, int y)
+    {
+        const auto saved = store.setSetting("window_position", QString("%1,%2").arg(x).arg(y));
         if (!saved) fail(saved.message());
         return saved.ok();
     }
@@ -309,10 +342,7 @@ class Window : public QObject
     Q_INVOKABLE QPoint cursorPosition() const { return QCursor::pos(); }
     Q_INVOKABLE QPoint keepReachable(QQuickWindow *window, int x, int y) const
     {
-        QList<QRect> screens;
-        for (auto screen : QGuiApplication::screens())
-            screens << screen->availableGeometry();
-        return desktop::keepReachable(QRect(QPoint(x, y), window->size()), screens);
+        return desktop::keepReachable(QRect(QPoint(x, y), window->size()), screenAreas());
     }
     Q_INVOKABLE int visualLineStart(QQuickTextDocument *editor, int position) const
     {

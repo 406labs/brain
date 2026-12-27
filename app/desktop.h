@@ -3,6 +3,7 @@
 #include <QRect>
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <QString>
 #include <QStringList>
 
@@ -45,6 +46,30 @@ inline QRect centred(const QSize &size, const QRect &available, int titleBar = 3
     return {room.topLeft() + QPoint((room.width() - fits.width()) / 2, (room.height() - fits.height()) / 2), fits};
 }
 
+// Where a window opens: the place it was left, even partly off screen, as long as its title bar can
+// still be dragged there. Otherwise, as when that screen is gone, the middle of the launch screen.
+inline QRect reopened(const QSize &size, const std::optional<QPoint> &position, const QList<QRect> &screens,
+                      const QRect &launch, int titleBar = 32, int grab = 48)
+{
+    if (!position)
+        return centred(size, launch, titleBar);
+    const QRect bar(*position - QPoint(0, titleBar), QSize(size.width(), titleBar));
+    std::optional<QRect> fitted;
+    for (const auto &screen : screens) {
+        const auto shared = bar.intersected(screen);
+        if (shared.width() < qMin(grab, bar.width()) || shared.height() * 2 < titleBar)
+            continue;
+        const auto room = screen.adjusted(0, titleBar, 0, 0);
+        const auto fits = size.boundedTo(room.size());
+        if (fits == size)
+            return {*position, size};
+        if (!fitted)
+            fitted = QRect(QPoint(qBound(room.left(), position->x(), room.right() + 1 - fits.width()),
+                                  qBound(room.top(), position->y(), room.bottom() + 1 - fits.height())), fits);
+    }
+    return fitted ? *fitted : centred(size, launch, titleBar);
+}
+
 // Where a window may sit: anywhere, even mostly off screen, as long as a
 // grab-sized piece stays on some screen so it can be dragged back.
 inline QPoint keepReachable(const QRect &window, const QList<QRect> &screens, int grab = 48)
@@ -79,12 +104,15 @@ unsigned long floatingPanelBehavior();
 // The panel's content view. It tells window when the pointer enters or leaves.
 NSView *floatingPanelView(QWindow *window);
 #endif
+// The height of a window's title bar, known before there is a window.
+int titleBarHeight();
 // Brain shows no Dock icon while the floating map is its only window.
 void showInDock(bool shown);
 // Calls reopen when Brain is opened again while it runs: from Finder, Spotlight or the Dock.
 void receiveReopen(std::function<void()> reopen);
 #else
 inline QWindow *floatAboveApps(QWindow *window) { return window; }
+inline int titleBarHeight() { return 32; }
 inline void showInDock(bool) {}
 inline void receiveReopen(std::function<void()>) {}
 #endif

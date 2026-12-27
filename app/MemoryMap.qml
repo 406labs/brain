@@ -35,7 +35,10 @@ Rectangle {
     }
     property string hoverId: ""
     // The topics panel, and the topic whose dots it highlights while a row is hovered.
-    property bool topicsOpen: false
+    property bool topicsOpen: brain.topicsOpen()
+    function showTopics(open) {
+        if (topicsOpen !== open && brain.saveTopicsOpen(open)) topicsOpen = open
+    }
     property string topicHover: ""
     onTopicsOpenChanged: topicHover = ""
     property var hoverEdge: ({})
@@ -212,6 +215,7 @@ Rectangle {
     }
     Column {
         id: heading
+        objectName: "mapHeading"
         x: 28; y: 24; spacing: 5
         z: 2
         Row {
@@ -225,34 +229,23 @@ Rectangle {
                 font.letterSpacing: -0.45
             }
             Label {
+                objectName: "mapCount"
                 visible: !!map.collection || (!host.libraryList && host.library.length > 0)
                 anchors.baseline: mapTitle.baseline
                 color: host.muted
                 font.pixelSize: 15
-                text: map.items.length
+                // Maps draw at most 700 dots.
+                text: map.items.length > 700 ? "700 of " + map.items.length + " shown" : map.items.length
             }
         }
         Label {
             color: host.muted
             font.pixelSize: 13
             objectName: "mapLegend"
-            text: {
-                if (map.collection)
-                    return "Color shows folder · " + (map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" : "Lines connect related files")
-                if (host.narrowed) {
-                    const n = host.filtered.length
-                    const count = new Set(host.filtered.map(row => row.id)).size
-                    const summary = count !== n ? n + " matches in " + count + (count === 1 ? " memory" : " memories")
-                        : n + (n === 1 ? " search match" : " search matches")
-                    // Matches from one project can sit far apart. Keep the reason in view.
-                    return surface.semanticCount ? summary + " · Placed by meaning" : summary
-                }
-                if (!host.library.length) return "Your memories will appear here"
-                const placement = !surface.semanticCount ? "Grouped by topic" :
-                    surface.semanticCount < surface.pinCount ? "By meaning and topic" : "By meaning · Color shows topic"
-                if (host.library.length > 700) return placement + " · 700 shown, search to narrow"
-                return placement + (surface.connectionCount && map.width > 610 ? " · Hover a line to see why" : "")
-            }
+            visible: !!text
+            text: map.collection
+                  ? "Color shows folder · " + (map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" : "Lines connect related files")
+                  : host.library.length ? "" : "Your memories will appear here"
         }
     }
     Button {
@@ -562,7 +555,7 @@ Rectangle {
             checked: map.topicsOpen
             Accessible.name: map.topicsOpen ? "Hide topics" : "Show topics"
             Accessible.checked: checked
-            onClicked: map.topicsOpen = !map.topicsOpen
+            onClicked: map.showTopics(!map.topicsOpen)
             background: Rectangle {
                 radius: 7
                 color: topicsButton.checked ? host.accent : topicsButton.hovered ? host.hoverFill : "transparent"
@@ -589,7 +582,7 @@ Rectangle {
     Rectangle {
         id: topicsPanel
         objectName: "topicsPanel"
-        visible: map.topicsOpen && !map.collection
+        visible: map.topicsOpen && !map.collection && host.clusters.length > 0
         z: 3
         x: 20
         y: surface.topInset
@@ -626,7 +619,7 @@ Rectangle {
                     font.pixelSize: 13
                 }
                 Item { Layout.fillWidth: true }
-                Tool { text: "Hide topics"; symbol: "close"; onClicked: map.topicsOpen = false }
+                Tool { objectName: "closeTopics"; text: "Hide topics"; symbol: "close"; onClicked: map.showTopics(false) }
             }
             TextField {
                 id: topicSearch
@@ -640,7 +633,7 @@ Rectangle {
                 color: host.ink
                 font.pixelSize: 13
                 selectByMouse: true
-                Keys.onEscapePressed: text ? clear() : (map.topicsOpen = false)
+                Keys.onEscapePressed: text ? clear() : map.showTopics(false)
                 background: Rectangle {
                     radius: 7
                     color: host.paper

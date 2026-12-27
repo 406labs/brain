@@ -18,6 +18,8 @@ So the split reflects meaning: the note sits with what it is most like, which ca
 
 Keep the layout. Weighting by project would separate related notes from different projects, and that discovery is the map's purpose. Clusters by project already exist in the topic layout used before vectors are indexed.
 
-One change: while a search or filter is active (including selecting a project), the legend used to replace "By meaning · Color shows topic" with a match count, so the explanation disappeared exactly when a project's dots were lit up. It now reads, for example, "3 search matches · Placed by meaning".
+One change: while a search or filter is active (including selecting a project), the legend used to replace "By meaning · Color shows topic" with a match count, so the explanation disappeared exactly when a project's dots were lit up. It then read, for example, "3 search matches · Placed by meaning".
 
-Not done: a project-aware view, such as a separate small map of one project's notes. Reconsider it if the legend is not enough. Usability questions, such as whether people read color as project, need real users and were not tested. Agent recall and stored memories are unaffected.
+On December 27, 2026 the whole line was removed from the memory map to keep it uncluttered. The **Topic** and **Meaning** switch at the bottom shows which layout is on, the list shows the number of matches, and a library over 700 notes shows "700 of 812 shown" beside the title.
+
+Not done: a project-aware view, such as a separate small map of one project's notes. Reconsider it if people still read distance as project. Usability questions, such as whether people read color as project, need real users and were not tested. Agent recall and stored memories are unaffected.
