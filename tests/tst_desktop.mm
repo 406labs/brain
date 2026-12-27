@@ -33,6 +33,18 @@ class DesktopTest : public QObject
 {
     Q_OBJECT
 private slots:
+    // Read before Brain has a window, to know how much of the screen one can fill.
+    void titleBar()
+    {
+        // Never ordered in, so nothing appears on screen.
+        auto window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 900, 600)
+                                                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                            NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                                    backing:NSBackingStoreBuffered defer:YES];
+        window.releasedWhenClosed = NO;
+        QCOMPARE(desktop::titleBarHeight(), int(window.frame.size.height - window.contentView.frame.size.height));
+        QVERIFY(desktop::titleBarHeight() > 10 && desktop::titleBarHeight() < 80);
+    }
     // The floating map never activates Brain, so it has to hear about the pointer
     // while another app is active. Qt alone doesn't pass that on.
     void pointerWhileInactive()

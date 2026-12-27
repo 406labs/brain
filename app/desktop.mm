@@ -131,6 +131,13 @@ QWindow *floatAboveApps(QWindow *window)
     return host;
 }
 
+int titleBarHeight()
+{
+    const auto style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
+                       NSWindowStyleMaskResizable;
+    return qRound([NSWindow frameRectForContentRect:NSMakeRect(0, 0, 400, 400) styleMask:style].size.height) - 400;
+}
+
 void showInDock(bool shown)
 {
     if (!native())

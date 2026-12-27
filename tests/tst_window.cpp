@@ -81,7 +81,10 @@ class AtlasWindow : public Window
     QString modelName = "keyword";
     QRect area{0, 25, 1440, 875};
     Q_INVOKABLE QString active() { return modelName; }
+    QList<QRect> others; // more screens
     QRect launchArea() const override { return area; }
+    QList<QRect> screenAreas() const override { return QList{area} + others; }
+    int titleBarHeight() const override { return 32; }
 };
 
 // A vertical fraction of the area the map fits into, between its floating
@@ -574,8 +577,8 @@ class WindowTest : public QObject
         QVERIFY(QTest::qWaitForWindowExposed(root));
         auto surface = root->findChild<Cortex *>("cortex");
         auto map = visualItem(root,"memoryMap");
-        auto legend = visualItem(root,"mapLegend");
-        QVERIFY(surface && map && legend);
+        auto heading = visualItem(root,"mapHeading");
+        QVERIFY(surface && map && heading);
         QTRY_VERIFY(surface->height() > 350);
         const auto groups = [&] { return root->property("clusters").toList(); };
         const auto capture = [&](QString name) {
@@ -601,7 +604,7 @@ class WindowTest : public QObject
         noLabels();
         capture("topicSmall");
         map->setProperty("zoom",2.7);
-        QVERIFY(legend->mapToItem(map,{0,legend->height()}).y() < surface->y() + surface->topInset());
+        QVERIFY(heading->mapToItem(map,{0,heading->height()}).y() < surface->y() + surface->topInset());
         capture("topicZoom");
         QVERIFY(QMetaObject::invokeMethod(map,"centerMap"));
         QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
@@ -933,6 +936,85 @@ class WindowTest : public QObject
         root->setProperty("library",QVariantList{row});
         QTRY_VERIFY(surface->titleLabels().isEmpty());
     }
+    void rememberTopicsPanel()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        const auto launch = [&](const std::function<void(QQuickWindow *, const std::function<bool()> &)> &use) {
+            AtlasWindow w;
+            QVERIFY(w.open());
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("brain", &w);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(root && QTest::qWaitForWindowExposed(root));
+            use(root, [&] { return w.topicsOpen(); });
+        };
+        const auto click = [](QQuickWindow *root, QQuickItem *item) {
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        // An empty library has no topics to list, but says what the map is for.
+        VERIFY_OK(f.store->setSetting("map_topics", "open"));
+        launch([&](QQuickWindow *root, const auto &) {
+            QVERIFY(!visualItem(root, "topicsPanel")->isVisible());
+            QVERIFY(visualItem(root, "mapLegend")->isVisible());
+        });
+        VERIFY_OK(f.store->setSetting("map_topics", ""));
+        VERIFY_OK(f.store->create(draft("Water the orchids on Friday.", "Home"), theUser()));
+
+        launch([&](QQuickWindow *root, const auto &saved) {
+            auto toggle = visualItem(root, "topicsToggle");
+            QTRY_VERIFY(toggle->isVisible());
+            QVERIFY(!visualItem(root, "topicsPanel")->isVisible());
+            // Nothing is left under the heading once there are notes.
+            QVERIFY(!visualItem(root, "mapLegend")->isVisible());
+            click(root, toggle);
+            QTRY_VERIFY(visualItem(root, "topicsPanel")->isVisible());
+            QVERIFY(saved());
+        });
+        launch([&](QQuickWindow *root, const auto &saved) {
+            auto panel = visualItem(root, "topicsPanel");
+            QTRY_VERIFY(panel->isVisible());
+            QVERIFY(visualItem(root, "topicsToggle")->property("checked").toBool());
+            QTRY_VERIFY(root->findChild<Cortex *>("cortex")->leftInset() > panel->x() + panel->width());
+            // Its own close button counts too.
+            auto close = visualItem(root, "closeTopics");
+            QTRY_VERIFY(close->width() > 0);
+            click(root, close);
+            QTRY_VERIFY(!panel->isVisible());
+            QVERIFY(!saved());
+        });
+        launch([&](QQuickWindow *root, const auto &) {
+            QTRY_VERIFY(visualItem(root, "topicsToggle")->isVisible());
+            QVERIFY(!visualItem(root, "topicsPanel")->isVisible());
+        });
+    }
+    void windowReopensInPlace()
+    {
+        const QRect laptop(0, 25, 1440, 875), monitor(1440, 0, 2560, 1415);
+        const QSize size(1200, 700);
+        const auto open = [&](QPoint at, const QList<QRect> &screens, QSize size = {1200, 700}) {
+            return desktop::reopened(size, at, screens, laptop);
+        };
+        // Exactly where it was, also partly off screen or on another monitor.
+        QCOMPARE(open({80, 120}, {laptop}), QRect({80, 120}, size));
+        QCOMPARE(open({-900, 600}, {laptop}), QRect({-900, 600}, size));
+        QCOMPARE(open({2000, 300}, {laptop, monitor}), QRect({2000, 300}, size));
+        // Centred when that monitor is gone, or when the title bar would be out of reach.
+        QCOMPARE(open({2000, 300}, {laptop}), QRect({120, 128}, size));
+        QCOMPARE(open({-1170, 300}, {laptop}), QRect({120, 128}, size));
+        QCOMPARE(open({80, 920}, {laptop}), QRect({120, 128}, size));
+        QCOMPARE(open({80, 20}, {laptop}), QRect({120, 128}, size));
+        // It shrinks and shifts only when it's too large for the screen it's on.
+        QCOMPARE(open({200, 120}, {laptop}, {2200, 800}), QRect(0, 100, 1440, 800));
+        QCOMPARE(open({200, 120}, {laptop}, {1200, 1200}), QRect(200, 57, 1200, 843));
+        QCOMPARE(open({1300, 120}, {laptop, monitor}, {2200, 1200}), QRect(1300, 120, 2200, 1200));
+        // A window as large as the screen stays that large.
+        QCOMPARE(open({0, 57}, {laptop}, {1440, 843}), QRect(0, 57, 1440, 843));
+        // Nothing saved yet.
+        QCOMPARE(desktop::reopened(size, {}, {laptop, monitor}, laptop), QRect({120, 128}, size));
+    }
     void windowRemembersItsSize()
     {
         // Centred below the title bar, and never larger than the screen.
@@ -998,6 +1080,88 @@ class WindowTest : public QObject
 
         VERIFY_OK(f.store->setSetting("window_size", "wide"));
         launch(laptop, [&](QQuickWindow *root) { QCOMPARE(root->size(), QSize(1150, 742)); });
+    }
+    void windowRemembersItsPosition()
+    {
+        TestStore f;
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        const QRect laptop(0, 25, 1440, 875), monitor(1440, 0, 2560, 1415);
+        const auto launch = [&](const QList<QRect> &others, const std::function<void(QQuickWindow *)> &use) {
+            AtlasWindow w;
+            w.area = laptop;
+            w.others = others;
+            QVERIFY(w.open());
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("brain", &w);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            QGuiApplication::setQuitOnLastWindowClosed(false);
+            auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(root);
+            use(root);
+        };
+        const auto saved = [&] { return *f.store->setting("window_position"); };
+
+        // Moved but never resized.
+        launch({}, [&](QQuickWindow *root) {
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            root->setPosition(120, 90);
+            QVERIFY(root->close());
+            QCOMPARE(saved(), QString("120,90"));
+            QCOMPARE(*f.store->setting("window_size"), QString());
+        });
+        launch({monitor}, [&](QQuickWindow *root) {
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            QCOMPARE(root->geometry(), QRect(120, 90, 1150, 742));
+            // Full screen isn't a place to come back to.
+            root->showFullScreen();
+            root->hide();
+            QCOMPARE(saved(), QString("120,90"));
+            root->showNormal();
+            root->setPosition(1700, 200);
+            root->showMinimized();
+            QCOMPARE(saved(), QString("1700,200"));
+        });
+        // Without the monitor it opens on the laptop, and goes back once the monitor does.
+        launch({}, [&](QQuickWindow *root) {
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            QCOMPARE(root->geometry(), QRect(145, 107, 1150, 742));
+            root->close();
+            QCOMPARE(saved(), QString("1700,200"));
+        });
+        launch({monitor}, [&](QQuickWindow *root) {
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            QCOMPARE(root->position(), QPoint(1700, 200));
+        });
+        // A window that starts hidden behind the floating map opens in place too.
+        VERIFY_OK(f.store->setSetting("floating_map", "on"));
+        launch({monitor}, [&](QQuickWindow *root) {
+            QVERIFY(!root->isVisible());
+            QVERIFY(QMetaObject::invokeMethod(root, "showMap"));
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            QCOMPARE(root->position(), QPoint(1700, 200));
+            root->setPosition(300, 160);
+            root->close();
+            QCOMPARE(saved(), QString("300,160"));
+        });
+        VERIFY_OK(f.store->setSetting("floating_map", "off"));
+        VERIFY_OK(f.store->setSetting("window_position", "left,top"));
+        launch({}, [&](QQuickWindow *root) {
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            QCOMPARE(root->size(), QSize(1150, 742));
+        });
+        // A window zoomed to fill the screen is kept like any other.
+        VERIFY_OK(f.store->setSetting("window_position", "300,160"));
+        launch({}, [&](QQuickWindow *root) {
+            QVERIFY(QTest::qWaitForWindowExposed(root));
+            QCOMPARE(root->position(), QPoint(300, 160));
+            root->showMaximized();
+            const auto zoomed = root->geometry();
+            QVERIFY(zoomed.topLeft() != QPoint(300, 160) && zoomed.size() != QSize(1150, 742));
+            root->close();
+            QCOMPARE(saved(), QString("%1,%2").arg(zoomed.x()).arg(zoomed.y()));
+            QCOMPARE(*f.store->setting("window_size"), QString("%1x%2").arg(zoomed.width()).arg(zoomed.height()));
+        });
     }
     void liveAgentChanges()
     {
@@ -1285,9 +1449,8 @@ class WindowTest : public QObject
         auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(root && QTest::qWaitForWindowExposed(root));
         auto surface = root->findChild<Cortex *>("cortex");
-        auto legend = visualItem(root, "mapLegend");
         auto choice = root->findChild<QQuickItem *>("mapLayout");
-        QVERIFY(surface && legend && choice);
+        QVERIFY(surface && choice);
         // Without a model there is only the topic layout, so no choice.
         QVERIFY(!choice->isVisible());
         QVERIFY(w.mapByMeaning());
@@ -1338,7 +1501,6 @@ class WindowTest : public QObject
         QCOMPARE(surface->semanticCount(), 0);
         // Only the places change: both layouts draw the same lines.
         QCOMPARE(lines(), connected);
-        QTRY_VERIFY(legend->property("text").toString().startsWith("Grouped by topic"));
         capture("mapLayoutTopic");
 
         // The floating map follows.
@@ -1910,9 +2072,9 @@ class WindowTest : public QObject
         const double mapBottom = map->mapToScene(QPointF(0,map->height())).y();
         const double controlsTop = reset->parentItem()->parentItem()->mapToScene(QPointF(0,0)).y();
         const double mapTop = map->mapToScene(QPointF(0,0)).y();
-        auto legend = visualItem(root,"mapLegend");
-        QVERIFY(legend);
-        const double headingBottom = legend->mapToScene(QPointF(0,legend->height())).y();
+        auto heading = visualItem(root,"mapHeading");
+        QVERIFY(heading);
+        const double headingBottom = heading->mapToScene(QPointF(0,heading->height())).y();
         QCOMPARE(surface->mapToScene(QPointF(0,surface->height())).y(), mapBottom);
         QCOMPARE(surface->mapToScene(QPointF(0,0)).y(), mapTop);
         QVERIFY(surface->bottomInset() >= mapBottom - controlsTop);
@@ -2272,7 +2434,7 @@ class WindowTest : public QObject
         root->findChild<QObject *>("query")->setProperty("text","keyboard");
         root->setProperty("searchApplied", true);
         // Before the periodic refresh can run the real search and replace the single result.
-        QTRY_COMPARE(visualItem(root,"mapLegend")->property("text").toString(), "1 search match · Placed by meaning");
+        QTRY_COMPARE(root->property("filtered").toList().size(), 1);
         QTRY_VERIFY(surface->width() < center.x() * 2);
         // The periodic refresh can rerun the real search and put another note first. The map
         // then keeps that one in view instead; it only turns for a match it can't show.
@@ -2510,7 +2672,7 @@ class WindowTest : public QObject
         root->setProperty("topic","Garden");
         QCOMPARE(surface->position("701"),QPointF(-1,-1));
         root->setProperty("topic","");
-        QTRY_VERIFY(visualItem(qobject_cast<QQuickWindow *>(root),"mapLegend")->property("text").toString().endsWith("700 shown, search to narrow"));
+        QTRY_COMPARE(visualItem(qobject_cast<QQuickWindow *>(root),"mapCount")->property("text").toString(), "700 of 702 shown");
         root->setProperty("topic","Garden");
         emit w.recalled("codex",{"701"});
         QVERIFY(surface->position("701")!=QPointF(-1,-1));

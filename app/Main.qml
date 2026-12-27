@@ -9,20 +9,26 @@ ApplicationWindow {
     id: win
     // Read once at launch, like the floating map below.
     readonly property var place: brain.windowPlace()
-    width: place.width ?? 1150
-    height: place.height ?? 742
+    width: place.width
+    height: place.height
     Binding on x { when: place.x !== undefined; value: place.x }
     Binding on y { when: place.y !== undefined; value: place.y }
     minimumWidth: 990
     minimumHeight: 650
-    // Saved when the window closes, hides or minimizes. Full screen isn't a size to come back to,
-    // and neither is one that only shrank to fit a smaller screen.
+    // Saved when the window closes, hides or minimizes, and only what changed since it opened: a place
+    // that was adjusted to the screens connected now doesn't replace the one from before.
     property size keptSize
+    property point keptPosition
     property int lastVisibility: Window.Hidden
     onVisibilityChanged: {
         const left = win.visibility === Window.Hidden || win.visibility === Window.Minimized
-        if (left && lastVisibility === Window.Windowed && (width !== keptSize.width || height !== keptSize.height) &&
-            brain.saveWindowSize(width, height)) keptSize = Qt.size(width, height)
+        // Full screen isn't a place to come back to.
+        if (left && (lastVisibility === Window.Windowed || lastVisibility === Window.Maximized)) {
+            if ((width !== keptSize.width || height !== keptSize.height) && brain.saveWindowSize(width, height))
+                keptSize = Qt.size(width, height)
+            if ((x !== keptPosition.x || y !== keptPosition.y) && brain.saveWindowPosition(x, y))
+                keptPosition = Qt.point(x, y)
+        }
         lastVisibility = win.visibility
     }
     // Starts hidden when the floating map was left on; clicking the map opens it.
@@ -899,6 +905,7 @@ ApplicationWindow {
     }
     Component.onCompleted: {
         keptSize = Qt.size(width, height)
+        keptPosition = Qt.point(x, y)
         brain.keepRunning(floating)
         brain.showInDock(visible || !floating)
         readLearning();
