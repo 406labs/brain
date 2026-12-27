@@ -492,6 +492,8 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(map,"switchView",Q_ARG(QVariant,QVariant(true))));
         auto first = QString::number(rows->first().id);
         QVERIFY(surface->neighborhood(first).contains(QString::number(rows->at(1).id)));
+        // Titles stay hidden on a sealed map, so the line under the heading says how to see them.
+        QCOMPARE(map->findChild<QQuickItem *>("mapLegend")->property("text").toString(), "Color shows folder · Hover to see filenames");
         capture("collectionFlat");
         QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, surface->mapToScene(surface->position(first)).toPoint());
         QTRY_COMPARE(view->property("openedId").toString(), first);
@@ -1290,6 +1292,44 @@ class WindowTest : public QObject
         QVERIFY(QMetaObject::invokeMethod(root, "setFloating", Q_ARG(QVariant, QVariant(false))));
         root->resize(root->minimumSize());
         capture("mapLayoutMeaningNarrow");
+
+        // The learning status sits at the bottom left, in line with the switches.
+        auto map = root->findChild<QQuickItem *>("memoryMap");
+        auto status = root->findChild<QQuickItem *>("mapLearningStatus");
+        auto topics = visualItem(root, "topicsToggle");
+        QVERIFY(map && status && topics && topics->isVisible());
+        const auto place = [&](QQuickItem *item) { return item->mapRectToItem(map, item->boundingRect()); };
+        QCOMPARE(place(status).x(), 20.);
+        QCOMPARE(place(status).center().y(), place(topics).center().y());
+        QVERIFY(place(status).right() < place(topics).left());
+        // The open list leaves too little room, so it moves above them. A long message still fits.
+        root->setProperty("browseAll", true);
+        auto access = live(root);
+        access->setProperty("agent", "Claude");
+        access->setProperty("kind", "looked up");
+        access->setProperty("ids", QStringList(meaning.keys()).mid(0, 12));
+        auto message = visualItem(root, "mapLearningText");
+        QVERIFY(message);
+        QTRY_COMPARE(message->property("text").toString(), "Claude looked up 12 memories");
+        QTRY_VERIFY(place(status).bottom() < place(topics).top());
+        QTRY_VERIFY(!message->property("truncated").toBool());
+        QCOMPARE(place(status).x(), 20.);
+        // The dots and the topics panel stay clear of it.
+        QVERIFY(surface->height() - surface->property("bottomInset").toReal() < place(status).top());
+        capture("mapStatusBesideList");
+        click("topicsToggle");
+        auto panel = visualItem(root, "topicsPanel");
+        QTRY_VERIFY(panel->isVisible());
+        QVERIFY(place(panel).bottom() < place(status).top());
+        capture("mapStatusBesideTopics");
+        click("topicsToggle");
+        // With enough room, it sits beside them again and the longest message fits.
+        root->resize(1240, 742);
+        access->setProperty("ids", QStringList(meaning.keys()).mid(0, 12));
+        QTRY_COMPARE(message->property("text").toString(), "Claude looked up 12 memories");
+        QTRY_COMPARE(place(status).center().y(), place(topics).center().y());
+        QVERIFY(place(status).right() < place(topics).left());
+        QVERIFY(!message->property("truncated").toBool());
     }
     // Grouped by topic, linked notes trade places within their topic to sit close together.
     void topicLayoutShortensLines()
@@ -2401,6 +2441,9 @@ class WindowTest : public QObject
         root->setProperty("dataRows",rows);
         root->setProperty("topic","Garden");
         QCOMPARE(surface->position("701"),QPointF(-1,-1));
+        root->setProperty("topic","");
+        QTRY_VERIFY(visualItem(qobject_cast<QQuickWindow *>(root),"mapLegend")->property("text").toString().endsWith("700 shown, search to narrow"));
+        root->setProperty("topic","Garden");
         emit w.recalled("codex",{"701"});
         QVERIFY(surface->position("701")!=QPointF(-1,-1));
         QCOMPARE(surface->position("699"),QPointF(-1,-1));

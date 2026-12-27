@@ -237,7 +237,8 @@ Rectangle {
             font.pixelSize: 13
             objectName: "mapLegend"
             text: {
-                if (map.collection) return "Color shows folder · Lines connect related files"
+                if (map.collection)
+                    return "Color shows folder · " + (map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" : "Lines connect related files")
                 if (host.narrowed) {
                     const n = host.filtered.length
                     const count = new Set(host.filtered.map(row => row.id)).size
@@ -249,6 +250,7 @@ Rectangle {
                 if (!host.library.length) return "Your memories will appear here"
                 const placement = !surface.semanticCount ? "Grouped by topic" :
                     surface.semanticCount < surface.pinCount ? "By meaning and topic" : "By meaning · Color shows topic"
+                if (host.library.length > 700) return placement + " · 700 shown, search to narrow"
                 return placement + (surface.connectionCount && map.width > 610 ? " · Hover a line to see why" : "")
             }
         }
@@ -259,9 +261,13 @@ Rectangle {
         visible: !map.collection
         objectName: "mapLearningStatus"
         readonly property bool paused: host.providers.some(p => host.learning[p.id]?.mode === "paused")
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.margins: 22
+        // Beside the switches, or above them when the open list leaves no room for a message.
+        // Not based on the message itself, so the map doesn't move whenever one appears.
+        readonly property real room: (topicsChoice.visible ? topicsChoice : layoutChoice.visible ? layoutChoice : viewChoice).x - x - 12
+        readonly property bool raised: visible && room < 230
+        x: 20
+        y: raised ? tools.y - height - 8 : tools.y + (tools.height - height) / 2
+        width: Math.min(implicitWidth, raised ? map.width - 40 : room)
         implicitHeight: 34
         leftPadding: 12; rightPadding: 12
         text: host.brainPaused ? "Brain paused" : map.liveIds.length ? host.live.summary :
@@ -299,7 +305,12 @@ Rectangle {
                     }
                 }
             }
-            Label { text: state.text; font.pixelSize: 12; font.weight: Font.Medium; color: host.ink }
+            Label {
+                objectName: "mapLearningText"
+                Layout.fillWidth: true
+                text: state.text; elide: Text.ElideRight
+                font.pixelSize: 12; font.weight: Font.Medium; color: host.ink
+            }
         }
     }
     Cortex {
@@ -310,7 +321,7 @@ Rectangle {
         anchors.fill: parent
         // The heading and controls float over the map instead of cutting it off.
         topInset: heading.y + heading.height + 12
-        bottomInset: map.height - tools.y + 8
+        bottomInset: map.height - (state.raised ? state.y : tools.y) + 8
         leftInset: topicsPanel.visible ? topicsPanel.x + topicsPanel.width + 8 : 0
         readonly property real frame: height - topInset - bottomInset
         readonly property real frameWidth: width - leftInset
@@ -461,28 +472,15 @@ Rectangle {
             }
         }
     }
-    // Backings keep edges that run under floating text from striking through it.
-    component Backing: Rectangle {
+    // Keeps edges that run under the heading from striking through its text.
+    Rectangle {
+        anchors.fill: heading
         anchors.margins: -8
         anchors.leftMargin: -10; anchors.rightMargin: -10
+        z: 1
         radius: 8
         color: map.color
         opacity: .82
-    }
-    Backing { anchors.fill: heading; z: 1 }
-    Backing { anchors.fill: hint }
-    Label {
-        id: hint
-        anchors.left: parent.left; anchors.leftMargin: 28
-        anchors.verticalCenter: tools.verticalCenter
-        // Its backing hugs the text, so the width only shrinks to stay clear of the switches.
-        width: Math.min(implicitWidth, (topicsChoice.visible ? topicsChoice : layoutChoice.visible ? layoutChoice : viewChoice).x - x - 18)
-        elide: Text.ElideRight
-        text: map.collection && map.flat && host.current.sensitivity === "sealed" ? "Hover to see filenames" :
-              !map.collection && host.library.length>700 ? "700 shown · Search to narrow" :
-              !map.flat ? "Drag to rotate   ·   Scroll to zoom" :
-              map.flatZoom < 1.25 ? "Drag to pan   ·   Zoom in for titles" : "Drag to pan   ·   Click a title to open"
-        font.pixelSize: 12; color: host.muted
     }
     // A row of mutually exclusive choices, such as 3D or 2D.
     component Choice: Rectangle {
@@ -596,7 +594,7 @@ Rectangle {
         x: 20
         y: surface.topInset
         width: Math.min(272, map.width - 40)
-        height: Math.max(140, tools.y - 12 - y)
+        height: Math.max(140, (state.raised ? state.y : tools.y) - 12 - y)
         radius: 12
         color: host.paper
         border.color: host.edge
