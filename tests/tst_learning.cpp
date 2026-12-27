@@ -1173,15 +1173,74 @@ class LearningTest : public QObject
         VERIFY_OK(learner.process(worker, 2000));
         QCOMPARE(runs, 2);
     }
-    void extractionPromptDoesNotInviteEmptyRuns()
+    void everyChatHasTheSameRules()
     {
-        // Short sessions still hold settled decisions; an "empty when unsure" rule made one extractor skip them.
         const auto prompt = QString::fromUtf8(extractionPrompt(LearningWork::Chat));
-        QVERIFY(prompt.startsWith("Extract up to six durable memories"));
-        QVERIFY(!prompt.contains("empty list", Qt::CaseInsensitive));
-        QVERIFY(prompt.contains("If unsupported, omit."));
-        QVERIFY(prompt.contains("Skip secrets, guesses, task status"));
+        QVERIFY(prompt.contains("return an empty memories list"));
+        // Allowing nothing once made an extractor skip short chats, so the user's own wishes are set apart.
+        QVERIFY(prompt.contains("always keep what the user says") && prompt.contains("however short the conversation is"));
+        for (const auto &rule : {"agent_thread", "waiting", "saved_notes", "outdated", "verbatim", "If unsupported, omit."})
+            QVERIFY2(prompt.contains(rule), rule);
         QVERIFY(QString::fromUtf8(extractionPrompt(LearningWork::Import)).startsWith("You are editing a personal handbook."));
+    }
+    void chatsSeeWhatAlreadyWaits()
+    {
+        TestStore f;
+        const auto project = f.env.root() + "/orchard";
+        QVERIFY(QDir().mkpath(project + "/.git"));
+        const QString known = "The pump stalls because the relay opens before the valve.";
+        const auto wait = [&](const QString &body, const QString &area = "project/orchard", const QString &source = "Learning (agent thread) / orchard",
+                              Sensitivity level = Sensitivity::Normal, Kind kind = Kind::Fact) {
+            auto request = addRequest(body, area);
+            request.fields.kind = kind;
+            request.fields.sensitivity = level;
+            const auto p = f.store->propose(request, Actor::forAgent("codex", "earlier", source));
+            [&] { VERIFY_OK(p); }();
+            return p ? p->id : QString();
+        };
+        wait(known);
+        wait("The barn roof leaks in the north corner.", "project/harbour");
+        const QString mine = "The orchard rows run from east to west.";
+        wait(mine, "project/orchard", "Learning / orchard");
+        wait("An agent added this note itself.", "project/orchard", {});
+        // A wish that the user repeats must not be skipped because it already waits.
+        wait("I prefer short reports about the orchard.", "project/orchard", "Learning / orchard", Sensitivity::Normal, Kind::Preference);
+        wait("The gate code is kept in the shed.", "project/orchard", "Learning (agent thread) / orchard", Sensitivity::Private);
+        VERIFY_OK(f.store->reject(wait("The sprayer was refilled this morning."), theUser()));
+        VERIFY_OK(f.store->accept(wait("Pears ripen best off the tree."), theUser()));
+
+        Learning learner(f.db, "claude");
+        VERIFY_OK(learner.configure("enable"));
+        QList<QJsonArray> sent;
+        Extractor worker{[] { return Allowance{}; }, [&](QJsonArray input) {
+            sent << input;
+            return QJsonObject{{"memories", QJsonArray{}}};
+        }, "claude"};
+        const auto run = [&](const QString &session, const QString &prompt, const QString &thread, qint64 at, const QString &folder) {
+            auto turn = payload();
+            turn["session_id"] = session;
+            turn["prompt_id"] = "one";
+            turn["cwd"] = folder;
+            turn["prompt"] = prompt;
+            turn["last_assistant_message"] = finding(known);
+            VERIFY_OK(learner.capture(turn, false, at, thread));
+            VERIFY_OK(learner.capture(turn, true, at + 1, thread));
+            VERIFY_OK(learner.process(worker, at + 800));
+        };
+        run("theirs", fromAgent("Find the cause."), "mcp:launch:05e426ac", 100, project);
+        run("mine", "Why does the pump stall?", {}, 2000, project);
+        run("elsewhere", "Why does a pump stall?", {}, 4000, "/");
+        QCOMPARE(sent.size(), 3);
+        for (int i = 0; i < 2; ++i) {
+            QStringList texts;
+            for (const auto &item : sent[i].last().toObject()["waiting"].toArray())
+                texts << item.toObject()["text"].toString();
+            texts.sort();
+            QCOMPARE(texts, (QStringList{mine, known}));
+        }
+        // Outside a project there is nothing to compare with, and no other project's notes to show.
+        for (const auto &item : std::as_const(sent[2]))
+            QVERIFY(!item.toObject().contains("waiting"));
     }
     void shortRepliesStayQuiet()
     {
