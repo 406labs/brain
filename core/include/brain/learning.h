@@ -39,6 +39,8 @@ class Learning
     using Prepare = std::function<Result<QJsonArray>()>;
     Outcome metered(Extractor &, qint64, const Prepare &, LearningWork, OnSuccess);
     QList<Memory> recalledNotes(const QString &session);
+    // What learning already suggested for this area and nobody has decided yet.
+    Result<QJsonArray> waitingSuggestions(const QString &area);
 
   public:
     explicit Learning(Database &database, QString provider = defaultAgent)

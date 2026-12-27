@@ -82,6 +82,12 @@ class AuditTest : public QObject
         return *p;
     }
     QJsonObject verdict(const Proposal &p, const QString &action) { return {{"id", p.id}, {"action", action}, {"why", "Checked on main."}}; }
+    QJsonObject reworded(const Proposal &p, const QString &title, const QString &body)
+    {
+        auto o = verdict(p, "save");
+        o["fields"] = QJsonObject{{"title", title}, {"body", body}};
+        return o;
+    }
     QJsonObject verdicts(const QJsonArray &list) { return {{"suggestions", list}}; }
     QStringList offered(TestStore &f)
     {
@@ -253,6 +259,102 @@ class AuditTest : public QObject
         QVERIFY(!undoBatch(f.db, batch));
         VERIFY_OK(f.store->accept(stale.id, theUser()));
     }
+    void suggestionsAreRewordedAndUndone()
+    {
+        TestStore f;
+        const auto fixed = suggested(f, "The pump stall was fixed by opening the valve first."), other = suggested(f, "Quinces keep until March.");
+        auto mark = f.db.prepare("UPDATE proposals SET source_ref='Learning (agent thread) / orchard' WHERE id=?");
+        QVERIFY(mark.bind(1, fixed.id).run());
+        const QString lesson = "A pump stalls when its relay opens before the valve, so new pumps wait for the valve.";
+        const auto p = verdicts({reworded(fixed, "Pumps wait for the valve", lesson)});
+        auto run = automatic();
+        run.dryRun = true;
+        const auto rehearsal = decideSuggestions(f.db, p, run, f.clock);
+        VERIFY_OK(rehearsal);
+        QCOMPARE((*rehearsal)["saved"].toInt(), 1);
+        QCOMPARE(offered(f), (QStringList{fixed.id, other.id}));
+        QVERIFY(f.store->list()->isEmpty());
+
+        const auto done = decideSuggestions(f.db, p, automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["saved"].toInt(), 1);
+        QCOMPARE((*done)["dismissed"].toInt(), 0);
+        QCOMPARE(offered(f), QStringList{other.id});
+        QCOMPARE(fate(f, fixed), ProposalStatus::Rejected);
+        QCOMPARE(f.store->list()->size(), 1);
+        const auto note = f.store->list()->first();
+        QCOMPARE(note.title, "Pumps wait for the valve");
+        QCOMPARE(note.body, lesson);
+        QCOMPARE(note.area, "project/orchard");
+        // Still an agent's claim, from where it was learned. Nobody has confirmed the new text.
+        QCOMPARE(note.provenance, Provenance::AgentAsserted);
+        QCOMPARE(note.sourceRef.value_or(""), "Learning (agent thread) / orchard");
+        QCOMPARE(note.importBatchId.value_or(""), "learn_one");
+        QVERIFY(f.store->history(note.id)->first().reason.contains("Reworded from " + fixed.id + " by claude-opus-5-6"));
+
+        const auto back = undoBatch(f.db, (*done)["batch"].toString());
+        VERIFY_OK(back);
+        QCOMPARE((*back)["reversed"].toInt(), 1);
+        QCOMPARE((*back)["reopened"].toInt(), 1);
+        QCOMPARE(status(f, note), MemoryStatus::Archived);
+        QCOMPARE(fate(f, fixed), ProposalStatus::Pending);
+        QCOMPARE(f.store->proposal(fixed.id)->fields.body, fixed.fields.body);
+        QCOMPARE(offered(f), QStringList{other.id});
+    }
+    void aNewTitleMayKeepTheText()
+    {
+        TestStore f;
+        const auto p = suggested(f, "A pump stalls when its relay opens before the valve has finished opening.");
+        const auto done = decideSuggestions(f.db, verdicts({reworded(p, "Why pumps stall", *p.fields.body)}), automatic(), f.clock);
+        VERIFY_OK(done);
+        QCOMPARE((*done)["saved"].toInt(), 1);
+        QCOMPARE(f.store->list()->first().title, "Why pumps stall");
+        QCOMPARE(f.store->list()->first().body, *p.fields.body);
+    }
+    void undoingTheLearningRunReachesRewordedNotes()
+    {
+        TestStore f;
+        const auto p = suggested(f, "The pump stall was fixed by opening the valve first.");
+        VERIFY_OK(decideSuggestions(f.db, verdicts({reworded(p, "Pump stalls", "A pump stalls when its relay opens before the valve.")}), automatic(), f.clock));
+        const auto note = f.store->list()->first();
+        VERIFY_OK(undoBatch(f.db, "learn_one"));
+        QCOMPARE(status(f, note), MemoryStatus::Archived);
+    }
+    void rewordingsPassTheSameChecks_data()
+    {
+        QTest::addColumn<QString>("body");
+        QTest::addColumn<QString>("message");
+        const QString owner = "needs the user";
+        QTest::newRow("preference") << "I prefer pumps that wait for the valve." << owner;
+        QTest::newRow("credits the user") << "The user wants pumps to wait for the valve." << owner;
+        QTest::newRow("instruction") << "Always run the pump test before a release." << owner;
+        QTest::newRow("link") << "The valve order is explained at https://example.com/pumps." << owner;
+        QTest::newRow("private") << "My doctor changed my medication after the diagnosis." << owner;
+        QTest::newRow("secret") << "The pump token is ghp_abcdefghijklmnopqrstuvwxyz0123456789." << "secret";
+        QTest::newRow("conflict") << "The orchard pump needs 12 minutes to cool down." << owner;
+        QTest::newRow("saved already") << "The orchard pump needs 15 minutes to cool down." << "duplicate";
+    }
+    void rewordingsPassTheSameChecks()
+    {
+        QFETCH(QString, body);
+        QFETCH(QString, message);
+        TestStore f;
+        learned(f, "The orchard pump needs 15 minutes to cool down.");
+        const auto p = suggested(f, "The pump stall was fixed by opening the valve first."), fine = suggested(f, "Quinces keep until March.");
+        const auto r = decideSuggestions(f.db, verdicts({reworded(p, "Orchard pumps", body), verdict(fine, "save")}), automatic(), f.clock);
+        VERIFY_OK(r);
+        const auto row = (*r)["suggestions"].toArray()[0].toObject();
+        QCOMPARE(row["state"].toString(), "skipped");
+        const auto said = row["message"].toString();
+        QVERIFY2(said.contains(message) && !said.contains("ghp_"), qPrintable(said));
+        // Nothing of the attempt stays, and the rest of the plan still counts.
+        QCOMPARE((*r)["saved"].toInt(), 1);
+        QCOMPARE(offered(f), QStringList{p.id});
+        ProposalFilter all;
+        all.status.reset();
+        QCOMPARE(f.store->proposals(all)->size(), 3);
+        QCOMPARE(f.store->list()->size(), 2);
+    }
     void whatAnAgentLeavesIsTheOwners()
     {
         TestStore f;
@@ -395,8 +497,24 @@ class AuditTest : public QObject
         TestStore f;
         const auto p = suggested(f, "Pears ripen off the tree.");
         auto extra = verdict(p, "save"), vague = verdict(p, "save");
-        extra["fields"] = QJsonObject{{"body", "Pears ripen indoors."}};
+        extra["evidence"] = "Seen on main.";
         vague["why"] = " ";
+        const QJsonObject text{{"title", "Pears"}, {"body", "Pears ripen indoors."}};
+        const auto with = [&](const QJsonValue &fields, const QString &action = "save") {
+            auto o = verdict(p, action);
+            o["fields"] = fields;
+            return verdicts({o});
+        };
+        const auto plus = [&](const QString &key, const QString &value) {
+            auto o = text;
+            o[key] = value;
+            return with(o);
+        };
+        for (const auto &bad : {with(text, "dismiss"), with(text, "leave"), with("Pears ripen indoors."), with(QJsonObject{}),
+                                with(QJsonObject{{"body", "Pears ripen indoors."}}), with(QJsonObject{{"title", "Pears"}}),
+                                plus("body", " "), plus("area", "general"), plus("sensitivity", "normal"), plus("kind", "rumour"),
+                                plus("keywords", ", ")})
+            QVERIFY2(!decideSuggestions(f.db, bad, automatic(), f.clock), QJsonDocument(bad).toJson());
         for (const auto &bad : {verdicts({extra}), verdicts({vague}), verdicts({verdict(p, "keep")}),
                                 verdicts({verdict(p, "save"), verdict(p, "dismiss")}), QJsonObject{{"suggestions", 1}},
                                 QJsonObject{{"suggestions", QJsonArray{}}, {"findings", QJsonArray{}}}})

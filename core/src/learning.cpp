@@ -867,7 +867,7 @@ Outcome Learning::process(Extractor provider, qint64 now)
         return {};
 
     // Agents' threads can hold many turns, so the user's own conversations go first. The two never
-    // share a run, because different rules decide what may be kept.
+    // share a run, because different words count as evidence.
     auto first = db.prepare("SELECT session,project,source FROM learning_turns WHERE provider=? GROUP BY session,project,source "
                             "HAVING count(answer)>0 AND max(touched)<=? ORDER BY source='agent',min(id) LIMIT 1");
     if (!first.bind(1, agent).bind(2, now - idle).next())
@@ -939,6 +939,14 @@ Outcome Learning::process(Extractor provider, qint64 now)
             for (const auto &m : std::as_const(shown))
                 list.append(QJsonObject{{"note", list.size() + 1}, {"title", m.title}, {"text", m.body.left(600)}});
             request.append(QJsonObject{{"saved_notes", list}});
+        }
+        const auto area = uncertain ? QString() : projectArea(projectName);
+        if (!area.isEmpty()) {
+            const auto waiting = waitingSuggestions(area);
+            if (!waiting)
+                return waiting.outcome();
+            if (!waiting->isEmpty())
+                request.append(QJsonObject{{"waiting", *waiting}});
         }
         return request;
     };
@@ -1104,6 +1112,35 @@ QString Learning::recallStatePath(const Paths &paths, const QString &agent, cons
     return paths.cacheDir() + "/" +
            QCryptographicHash::hash((agent + session + paths.databasePath()).toUtf8(), QCryptographicHash::Sha256).toHex() +
            ".json";
+}
+
+// The same work is often reported in several chats. Preferences are left out: a user who repeats one means it,
+// and Codex's extractor skips whatever is listed here, even in the user's own words.
+Result<QJsonArray> Learning::waitingSuggestions(const QString &area)
+{
+    ProposalFilter filter;
+    filter.areaPrefix = area;
+    const auto pending = store.proposals(filter);
+    if (!pending)
+        return pending.outcome();
+    QList<Proposal> newest;
+    for (const auto &p : *pending)
+        if (p.action == ProposalAction::Add && p.effectiveArea == area && !sourceProject(p.sourceRef.value_or("")).isEmpty() &&
+            p.fields.kind != Kind::Preference && p.fields.sensitivity.value_or(Sensitivity::Private) == Sensitivity::Normal)
+            newest << p;
+    std::stable_sort(newest.begin(), newest.end(), [](const Proposal &a, const Proposal &b) { return a.createdAt > b.createdAt; });
+    QJsonArray list;
+    qsizetype size = 0;
+    for (const auto &p : std::as_const(newest)) {
+        const auto title = p.fields.title.value_or(""), body = p.fields.body.value_or("").left(600);
+        if (!SecretFilter::check(title) || !SecretFilter::check(body))
+            continue;
+        size += title.size() + body.size();
+        if (list.size() == 30 || size > 5000)
+            break;
+        list.append(QJsonObject{{"title", title}, {"text", body}});
+    }
+    return list;
 }
 
 QList<Memory> Learning::recalledNotes(const QString &session)

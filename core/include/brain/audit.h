@@ -67,10 +67,12 @@ Result<QJsonObject> parseAuditPlan(const QByteArray &json);
 Result<QJsonObject> applyAudit(Database &db, const QJsonObject &plan, const AuditRun &run,
                                const Clock &clock = SystemClock::instance());
 
-// Applies {"suggestions":[{"id","action":"save"|"dismiss"|"leave","why"}],
+// Applies {"suggestions":[{"id","action":"save"|"dismiss"|"leave","why","fields"}],
 // "checks":[{"check","action":"keep_both"|"leave","why","recommend"}]} to what auditSuggestions() offers.
+// `fields` {"title","body","kind","keywords"} saves a suggestion in the agent's own words, which may turn a
+// fixed bug into its lesson. The new text has to pass the same checks, or the suggestion stays as it was.
 // A check whose notes need correcting goes through applyAudit() instead: the finding ends with the text.
-// undoBatch() archives what was saved, and returns what was dismissed or kept to Activity, where it then
+// undoBatch() archives what was saved, and returns what was dismissed, reworded or kept to Activity, where it then
 // stays for the owner. What a run leaves is the owner's too.
 Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, const AuditRun &run,
                                       const Clock &clock = SystemClock::instance());

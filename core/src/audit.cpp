@@ -229,6 +229,17 @@ Outcome onlyKeys(const QJsonObject &o, const QStringList &known)
     return {};
 }
 
+Result<MemoryFields> parseFields(const QJsonObject &given, const QStringList &known)
+{
+    BRAIN_TRY(onlyKeys(given, known));
+    for (const auto &field : given)
+        if (field.toString().trimmed().isEmpty())
+            return invalid("Every value in \"fields\" must be text, and not empty.");
+    if (given.isEmpty() || (given.contains("keywords") && given["keywords"].toString().remove(',').trimmed().isEmpty()))
+        return invalid("\"fields\" or its keywords are empty.");
+    return MemoryFields::fromJson(given);
+}
+
 Result<Change> parseChange(const QJsonValue &value, const QString &why)
 {
     const auto o = value.toObject();
@@ -252,14 +263,7 @@ Result<Change> parseChange(const QJsonValue &value, const QString &why)
         c.request.action = ProposalAction::Forget;
     else if (action == "update" && o["fields"].isObject()) {
         c.request.action = ProposalAction::Update;
-        const auto given = o["fields"].toObject();
-        BRAIN_TRY(onlyKeys(given, {"title", "body", "area", "kind", "keywords", "valid_until"}));
-        for (const auto &field : given)
-            if (field.toString().trimmed().isEmpty())
-                return invalid("Every value in \"fields\" must be text, and not empty.");
-        if (given.isEmpty() || (given.contains("keywords") && given["keywords"].toString().remove(',').trimmed().isEmpty()))
-            return invalid("\"fields\" or its keywords are empty.");
-        auto fields = MemoryFields::fromJson(given);
+        const auto fields = parseFields(o["fields"].toObject(), {"title", "body", "area", "kind", "keywords", "valid_until"});
         if (!fields)
             return fields.outcome();
         c.request.fields = *fields;
@@ -361,15 +365,21 @@ QString suggestionsPrompt(const QString &cli)
         "temporary file and read it in parts.\n"
         "3. Check what a suggestion or the notes of a check claim, read-only. Fetch first, then look at the default branch, and at the forge for pull "
         "requests and issues.\n"
-        "4. Save a suggestion only if it is true as written, will still matter in a few months, and tells an agent something it "
-        "would not quickly find in the code. Lasting decisions and their reasons, procedures, traps and limits qualify.\n"
-        "5. Dismiss duplicates of a saved note, bugs that are fixed, progress and test results, plans that were carried out, "
-        "and claims that turn out wrong. If several suggestions say the same, save the best one and dismiss the others.\n"
+        "4. Save a suggestion only if it is true as saved, will still matter in a few months, and would make an agent act "
+        "differently in a way it would not quickly find in the code. Lasting decisions and their reasons, procedures, traps "
+        "and limits qualify. A fixed bug, a failed check or a measurement does not, but the lesson behind it can: what causes "
+        "it, and how to avoid it in new code. If the suggestion doesn't say that well, reword it with `fields`, which holds the whole new "
+        "title and body. Write only what you checked, as how things behave and why. Leave out links, commands and "
+        "sentences that give orders, because Brain keeps those for me.\n"
+        "5. Dismiss duplicates of a saved note, fixed bugs that leave no lesson, descriptions of what was built, progress and "
+        "test results, plans that were carried out, and claims that turn out wrong. If several suggestions share one lesson, "
+        "save it once and dismiss the others.\n"
         "6. Leave anything that says what I prefer, like or want, however it is worded and whatever its kind: only I can "
         "confirm that. Also leave what looks valuable but can't be checked. Both stay in Activity for me, and no later run "
         "is asked about them.\n\n"
         "Write the plan as a JSON file:\n"
         "{\"suggestions\":[{\"id\":\"p_…\",\"action\":\"save\",\"why\":\"the reason, in one short sentence\"},"
+        "{\"id\":\"p_…\",\"action\":\"save\",\"why\":\"…\",\"fields\":{\"title\":\"…\",\"body\":\"…\"}},"
         "{\"id\":\"p_…\",\"action\":\"dismiss\",\"why\":\"…\"},{\"id\":\"p_…\",\"action\":\"leave\",\"why\":\"…\"}]}\n\n"
         "7. For each check, find out what is true now. Then do one of these:\n"
         "- Correct the notes if your evidence settles it: write a second plan, FIXES.json, as\n"
@@ -384,7 +394,7 @@ QString suggestionsPrompt(const QString &cli)
         "is the id of the note to keep, or `both`. For a check with one note, it is that note's id to keep it, or `none` to "
         "archive it. I see it with your reason.\n"
         "8. Rehearse each plan you wrote: `%1 audit apply PLAN.json --auto --model YOUR-MODEL --dry-run --json`. Look at whatever "
-        "it skipped. If a correction is skipped or `waiting`, take it out of FIXES.json and leave its check to me instead, or I "
+        "it skipped. If a rewording is skipped, fix its text or leave the suggestion to me. If a correction is skipped or `waiting`, take it out of FIXES.json and leave its check to me instead, or I "
         "would have to decide it twice. Then run each plan without `--dry-run`, FIXES.json first. Don't use `inbox accept` or `inbox reject`, or work around a refusal.\n"
         "9. Delete your temporary files and finish with a short report: what you saved, how many you dismissed and why, which "
         "notes you corrected, what you left, how many more wait for me (`for_user`), and the undo command of each result that "
@@ -774,6 +784,43 @@ bool decidable(const NoteFinding &f, const QStringList &excludedAreas, const QSt
            (f.other ? visible(*f.other, excludedAreas, false) : excludedAreas.isEmpty());
 }
 
+// Saves a suggestion in the agent's words. As a new suggestion it goes through every check again, and it
+// stays an agent's claim: editing while accepting would mark the text as confirmed by the owner.
+Result<QString> saveReworded(Database &db, Store &store, const Proposal &p, const MemoryFields &fields, const QString &model,
+                             const QString &reason, const QStringList &excludedAreas)
+{
+    // First, because the new text may repeat the old body.
+    const auto old = store.reject(p.id, Actor::user(), reason);
+    if (!old)
+        return old.outcome();
+    ProposalRequest request;
+    request.action = ProposalAction::Add;
+    request.fields = p.fields;
+    request.fields.title = fields.title;
+    request.fields.body = fields.body;
+    if (fields.kind)
+        request.fields.kind = fields.kind;
+    if (fields.keywords)
+        request.fields.keywords = fields.keywords;
+    request.reason = "Reworded from " + p.id + " by " + model;
+    // Undoing the learning run has to reach this note too.
+    request.importBatchId = p.importBatchId.value_or("");
+    const auto next = store.propose(request, Actor::forAgent(p.sourceAgent.value_or(""), p.sourceSession.value_or(""),
+                                                             p.sourceRef.value_or("")));
+    if (!next)
+        return next.outcome();
+    const auto allowed = decidable(db, *next, excludedAreas, {});
+    if (!allowed)
+        return allowed.outcome();
+    if (!*allowed)
+        return Outcome::rejected(RejectReason::NotAllowed, "The new wording of " + p.id + " needs the user, because it reads as a "
+                                 "preference, an instruction or something private, or contradicts another note.");
+    const auto done = store.accept(next->id, Actor::user(), {}, reason);
+    if (!done)
+        return done.outcome();
+    return next->id;
+}
+
 struct CheckDecision {
     qint64 id = 0;
     QString why, advice; // advice: the id of the note to keep, "both" or "none"
@@ -928,18 +975,27 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
     struct Decision {
         QString id, why;
         bool save, leave;
+        std::optional<MemoryFields> fields; // the agent's own wording
     };
     QList<Decision> decisions;
     QSet<QString> used;
     for (const auto &value : plan["suggestions"].toArray()) {
         const auto o = value.toObject();
-        BRAIN_TRY(onlyKeys(o, {"id", "action", "why"}));
+        BRAIN_TRY(onlyKeys(o, {"id", "action", "why", "fields"}));
         const auto action = o["action"].toString();
-        const Decision d{o["id"].toString(), o["why"].toString().simplified(), action == "save", action == "leave"};
+        Decision d{o["id"].toString(), o["why"].toString().simplified(), action == "save", action == "leave", {}};
         if (d.id.isEmpty() || d.why.isEmpty() || (!d.save && !d.leave && action != "dismiss"))
             return invalid("Each suggestion needs its id, \"why\", and the action \"save\", \"dismiss\" or \"leave\".");
         if (used.contains(d.id))
             return invalid("The plan decides " + d.id + " more than once.");
+        if (o.contains("fields")) {
+            const auto fields = parseFields(o["fields"].toObject(), {"title", "body", "kind", "keywords"});
+            if (!fields)
+                return fields.outcome();
+            if (!d.save || !fields->title || !fields->body)
+                return invalid("\"fields\" belongs to a save and needs the whole new title and body.");
+            d.fields = *fields;
+        }
         used.insert(d.id);
         decisions << d;
     }
@@ -962,6 +1018,7 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
     QStringList done, left;
     QJsonArray results;
     for (const auto &d : std::as_const(decisions)) {
+        QString reworded;
         const auto outcome = [&]() -> Outcome {
             Transaction step(db);
             BRAIN_TRY(step.status());
@@ -980,6 +1037,13 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
             if (d.leave)
                 return {};
             const auto reason = onBehalfReason((run.automatic ? "automatic audit by " : "") + by + d.why);
+            if (d.fields) {
+                const auto id = saveReworded(db, store, *p, *d.fields, run.model.simplified(), reason, *areas);
+                if (!id)
+                    return id.outcome();
+                reworded = *id;
+                return step.commit();
+            }
             const auto result = d.save ? store.accept(d.id, Actor::user(), {}, reason).outcome()
                                        : store.reject(d.id, Actor::user(), reason).outcome();
             return result ? step.commit() : result;
@@ -992,6 +1056,8 @@ Result<QJsonObject> decideSuggestions(Database &db, const QJsonObject &plan, con
         } else if (outcome) {
             ++(d.save ? saved : dismissed);
             done << d.id;
+            if (!reworded.isEmpty())
+                done << reworded;
         } else
             result["message"] = outcome.message();
         results.append(result);
