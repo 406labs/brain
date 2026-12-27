@@ -79,7 +79,9 @@ class AtlasWindow : public Window
     Q_OBJECT
   public:
     QString modelName = "keyword";
+    QRect area{0, 25, 1440, 875};
     Q_INVOKABLE QString active() { return modelName; }
+    QRect launchArea() const override { return area; }
 };
 
 // A vertical fraction of the area the map fits into, between its floating
@@ -930,6 +932,72 @@ class WindowTest : public QObject
         row["sensitivity"] = "sealed";
         root->setProperty("library",QVariantList{row});
         QTRY_VERIFY(surface->titleLabels().isEmpty());
+    }
+    void windowRemembersItsSize()
+    {
+        // Centred below the title bar, and never larger than the screen.
+        QCOMPARE(desktop::centred(QSize(1240, 700), QRect(0, 25, 1440, 875)), QRect(100, 128, 1240, 700));
+        QCOMPARE(desktop::centred(QSize(1400, 840), QRect(0, 25, 1440, 875)), QRect(20, 58, 1400, 840));
+        QCOMPARE(desktop::centred(QSize(2400, 1300), QRect(1440, 0, 1512, 944)), QRect(1440, 32, 1512, 912));
+
+        TestStore f;
+        auto restore = qScopeGuard([] { QGuiApplication::setQuitOnLastWindowClosed(true); });
+        const auto launch = [&](const QRect &area, const std::function<void(QQuickWindow *)> &use) {
+            AtlasWindow w;
+            w.area = area;
+            QVERIFY(w.open());
+            QQmlApplicationEngine engine;
+            engine.rootContext()->setContextProperty("brain", &w);
+            engine.load(QUrl("qrc:/Main.qml"));
+            QVERIFY(!engine.rootObjects().isEmpty());
+            QGuiApplication::setQuitOnLastWindowClosed(false);
+            auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+            QVERIFY(root && QTest::qWaitForWindowExposed(root));
+            use(root);
+        };
+        const auto saved = [&] { return *f.store->setting("window_size"); };
+        const QRect laptop(0, 25, 1440, 875), monitor(0, 25, 2560, 1415);
+
+        // Nothing to remember until it has been resized.
+        launch(laptop, [&](QQuickWindow *root) {
+            QCOMPARE(root->size(), QSize(1150, 742));
+            root->close();
+            QCOMPARE(saved(), QString());
+        });
+        launch(laptop, [&](QQuickWindow *root) {
+            root->resize(1240, 700);
+            QVERIFY(root->close());
+            QCOMPARE(saved(), QString("1240x700"));
+        });
+        launch(laptop, [&](QQuickWindow *root) {
+            QCOMPARE(root->geometry(), QRect(100, 128, 1240, 700));
+            // Hiding it for the floating map saves too, also when it goes back to an earlier size.
+            root->resize(1300, 760);
+            root->hide();
+            QCOMPARE(saved(), QString("1300x760"));
+            root->showNormal();
+            root->resize(1240, 700);
+            root->showMinimized();
+            QCOMPARE(saved(), QString("1240x700"));
+            // Full screen isn't a size to come back to.
+            root->showFullScreen();
+            root->resize(1440, 900);
+            root->close();
+            QCOMPARE(saved(), QString("1240x700"));
+        });
+        // A size from a larger screen fits the smaller one, and is still there on the larger one.
+        launch(monitor, [&](QQuickWindow *root) {
+            root->resize(2200, 1200);
+            root->close();
+        });
+        launch(laptop, [&](QQuickWindow *root) {
+            QCOMPARE(root->size(), QSize(1440, 843));
+            root->close();
+        });
+        launch(monitor, [&](QQuickWindow *root) { QCOMPARE(root->size(), QSize(2200, 1200)); });
+
+        VERIFY_OK(f.store->setSetting("window_size", "wide"));
+        launch(laptop, [&](QQuickWindow *root) { QCOMPARE(root->size(), QSize(1150, 742)); });
     }
     void liveAgentChanges()
     {

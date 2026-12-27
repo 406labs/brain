@@ -265,6 +265,30 @@ class Window : public QObject
         }
         return true;
     }
+    // The screen a new window opens on, as Qt picks it.
+    virtual QRect launchArea() const
+    {
+        auto screen = QGuiApplication::screenAt(QCursor::pos());
+        if (!screen) screen = QGuiApplication::primaryScreen();
+        return screen ? screen->availableGeometry() : QRect(0, 0, 1280, 800);
+    }
+    // Where the main window opens at its last size. Empty until it has been resized.
+    Q_INVOKABLE QVariantMap windowPlace()
+    {
+        const auto saved = store.setting("window_size");
+        const auto parts = saved ? saved->split('x') : QStringList();
+        const QSize size = parts.size() == 2 ? QSize(parts[0].toInt(), parts[1].toInt()) : QSize();
+        if (size.isEmpty()) return {};
+        // Qt doesn't centre a window that nearly fills the screen, and the screen may be a smaller one now.
+        const auto place = desktop::centred(size, launchArea());
+        return {{"x", place.x()}, {"y", place.y()}, {"width", place.width()}, {"height", place.height()}};
+    }
+    Q_INVOKABLE bool saveWindowSize(int width, int height)
+    {
+        const auto saved = store.setSetting("window_size", QString("%1x%2").arg(width).arg(height));
+        if (!saved) fail(saved.message());
+        return saved.ok();
+    }
     // While the floating map is open, closing the main window only hides it.
     Q_INVOKABLE void keepRunning(bool keep) { QGuiApplication::setQuitOnLastWindowClosed(!keep); }
     Q_INVOKABLE QWindow *floatAboveApps(QQuickWindow *window)

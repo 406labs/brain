@@ -7,10 +7,24 @@ import QtCore
 
 ApplicationWindow {
     id: win
-    width: 1150
-    height: 742
+    // Read once at launch, like the floating map below.
+    readonly property var place: brain.windowPlace()
+    width: place.width ?? 1150
+    height: place.height ?? 742
+    Binding on x { when: place.x !== undefined; value: place.x }
+    Binding on y { when: place.y !== undefined; value: place.y }
     minimumWidth: 990
     minimumHeight: 650
+    // Saved when the window closes, hides or minimizes. Full screen isn't a size to come back to,
+    // and neither is one that only shrank to fit a smaller screen.
+    property size keptSize
+    property int lastVisibility: Window.Hidden
+    onVisibilityChanged: {
+        const left = win.visibility === Window.Hidden || win.visibility === Window.Minimized
+        if (left && lastVisibility === Window.Windowed && (width !== keptSize.width || height !== keptSize.height) &&
+            brain.saveWindowSize(width, height)) keptSize = Qt.size(width, height)
+        lastVisibility = win.visibility
+    }
     // Starts hidden when the floating map was left on; clicking the map opens it.
     // Read once at launch: later changes go through setFloating and showMap.
     visible: !brain.floatingMap().enabled
@@ -884,6 +898,7 @@ ApplicationWindow {
         onClosed: extracted = ""
     }
     Component.onCompleted: {
+        keptSize = Qt.size(width, height)
         brain.keepRunning(floating)
         brain.showInDock(visible || !floating)
         readLearning();
