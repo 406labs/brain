@@ -43,11 +43,17 @@ struct SimilarNote {
 };
 Result<QList<SimilarNote>> similarNotes(Database &db, const Proposal &p);
 
+// The saved note a pending edit, replacement or removal would change. Empty when Activity asks something
+// else about the suggestion: it contradicts a value, or sits beside a similar note. Also empty once the
+// note moved on, because the suggestion can't be saved then.
+Result<std::optional<SimilarNote>> changedNote(Database &db, const Proposal &p);
+
 // Names one suggestion beside one saved note as it reads now. An edit to the note changes it, so a
 // late recommendation can't land on text the agent never read.
 QString similarCheck(const QString &proposalId, const SimilarNote &note);
 
-// What an agent recommends for a similar note, in resolveConflict's words. It never decides.
+// What an agent recommends for a similar note, in resolveConflict's words. For a changed note, "replace"
+// makes the change and "dismiss" leaves the note alone; "both" means nothing there. It never decides.
 struct SimilarAdvice {
     QString check, choice, why, agent;
 };
@@ -62,7 +68,7 @@ struct SimilarCard {
     QString noteArea, check;
     std::optional<SimilarAdvice> advice;
 };
-// Every suggestion Activity shows beside a saved note, if both sides may be read here. The rest are
+// Every suggestion Activity shows beside a similar note or the note it changes, if both sides may be read here. The rest are
 // only counted. Notes already on a conflict card are left out, as in Activity.
 Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(const QString &area)> &allows,
                                         bool allowPrivate, int *outside = nullptr);

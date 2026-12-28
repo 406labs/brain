@@ -776,6 +776,27 @@ class CliTest : public QObject
         QCOMPARE(undone["reversed"].toInt(), 2);
         QVERIFY(call({"audit", "notes", "--json"}).contains("north dock"));
     }
+    void changesToASavedNoteTakeAdvice()
+    {
+        const auto yard = checkout("ropeyard");
+        const auto note = json({"user", "add", "Rope is coiled before the evening bell.", "--area", "general"}).object()["id"].toString();
+        const auto idea = json({"supersede", note, "Rope dries on the rack overnight."}).object()["id"].toString();
+        const auto row = [&](const QStringList &command) {
+            for (const auto &v : json(command).object()["suggestions"].toArray())
+                if (v.toObject()["id"].toString() == idea)
+                    return v.toObject();
+            return QJsonObject();
+        };
+        const auto seen = row({"checks", "--cwd", yard});
+        QCOMPARE(seen["action"].toString(), "supersede");
+        QCOMPARE(seen["target_id"].toString(), note);
+        QCOMPARE(seen["other_id"].toString(), note);
+        const auto check = seen["check"].toString();
+        for (const auto &keep : {note, idea})
+            QCOMPARE(row({"checks", "recommend", check, "--keep", keep, "--why", "Read both.", "--cwd", yard})["recommendation"].toObject()["keep"].toString(), keep);
+        call({"checks", "recommend", check, "--keep", "both", "--why", "Read both.", "--cwd", yard}, 3);
+        call({"inbox", "reject", idea});
+    }
     void similarSuggestionsTakeAdvice()
     {
         const auto yard = checkout("brickyard"), elsewhere = checkout("fishyard");

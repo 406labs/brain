@@ -525,6 +525,11 @@ ApplicationWindow {
         return !pick.choice ? "" : (pick.agent ? caption(pick.agent) : "An agent") + " recommends keeping "
             + (pick.choice === "both" ? "both." : pick.choice === "replace" ? "only the new suggestion." : "only the saved note.");
     }
+    function changeAdviceText(pick, action) {
+        return !pick.choice ? "" : (pick.agent ? caption(pick.agent) : "An agent") + " recommends "
+            + (pick.choice === "dismiss" ? "leaving the saved note as it is." : action === "forget" ? "archiving the saved note."
+               : action === "supersede" ? "replacing the saved note." : "applying this edit.")
+    }
     function settleCheck(m, choice) {
         const sides = m.check.sides;
         if (brain.settleCheck(m.id, choice, sides[0].rev, sides[1]?.rev || 0)) {
@@ -1060,6 +1065,48 @@ ApplicationWindow {
         color: edge
         implicitHeight: 1
         Layout.fillWidth: true
+    }
+    // What an agent recommends for a suggestion. Fixed height, so an answer that arrives moves no choice.
+    component AdviceBox: Flickable {
+        id: box
+        property string name
+        property string summary
+        property var pick: ({})
+        objectName: name + "Footer"
+        Layout.fillWidth: true
+        Layout.minimumHeight: 104
+        Layout.maximumHeight: 104
+        clip: true
+        // The list keeps the scroll wheel unless there is more to read here.
+        interactive: contentHeight > height
+        contentHeight: boxText.implicitHeight
+        ScrollBar.vertical: ScrollBar {}
+        ColumnLayout {
+            id: boxText
+            width: box.width - 12
+            spacing: 6
+            Hint {
+                visible: !box.pick.choice
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "Not sure? Copy the review prompt and paste it into an agent in this project. Its recommendation appears here."
+            }
+            Txt {
+                objectName: box.name + "Advice"
+                visible: !!box.pick.choice
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                font.weight: Font.DemiBold
+                text: box.summary
+            }
+            Txt {
+                objectName: box.name + "AdviceWhy"
+                visible: !!box.pick.choice
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: box.pick.why || ""
+            }
+        }
     }
     component Btn: Button {
         id: b
@@ -1973,7 +2020,7 @@ ApplicationWindow {
                             }
                             Btn {
                                 objectName: "copyReviewPrompt"
-                                visible: !!session.items[0]?.check || (!savedView && session.items.some(m => (m.similar || []).length))
+                                visible: !!session.items[0]?.check || (!savedView && session.items.some(m => (m.similar || []).length || m.changeCheck))
                                 text: "Copy review prompt"
                                 quiet: true
                                 onClicked: brain.copy("decide")
@@ -2231,6 +2278,8 @@ ApplicationWindow {
                                 property var m: modelData
                                 // A similar note shows the two side by side, with its own choices.
                                 readonly property bool comparing: !savedView && (m.similar || []).length > 0
+                                // What an agent recommends for a change to a saved note.
+                                readonly property var pick: similarPicks[m.changeCheck] || ({})
                                 // What an edit or a replacement would change. A forget's own text is already that note's.
                                 readonly property string before: !savedView && m.target_id && m.previous?.body !== m.body ? m.previous?.body || "" : ""
                                 // Text folds only when that hides a good part of it.
@@ -2412,44 +2461,10 @@ ApplicationWindow {
                                             primary: alike.pick.choice === "both"
                                             onClicked: settleConflict(suggestion.m, alike.modelData, "both", true)
                                         }
-                                        // Fixed height, as for findings: an answer that arrives moves no choice.
-                                        Flickable {
-                                            id: pickBox
-                                            objectName: "similarFooter"
-                                            Layout.fillWidth: true
-                                            Layout.minimumHeight: 104
-                                            Layout.maximumHeight: 104
-                                            clip: true
-                                            // The list keeps the scroll wheel unless there is more to read here.
-                                            interactive: contentHeight > height
-                                            contentHeight: pickBody.implicitHeight
-                                            ScrollBar.vertical: ScrollBar {}
-                                            ColumnLayout {
-                                                id: pickBody
-                                                width: pickBox.width - 12
-                                                spacing: 6
-                                                Hint {
-                                                    visible: !alike.pick.choice
-                                                    Layout.fillWidth: true
-                                                    wrapMode: Text.Wrap
-                                                    text: "Not sure? Copy the review prompt and paste it into an agent in this project. Its recommendation appears here."
-                                                }
-                                                Txt {
-                                                    objectName: "similarAdvice"
-                                                    visible: !!alike.pick.choice
-                                                    Layout.fillWidth: true
-                                                    wrapMode: Text.Wrap
-                                                    font.weight: Font.DemiBold
-                                                    text: similarAdviceText(alike.pick)
-                                                }
-                                                Txt {
-                                                    objectName: "similarAdviceWhy"
-                                                    visible: !!alike.pick.choice
-                                                    Layout.fillWidth: true
-                                                    wrapMode: Text.Wrap
-                                                    text: alike.pick.why || ""
-                                                }
-                                            }
+                                        AdviceBox {
+                                            name: "similar"
+                                            pick: alike.pick
+                                            summary: similarAdviceText(alike.pick)
                                         }
                                     }
                                 }
@@ -2500,6 +2515,7 @@ ApplicationWindow {
                                         text: "Dismiss"
                                         objectName: "dismiss-" + suggestion.m.id
                                         quiet: true
+                                        primary: suggestion.pick.choice === "dismiss"
                                         visible: !savedView && !suggestion.comparing
                                         onClicked: decide(suggestion.m, "reject")
                                     }
@@ -2513,7 +2529,8 @@ ApplicationWindow {
                                         // A forget's receipt shows a note that is now in Archive, not the library.
                                         visible: !(savedView && suggestion.m.status === "archived") && !suggestion.comparing
                                         text: savedView ? "Open in library" : suggestion.m.action === "forget" ? "Archive" : suggestion.m.action === "update" ? "Apply edit" : suggestion.m.action === "supersede" ? "Replace" : "Save"
-                                        primary: !savedView && reviewMode !== 2 && session.items.length === 1 && !(suggestion.m.conflicts || []).length && !(suggestion.m.similar || []).length
+                                        objectName: "accept-" + suggestion.m.id
+                                        primary: suggestion.pick.choice ? suggestion.pick.choice === "replace" : !savedView && reviewMode !== 2 && session.items.length === 1 && !(suggestion.m.conflicts || []).length && !(suggestion.m.similar || []).length
                                         onClicked: {
                                             if (savedView) {
                                                 let id = suggestion.m.id;
@@ -2524,6 +2541,12 @@ ApplicationWindow {
                                                 decide(suggestion.m, "accept");
                                         }
                                     }
+                                }
+                                AdviceBox {
+                                    name: "change"
+                                    visible: !savedView && !!suggestion.m.changeCheck
+                                    pick: suggestion.pick
+                                    summary: changeAdviceText(suggestion.pick, suggestion.m.action)
                                 }
                                 Rule {}
                             }

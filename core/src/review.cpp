@@ -159,6 +159,35 @@ static Result<bool> fitsTarget(Store &store, const Proposal &p)
     return target->status == MemoryStatus::Active && target->rev == p.targetRev.value_or(target->rev);
 }
 
+Result<std::optional<SimilarNote>> changedNote(Database &db, const Proposal &p)
+{
+    const std::optional<SimilarNote> none;
+    if (p.action == ProposalAction::Add || !p.targetId)
+        return none;
+    Store store(db);
+    const auto fits = fitsTarget(store, p);
+    if (!fits)
+        return fits.outcome();
+    if (!*fits)
+        return none;
+    const auto target = store.get(*p.targetId);
+    if (!target)
+        return target.outcome();
+    if (target->sensitivity == Sensitivity::Sealed)
+        return none;
+    const auto similar = similarNotes(db, p);
+    if (!similar)
+        return similar.outcome();
+    if (!similar->isEmpty())
+        return none;
+    const auto against = conflicts(db, p);
+    if (!against)
+        return against.outcome();
+    if (!against->isEmpty())
+        return none;
+    return std::optional<SimilarNote>({target->id, target->title, target->body, target->rev});
+}
+
 Result<QString> adviceReason(const QString &why, const QString &agent)
 {
     constexpr int limit = 300;
@@ -227,13 +256,21 @@ Outcome adviseSimilar(Database &db, const QString &check, const QString &choice,
         return fits.outcome();
     if (proposal->status != ProposalStatus::Pending || !*fits)
         return gone;
-    const auto notes = similarNotes(db, *proposal);
-    if (!notes)
-        return notes.outcome();
-    const auto note = std::find_if(notes->cbegin(), notes->cend(),
+    const auto similar = similarNotes(db, *proposal);
+    if (!similar)
+        return similar.outcome();
+    auto notes = *similar;
+    const auto changed = changedNote(db, *proposal);
+    if (!changed)
+        return changed.outcome();
+    if (*changed)
+        notes.append(**changed);
+    const auto note = std::find_if(notes.cbegin(), notes.cend(),
                                    [&](const SimilarNote &n) { return similarCheck(proposal->id, n) == check; });
-    if (note == notes->cend())
+    if (note == notes.cend())
         return gone;
+    if (*changed && choice == "both")
+        return Outcome::rejected(RejectReason::Validation, "This suggestion changes the saved note, so only one of them can stay.");
     auto q = db.prepare("INSERT OR REPLACE INTO similar_advice(proposal_id,memory_id,memory_rev,choice,why,agent) "
                         "VALUES(?1,?2,?3,?4,?5,?6)");
     if (!q.bind(1, proposal->id).bind(2, note->id).bind(3, note->rev).bind(4, choice).bind(5, *reason).bind(6, agent).run())
@@ -253,10 +290,16 @@ Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(c
     if (!advice)
         return advice.outcome();
     for (const auto &p : *pending) {
-        const auto notes = similarNotes(db, p);
-        if (!notes)
-            return notes.outcome();
-        if (notes->isEmpty())
+        const auto similar = similarNotes(db, p);
+        if (!similar)
+            return similar.outcome();
+        auto notes = *similar;
+        const auto changed = changedNote(db, p);
+        if (!changed)
+            return changed.outcome();
+        if (*changed)
+            notes.append(**changed);
+        if (notes.isEmpty())
             continue;
         const auto reasons = reviewReasons(db, p);
         if (!reasons)
@@ -273,7 +316,7 @@ Result<QList<SimilarCard>> similarCards(Database &db, const std::function<bool(c
         const auto fits = fitsTarget(store, p);
         if (!fits)
             return fits.outcome();
-        for (const auto &n : *notes) {
+        for (const auto &n : notes) {
             if (reasons->contains(review::conflictWith(n.id)))
                 continue;
             const auto note = store.getForAgent(n.id, allowPrivate);
