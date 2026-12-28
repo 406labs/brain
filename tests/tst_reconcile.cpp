@@ -448,6 +448,71 @@ class ReconcileTest : public QObject
         QVERIFY(similarAdvice(f.db)->isEmpty());
         QVERIFY(adviseSimilar(f.db, check, "both", "Too late.", "claude").isNotFound());
     }
+    void changesToASavedNoteTakeAdvice()
+    {
+        TestStore f;
+        const auto garden = [](const QString &area) { return area == "project/garden"; };
+        const auto everywhere = [](const QString &) { return true; };
+        const auto change = [&](ProposalAction action, const Memory &target, const QString &text) {
+            auto r = addRequest(text, "project/garden");
+            r.action = action;
+            r.targetId = target.id;
+            r.targetRev = target.rev;
+            if (action == ProposalAction::Forget)
+                r.fields = {};
+            return f.store->propose(r, Actor::forAgent("claude", "s"));
+        };
+        for (const auto action : {ProposalAction::Update, ProposalAction::Supersede, ProposalAction::Forget}) {
+            auto note = f.store->create(draft("Sensors report hourly.", "project/garden"), theUser());
+            VERIFY_OK(note);
+            auto p = change(action, *note, "Watering waits for the evening.");
+            VERIFY_OK(p);
+            const auto cards = similarCards(f.db, garden, false);
+            VERIFY_OK(cards);
+            QCOMPARE(cards->size(), 1);
+            QCOMPARE(cards->first().note.id, note->id);
+            const auto check = cards->first().check;
+            // The change and the note as it is can't both stay.
+            QVERIFY(adviseSimilar(f.db, check, "both", "Both hold.", "codex").isRejected());
+            for (const auto &choice : {"replace", "dismiss"}) {
+                VERIFY_OK(adviseSimilar(f.db, check, choice, "Read the schedule.", "codex"));
+                QCOMPARE(similarCards(f.db, garden, false)->first().advice->choice, choice);
+            }
+            QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
+            QCOMPARE(f.store->get(note->id)->rev, note->rev);
+            int outside = 0;
+            QVERIFY(similarCards(f.db, [](const QString &area) { return area == "general"; }, true, &outside)->isEmpty());
+            QCOMPARE(outside, 1);
+            // Once the note moves on, the suggestion can't be saved, so nobody is asked about it.
+            MemoryFields retitle;
+            retitle.title = "Sensor schedule";
+            VERIFY_OK(f.store->update(note->id, note->rev, retitle, theUser()));
+            QVERIFY(similarCards(f.db, everywhere, true)->isEmpty() && similarAdvice(f.db)->isEmpty());
+            QVERIFY(adviseSimilar(f.db, check, "replace", "Too late.", "codex").isNotFound());
+            VERIFY_OK(f.store->reject(p->id, theUser(), {}));
+        }
+
+        // Private notes are only counted unless allowed, and sealed ones never come up.
+        auto quiet = draft("The spare key hangs by the shed.", "project/garden");
+        quiet.sensitivity = Sensitivity::Private;
+        auto hidden = f.store->create(quiet, theUser());
+        VERIFY_OK(hidden);
+        auto p = change(ProposalAction::Update, *hidden, "The spare key moved indoors.");
+        VERIFY_OK(p);
+        int outside = 0;
+        QVERIFY(similarCards(f.db, everywhere, false, &outside)->isEmpty());
+        QCOMPARE(outside, 1);
+        QCOMPARE(similarCards(f.db, everywhere, true)->size(), 1);
+        VERIFY_OK(f.store->reject(p->id, theUser(), {}));
+
+        // A contradiction with another note is settled on its own card.
+        auto hours = f.store->create(draft("The garden gate opens at eight every morning.", "project/garden"), theUser());
+        auto paint = f.store->create(draft("Fences get painted in spring.", "project/garden"), theUser());
+        VERIFY_OK(hours);
+        VERIFY_OK(paint);
+        VERIFY_OK(change(ProposalAction::Supersede, *paint, "The garden gate opens at nine every morning."));
+        QVERIFY(similarCards(f.db, everywhere, true)->isEmpty());
+    }
     void staleConflictCardChangesNothing()
     {
         TestStore f;

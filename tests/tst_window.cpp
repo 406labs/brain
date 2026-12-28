@@ -4738,6 +4738,70 @@ class WindowTest : public QObject
             QCOMPARE(shown("before-" + p->id)->property("truncated").toBool(), lines > 6);
         }
     }
+    void changesToYourNoteOfferTheReviewPrompt()
+    {
+        TestStore f;
+        Window w;
+        QVERIFY(w.open());
+        auto note = f.store->create(draft("Feature work updates the README in the same pull request.", "project/garden"), theUser());
+        VERIFY_OK(note);
+        auto r = addRequest("The release updates it, because main is public right away.", "project/garden");
+        r.action = ProposalAction::Supersede;
+        r.targetId = note->id;
+        r.targetRev = note->rev;
+        auto p = f.store->propose(r, Actor::forAgent("claude", "garden"));
+        VERIFY_OK(p);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(root && QTest::qWaitForWindowExposed(root));
+        root->resize(1000, 650);
+        auto find = [root](const QString &name) {
+            auto item = visualItem(root, name);
+            return item && item->isVisible() ? item : nullptr;
+        };
+        QVERIFY(QMetaObject::invokeMethod(root, "navigate", Q_ARG(QVariant, QVariant(1))));
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "needs");
+        QTRY_VERIFY(find("copyReviewPrompt") && find("changeFooter"));
+        QTest::qWait(100);
+        QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, find("copyReviewPrompt")->mapToScene(find("copyReviewPrompt")->boundingRect().center()).toPoint());
+        QVERIFY(QGuiApplication::clipboard()->text().contains("edit, replace or archive that note"));
+        const QStringList choices{"accept-" + p->id, "dismiss-" + p->id};
+        const auto places = [&] {
+            QList<QRectF> rects;
+            for (const auto &name : choices)
+                rects << find(name)->mapRectToScene(find(name)->boundingRect());
+            return rects;
+        };
+        const auto before = places();
+        QVERIFY(!find("changeAdvice"));
+        const auto check = similarCheck(p->id, **changedNote(f.db, *p));
+        const struct { QString choice, why, text; int button; } answers[] = {
+            {"dismiss", "The release script reads it.", "Codex recommends leaving the saved note as it is.", 1},
+            {"replace", QString("The README is public on main. ").repeated(10).trimmed(), "Codex recommends replacing the saved note.", 0}};
+        const auto shots = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        for (const auto &a : answers) {
+            VERIFY_OK(adviseSimilar(f.db, check, a.choice, a.why, "codex"));
+            QTRY_VERIFY_WITH_TIMEOUT(find("changeAdviceWhy") && find("changeAdviceWhy")->property("text").toString() == a.why, 6000);
+            QCOMPARE(find("changeAdvice")->property("text").toString(), a.text);
+            for (int i = 0; i < choices.size(); ++i)
+                QCOMPARE(find(choices[i])->property("primary").toBool(), i == a.button);
+            QTest::qWait(150);
+            QCOMPARE(places(), before);
+            if (!shots.isEmpty())
+                QVERIFY(root->grabWindow().save(QDir(shots).filePath("change-" + a.choice + ".png")));
+        }
+        // It only advises, and an ordinary new suggestion has no such button.
+        QCOMPARE(f.store->proposal(p->id)->status, ProposalStatus::Pending);
+        VERIFY_OK(f.store->reject(p->id, theUser(), {}));
+        VERIFY_OK(f.store->propose(addRequest("The rain barrel collects water from the greenhouse roof.", "project/garden"), Actor::forAgent("claude", "garden")));
+        QVERIFY(QMetaObject::invokeMethod(root, "refresh", Q_ARG(QVariant, QVariant("")), Q_ARG(QVariant, QVariant(false))));
+        QTRY_COMPARE(root->property("session").toMap()["section"].toString(), "ready");
+        QTest::qWait(100);
+        QVERIFY(!find("copyReviewPrompt") && !find("changeFooter"));
+    }
     void similarAdviceNeverMovesAChoice()
     {
         TestStore f;

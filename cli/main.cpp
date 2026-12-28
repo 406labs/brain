@@ -51,7 +51,7 @@ const QMap<QString, QString> usage{
               "[--area A] [--agent NAME] — accept takes [--reviewed] [--on-behalf WHY] | reject ID... [--reason R] | "
               "undo BATCH"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
-    {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (findings and suggestions like a saved note; advice for the user, who decides in Activity)"},
+    {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (findings, and suggestions that resemble or change a saved note; advice for the user, who decides in Activity)"},
     {"audit", "[--auto|--suggestions] (prints the prompt for a strong agent) | overview [--private] | suggestions | history | notes [--area AREA] [--private] | "
               "apply FILE|- --model NAME --approved WHY|--auto [--private] [--dry-run]"},
     {"stats", "[--limit N] [--days N] | on | off | reset"},
@@ -737,7 +737,7 @@ QJsonValue run(QString cmd, Args &a)
         NoteChecks checks(db);
         // A finding quotes its notes, so a folder sees only those it could read with `brain get`.
         const auto folder = a.opt("cwd", QDir::currentPath());
-        // Suggestions waiting beside a similar saved note need the same kind of decision.
+        // Suggestions waiting beside a similar saved note, or to change one, need the same kind of decision.
         const auto listed = [&](const std::function<bool(const QString &)> &allows, bool allowPrivate) {
             auto result = take(checks.status(allows));
             int outside = 0;
