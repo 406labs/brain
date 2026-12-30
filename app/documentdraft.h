@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QUrl>
 #include <QVariantList>
+#include <optional>
 
 #ifdef Q_OS_MACOS
 void readAppleDocument(brain::Document &file, bool pdf);
@@ -18,6 +19,7 @@ class DocumentDraft : public QObject {
     QMap<qint64, QString> original;
     QList<brain::Document> files;
     QString feedback;
+    QStringList names() const;
     int generation = 0;
     int remaining = 0;
 
@@ -28,7 +30,12 @@ public:
     bool busy() const { return remaining != 0; }
     QString message() const;
     Q_INVOKABLE void reset(QString id);
-    Q_INVOKABLE void add(QList<QUrl> urls);
+    // Files join the collection's top folder unless `folder` names another one ("" is none).
+    void add(QList<QUrl> urls, std::optional<QString> folder);
+    Q_INVOKABLE void add(QList<QUrl> urls) { add(urls, std::nullopt); }
+    Q_INVOKABLE QStringList folders() const;
+    // Returns why the folder can't be used, or nothing.
+    Q_INVOKABLE QString move(int index, QString folder);
     Q_INVOKABLE void stopReading();
     Q_INVOKABLE void remove(int index);
     Q_INVOKABLE QString preview(int index);
@@ -41,3 +48,6 @@ signals:
     void attached();
     void notice(QString message);
 };
+
+// `Brain --attach-files`: attaches the files a request on stdin names, for the CLI beside the app.
+int attachFilesFromInput();

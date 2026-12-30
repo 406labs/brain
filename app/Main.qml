@@ -846,7 +846,7 @@ ApplicationWindow {
         anchors.fill: parent
         z: 20
         objectName: "memoryDrop"
-        enabled: page === 0 && !dialog.visible && !fileText.opened && !documents.busy && !exportPicker.visible
+        enabled: page === 0 && !dialog.visible && !fileText.opened && !folderChooser.opened && !documents.busy && !exportPicker.visible
         onEntered: drag => { drag.accepted = drag.hasUrls }
         onDropped: drop => {
             if (!drop.hasUrls) return
@@ -907,6 +907,114 @@ ApplicationWindow {
             }
         }
         onClosed: extracted = ""
+    }
+    Dialog {
+        id: folderChooser
+        objectName: "folderChooser"
+        property int index: -1
+        property string filename
+        property string problem
+        property var choices: []
+        readonly property string current: filename.split("/").slice(0, -1).join("/")
+        function choose(file, name) {
+            index = file
+            filename = name
+            problem = ""
+            newFolder.text = ""
+            choices = documents.folders().concat("")
+            open()
+        }
+        function move(folder) {
+            // The rows are rebuilt, which would scroll a long list back to its start.
+            const y = files.contentY
+            problem = documents.move(index, folder)
+            if (problem) return
+            files.forceLayout()
+            files.contentY = y
+            close()
+        }
+        modal: true
+        focus: true
+        anchors.centerIn: parent
+        width: Math.min(460, win.width - 48)
+        padding: 22
+        header: null
+        footer: null
+        Overlay.modal: Rectangle { color: dark ? "#99040911" : "#6611221e" }
+        background: Rectangle { color: paper; radius: 13; border.color: edge }
+        onOpened: newFolder.forceActiveFocus()
+        contentItem: ColumnLayout {
+            spacing: 12
+            Accessible.role: Accessible.Dialog
+            Accessible.name: "Move to folder"
+            RowLayout {
+                Txt { Layout.fillWidth: true; text: "Move to folder"; font.pixelSize: 19; font.weight: Font.DemiBold }
+                IconButton { text: "Cancel"; symbol: "close"; onClicked: folderChooser.close() }
+            }
+            Hint { Layout.fillWidth: true; Layout.minimumWidth: 0; text: folderChooser.filename.split("/").pop(); elide: Text.ElideMiddle }
+            ListView {
+                id: folderList
+                objectName: "folderList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(6, count) * 36
+                clip: true
+                model: folderChooser.choices
+                ScrollBar.vertical: ScrollBar {}
+                delegate: ItemDelegate {
+                    id: folderRow
+                    required property string modelData
+                    required property int index
+                    readonly property bool chosen: modelData === folderChooser.current
+                    objectName: "chooseFolder" + index
+                    width: folderList.width - 10
+                    height: 36
+                    enabled: !chosen
+                    Accessible.name: modelData || "No folder"
+                    onClicked: folderChooser.move(modelData)
+                    background: Rectangle { radius: 7; color: folderRow.hovered || folderRow.visualFocus ? win.hoverFill : "transparent" }
+                    contentItem: RowLayout {
+                        spacing: 9
+                        Glyph { symbol: folderRow.modelData ? "folder" : "document"; ink: accent; Layout.preferredWidth: 17; Layout.preferredHeight: 17 }
+                        Txt {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: folderRow.modelData.split("/").join("  /  ") || "No folder"
+                            color: folderRow.modelData ? ink : muted
+                            elide: Text.ElideMiddle
+                        }
+                        Glyph { symbol: "check"; ink: accent; visible: folderRow.chosen; Layout.preferredWidth: 14; Layout.preferredHeight: 14 }
+                    }
+                }
+            }
+            Rule {}
+            RowLayout {
+                spacing: 8
+                Field {
+                    id: newFolder
+                    objectName: "newFolder"
+                    Layout.fillWidth: true
+                    placeholderText: "New folder, such as Contracts/2026"
+                    Accessible.name: "New folder"
+                    onTextEdited: folderChooser.problem = ""
+                    onAccepted: if (text.trim()) folderChooser.move(text)
+                }
+                Btn {
+                    objectName: "createFolder"
+                    text: "Move"
+                    primary: true
+                    enabled: !!newFolder.text.trim()
+                    onClicked: folderChooser.move(newFolder.text)
+                }
+            }
+            Txt {
+                Layout.fillWidth: true
+                visible: !!folderChooser.problem
+                text: folderChooser.problem
+                color: win.dangerInk
+                wrapMode: Text.Wrap
+                elide: Text.ElideNone
+            }
+        }
     }
     Component.onCompleted: {
         keptSize = Qt.size(width, height)
@@ -2895,6 +3003,14 @@ ApplicationWindow {
                                         exportPicker.selectedFile = StandardPaths.writableLocation(StandardPaths.DownloadLocation) + "/" + encodeURIComponent(modelData.basename)
                                         exportPicker.open()
                                     }
+                                }
+                                IconButton {
+                                    objectName: "moveAttachment" + index
+                                    visible: canAttach
+                                    enabled: !documents.busy
+                                    text: "Move to folder"
+                                    symbol: "folder"
+                                    onClicked: folderChooser.choose(index, modelData.name)
                                 }
                                 IconButton {
                                     visible: canAttach

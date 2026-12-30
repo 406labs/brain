@@ -1,9 +1,11 @@
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <algorithm>
 #include <brain/database.h>
+#include <brain/documents.h>
 #include <brain/learning.h>
 #include <brain/notechecks.h>
 #include <brain/store.h>
@@ -194,6 +196,103 @@ class CliTest : public QObject
         QCOMPARE(file.readAll().count('\n'), 1);
     }
 #endif
+    void documentFiles()
+    {
+        QVERIFY(call({"--help"}).contains("brain files list [ID] | add ID PATH..."));
+        env.remove("CODEX_THREAD_ID");
+        QString note;
+        {
+            Database db;
+            QVERIFY(db.open(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+            QList<Document> papers;
+            for (const QString name : {"Legal/Contracts/Lease.txt", "Legal/Taxes/2026.txt", "Will.txt"}) {
+                Document d;
+                d.name = name;
+                d.text = name;
+                d.bytes = name.toUtf8();
+                d.digest = QCryptographicHash::hash(d.bytes, QCryptographicHash::Sha256).toHex();
+                papers << d;
+            }
+            MemoryFields fields;
+            fields.title = "Legal documentation";
+            fields.body = "Signed papers.";
+            fields.area = "general";
+            const auto saved = Documents(db).save("", 0, fields, {}, papers);
+            QVERIFY2(saved, qPrintable(saved.message()));
+            note = saved->id;
+        }
+        const auto names = [&] {
+            QStringList list;
+            for (const auto &row : json({"files", "list", note}).array())
+                list << row.toObject()["name"].toString();
+            return list;
+        };
+        const auto collections = json({"files", "list"}).array();
+        QCOMPARE(collections.size(), 1);
+        QCOMPARE(collections[0].toObject()["collection"].toString(), note);
+        QCOMPARE(collections[0].toObject()["files"].toInt(), 3);
+        QVERIFY(call({"files", "list"}).contains("Legal documentation  (3 files)"));
+
+        // An agent sees no names until it says what the user asked for.
+        env.insert("CODEX_THREAD_ID", "test-thread");
+        call({"files", "list", note}, 3);
+        QVERIFY(!error.contains("Will"));
+        call({"files", "move", note, "Will.txt", "--folder", "Taxes"}, 3);
+        call({"files", "list", note, "--on-behalf", " "}, 3);
+        QCOMPARE(json({"files", "list", note, "--on-behalf", "file the will"}).array().size(), 3);
+        env.insert("CLAUDECODE", "1"); // nested harnesses hide which agent it is, not that it is one
+        call({"files", "list", note}, 3);
+        env.remove("CLAUDECODE");
+        env.remove("CODEX_THREAD_ID");
+
+        call({"files", "move", note, "Will.txt"}, 2);
+        call({"files", "move", note, "Nope.txt", "--folder", "Taxes"}, 1);
+        call({"files", "move", note, "Will.txt", "--folder", "Estate"}, 1);
+        QVERIFY(error.contains("Legal/Taxes") && error.contains("--create"));
+        QVERIFY(names().contains("Will.txt"));
+        auto moved = json({"files", "move", note, "Will.txt", "--folder", "Estate", "--create"}).array();
+        QCOMPARE(moved.size(), 1);
+        QCOMPARE(moved[0].toObject()["name"].toString(), "Legal/Estate/Will.txt");
+        const auto number = QString::number(moved[0].toObject()["file"].toInteger());
+        json({"files", "move", note, number, "--folder", "Taxes"});
+        QVERIFY(names().contains("Legal/Taxes/Will.txt"));
+#ifdef Q_OS_MACOS
+        // Text is read by the app, so only the bundled command can add. Reached through a link, as installed.
+        call({"files", "add", note, "x.txt"}, 1);
+        const auto link = env.value("BRAIN_DATA_DIR") + "/../bin/bundled";
+        QVERIFY(QFile::link(QFileInfo(WINDOW_PATH).absolutePath() + "/brain-cli", link));
+        env.remove("QT_QPA_PLATFORM");
+        const auto add = [&](QStringList args, int expected = 0) {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(tmp.path());
+            p.start(link, QStringList{"files", "add", note} + args << "--json");
+            const bool finished = p.waitForFinished(30000);
+            error = p.readAllStandardError();
+            if (!finished || p.exitCode() != expected)
+                QTest::qFail(qPrintable("add exit " + QString::number(p.exitCode()) + " " + error), __FILE__, __LINE__);
+            return QJsonDocument::fromJson(p.readAllStandardOutput()).array();
+        };
+        write(tmp.filePath("papers/Deed.html"), "<p>Orchard <b>boundary</b></p>");
+        write(tmp.filePath("papers/Permit.md"), "Fence permit");
+        write(tmp.filePath("papers/tool.bin"), "binary");
+        add({"papers/Deed.html", "papers/missing.txt", "--folder", "Contracts"}, 1);
+        QCOMPARE(names().size(), 3);
+        auto added = add({"papers/Deed.html", "papers/tool.bin", "--folder", "contracts"});
+        QCOMPARE(added.size(), 1);
+        QCOMPARE(added[0].toObject()["name"].toString(), "Legal/Contracts/Deed.html");
+        QVERIFY(added[0].toObject()["searchable"].toBool());
+        QVERIFY(error.contains("unsupported"));
+        QCOMPARE(add({"papers/Permit.md"})[0].toObject()["name"].toString(), "Legal/Permit.md");
+        add({"papers/Permit.md"}, 1);
+        QVERIFY(error.contains("already attached"));
+        Database db;
+        QVERIFY(db.open(env.value("BRAIN_DATA_DIR") + "/brain.db"));
+        QCOMPARE(Documents(db).search("orchard boundary")->size(), 1);
+        QCOMPARE(Store(db).get(note)->body, "Signed papers.");
+        QCOMPARE(Store(db).get(note)->sensitivity, Sensitivity::Sealed);
+#endif
+    }
     void savePolicy()
     {
         for (auto policy : {"routine", "auto", "review"}) {

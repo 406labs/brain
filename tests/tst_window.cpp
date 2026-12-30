@@ -421,6 +421,124 @@ class WindowTest : public QObject
         QTRY_VERIFY(!draft.busy());
         QVERIFY(draft.rows().isEmpty());
     }
+    void folderNames()
+    {
+        const QStringList names{"Legal/Contracts/Lease.pdf", "Legal/Old/Taxes/2019.pdf", "Legal/Taxes/2026.pdf", "Loose.pdf"};
+        QCOMPARE(folders::all(names), QStringList({"Legal", "Legal/Contracts", "Legal/Old", "Legal/Old/Taxes", "Legal/Taxes"}));
+        QCOMPARE(folders::top(names), "Legal");
+        QCOMPARE(folders::top(names + QStringList{"Other/a.txt"}), "");
+        const auto find = [&](QString wanted, bool create = false) { return folders::resolve(names, wanted, create); };
+        QCOMPARE(*find("Legal/Contracts"), "Legal/Contracts");
+        QCOMPARE(*find(" contracts/ "), "Legal/Contracts");
+        QCOMPARE(*find("Legal/Taxes"), "Legal/Taxes");
+        QCOMPARE(*find("/"), "");
+        QVERIFY(find("Taxes").outcome().isConflict());
+        QCOMPARE(find("Permits").code(), ResultCode::NotFound);
+        QCOMPARE(find("Contracts/2026").code(), ResultCode::NotFound);
+        QCOMPARE(*find("Permits", true), "Legal/Permits");
+        QCOMPARE(*find("Contracts/2026", true), "Legal/Contracts/2026");
+        QCOMPARE(*folders::resolve({"Loose.pdf"}, "Permits", true), "Permits");
+        for (auto bad : {"../up", "Legal/..", ".hidden", "a\x01" "b"})
+            QVERIFY(!find(bad, true));
+    }
+    void moveToFolder()
+    {
+        TestStore f;
+        QVERIFY(f.opened);
+        Documents documents(f.db);
+        const auto file = [](QString name) {
+            Document d;
+            d.name = name;
+            d.text = name;
+            d.bytes = name.toUtf8();
+            d.digest = QCryptographicHash::hash(d.bytes, QCryptographicHash::Sha256).toHex();
+            return d;
+        };
+        auto fields = draft("Papers for the garden.", "general");
+        fields.title = "Garden papers";
+        fields.sensitivity = Sensitivity::Private;
+        const auto note = documents.save("", 0, fields, {}, {file("Garden/Permits/Fence.txt"), file("Garden/Water.txt"),
+                                                             file("Lease.txt"), file("Addendum.txt")});
+        VERIFY_OK(note);
+        QCOMPARE(documents.collections()->value(note->id).root, "");
+        const auto id = [&](int row) { return documents.list(note->id)->at(row).id; };
+        const auto name = [&](int row) { return documents.list(note->id)->at(row).name; };
+
+        // The note, its revision and the privacy its owner chose stay as they were.
+        VERIFY_OK(documents.move(note->id, {id(2)}, "Garden/Permits"));
+        QCOMPARE(name(2), "Garden/Permits/Lease.txt");
+        QCOMPARE(f.store->get(note->id)->rev, note->rev);
+        QCOMPARE(f.store->get(note->id)->sensitivity, Sensitivity::Private);
+        QCOMPARE(documents.search("permits lease")->size(), 1);
+        QVERIFY(!documents.move(note->id, {id(3), 9999}, "Garden"));
+        QCOMPARE(name(3), "Addendum.txt");
+
+        Window w;
+        QVERIFY(w.open());
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("brain", &w);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto root = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        root->resize(990, 650);
+        QVERIFY(QTest::qWaitForWindowExposed(root));
+        QVERIFY(QMetaObject::invokeMethod(root, "openMemory", Q_ARG(QVariant, QVariant(note->id))));
+        root->setProperty("editing", true);
+        const auto click = [&](const QString &object) {
+            QTRY_VERIFY(visualItem(root, object) && visualItem(root, object)->isVisible());
+            auto item = visualItem(root, object);
+            QTest::mouseClick(root, Qt::LeftButton, Qt::NoModifier, item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        auto list = visualItem(root, "attachmentList");
+        QVERIFY(list);
+        QTRY_COMPARE(list->property("count").toInt(), 4);
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtEnd"));
+        QTest::qWait(50);
+        auto chooser = root->findChild<QObject *>("folderChooser");
+        QVERIFY(chooser);
+        click("moveAttachment3");
+        QTRY_VERIFY(chooser->property("opened").toBool());
+        const auto dir = qEnvironmentVariable("BRAIN_SETTINGS_SHOTS");
+        if (!dir.isEmpty()) {
+            QTest::qWait(200);
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath("folderChooser.png")));
+        }
+        click("chooseFolder1");
+        QTRY_VERIFY(!chooser->property("visible").toBool());
+        QCOMPARE(w.documents()->rows()[3].toMap()["name"].toString(), "Garden/Permits/Addendum.txt");
+        QCOMPARE(name(3), "Addendum.txt"); // nothing changes until Save
+
+        QVERIFY(list->property("contentY").toReal() > 0); // still where the file was
+        click("moveAttachment3");
+        QTRY_VERIFY(chooser->property("opened").toBool());
+        auto field = visualItem(root, "newFolder");
+        QVERIFY(field);
+        field->setProperty("text", "../up");
+        click("createFolder");
+        QVERIFY(!chooser->property("problem").toString().isEmpty());
+        field->setProperty("text", "Leases/2026");
+        click("createFolder");
+        QTRY_VERIFY(!chooser->property("visible").toBool());
+        if (!dir.isEmpty()) {
+            QTest::qWait(200);
+            QVERIFY(root->grabWindow().save(QDir(dir).filePath("folderMoved.png")));
+        }
+        QVERIFY(QMetaObject::invokeMethod(root, "perform", Q_ARG(QVariant, QVariant("save"))));
+        QCOMPARE(name(3), "Garden/Leases/2026/Addendum.txt");
+        QCOMPARE(documents.collections()->value(note->id).root, "Garden");
+
+        // A loose file added to a saved collection joins its top folder.
+        const auto path = f.env.root() + "/Receipt.txt";
+        QFile receipt(path);
+        QVERIFY(receipt.open(QIODevice::WriteOnly));
+        receipt.write("Paid");
+        receipt.close();
+        DocumentDraft draft(f.db);
+        draft.reset(note->id);
+        draft.add({QUrl::fromLocalFile(path)});
+        QTRY_VERIFY(!draft.busy());
+        QCOMPARE(draft.rows().last().toMap()["name"].toString(), "Garden/Receipt.txt");
+    }
     void documentCollections()
     {
         TestStore f;
