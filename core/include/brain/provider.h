@@ -26,6 +26,7 @@ const QList<Provider> &providers();
 const Provider *providerFor(const QString &id);
 QStringList providerIds();
 QString detectedAgent();
+bool insideAgent(); // also true when nested harnesses make the agent ambiguous
 inline const QString defaultAgent = QStringLiteral("codex");
 // One launchd job runs learning for every agent, so Login Items shows one entry.
 // It keeps the label the Codex job had; older builds also installed the legacy ones.

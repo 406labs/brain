@@ -16,6 +16,7 @@
 #include <brain/audit.h>
 #include <brain/backup.h>
 #include <brain/database.h>
+#include <brain/documents.h>
 #include <brain/batches.h>
 #include <brain/exporter.h>
 #include <brain/imports.h>
@@ -50,6 +51,10 @@ const QMap<QString, QString> usage{
     {"inbox", "list [--area A] [--agent NAME] [--batch KEY] | show ID | accept ID... | accept --all|--batch KEY "
               "[--area A] [--agent NAME] — accept takes [--reviewed] [--on-behalf WHY] | reject ID... [--reason R] | "
               "undo BATCH"},
+    {"files", "list [ID] | add ID PATH... [--folder FOLDER] [--create] | move ID FILE... --folder FOLDER [--create] "
+              "(documents attached to a note, and their folders; list alone shows the collections. FILE is a number or name "
+              "from the list, FOLDER / is no folder, and --create makes a new one. Adding seals the note. "
+              "Agents pass --on-behalf WHY, only once the user has asked)"},
     {"scope", "list | add PATTERN --allow LIST [--deny LIST] [--allow-private] | remove ID | test DIR | share-pair DIR | unshare-pair DIR"},
     {"checks", "[status|on|off] [--cwd DIR|--all] | recommend CHECK --keep ID|both|none --why TEXT [--agent NAME] [--cwd DIR] (findings, and suggestions that resemble or change a saved note; advice for the user, who decides in Activity)"},
     {"audit", "[--auto|--suggestions] (prints the prompt for a strong agent) | overview [--private] | suggestions | history | notes [--area AREA] [--private] | "
@@ -95,7 +100,7 @@ struct Args {
     explicit Args(QStringList rest)
     {
         const QStringList flags{"private", "allow-private", "all", "force", "dry-run", "json", "reviewed", "auto",
-                                "suggestions"};
+                                "suggestions", "create"};
         while (!rest.isEmpty()) {
             QString w = rest.takeFirst();
             if (w == "--") {
@@ -291,6 +296,121 @@ QJsonValue inbox(Args &a, Store &store, Database &db)
     return results;
 }
 
+QString plural(int n, const QString &noun) { return QString("%1 %2%3").arg(n).arg(noun, n == 1 ? "" : "s"); }
+Array fileRows(const QList<Document> &files, const QMap<qint64, QString> &before = {})
+{
+    Array rows;
+    for (const auto &file : files)
+        if (before.value(file.id) != file.name)
+            rows.append(Object{{"file", file.id}, {"name", file.name}, {"size", file.size}, {"searchable", file.searchable}});
+    return rows;
+}
+// PDFs and images are read with system frameworks that only the app links.
+void attachWithApp(const Object &request)
+{
+    // `brain` on PATH is a link into the bundle, which NSBundle does not follow.
+    const auto tools = QFileInfo(QCoreApplication::applicationFilePath()).canonicalPath();
+    const auto app = tools + "/Brain";
+    if (!tools.endsWith(".app/Contents/MacOS") || !QFileInfo(app).isExecutable())
+        throw Outcome::error("Adding files needs the brain command inside the Brain app. You can also attach them in the window.");
+    QProcess reader;
+    reader.start(app, {"--attach-files"});
+    if (!reader.waitForStarted(5000))
+        throw Outcome::error("Could not start Brain to read the files.");
+    reader.write(QJsonDocument(request).toJson(QJsonDocument::Compact));
+    reader.closeWriteChannel();
+    // Text recognition on a long scan is slow. Nothing is saved until every file is read.
+    if (!reader.waitForFinished(20 * 60 * 1000)) {
+        reader.kill();
+        reader.waitForFinished();
+        throw Outcome::error("Reading the files took too long. Nothing was added.");
+    }
+    const auto reply = QJsonDocument::fromJson(reader.readAllStandardOutput()).object();
+    if (reader.exitStatus() != QProcess::NormalExit || reader.exitCode() || reply.isEmpty())
+        throw Outcome::error(reply["error"].toString("Brain could not read the files. Nothing was added."));
+    if (const auto notice = reply["notice"].toString(); !notice.isEmpty())
+        QTextStream(stderr) << notice << '\n';
+}
+QJsonValue filesCommand(Args &a, Database &db, Store &s)
+{
+    const auto op = a.pop();
+    require(op == "list" || op == "add" || op == "move");
+    a.allow(op == "list" ? QStringList{"on-behalf"} : QStringList{"on-behalf", "folder", "create"});
+    require((op != "move" && !a.has("create")) || a.has("folder"));
+    // File names can say as much as a sealed note, so an agent only sees them on request.
+    if (a.has("on-behalf"))
+        check(checkOnBehalf(a.opt("on-behalf")));
+    else if (insideAgent())
+        throw Outcome::rejected(RejectReason::Validation,
+                                "File names are kept from agents. If the user asked you to manage their files, "
+                                "pass --on-behalf \"what they asked for\".");
+    Documents documents(db);
+    if (op == "list" && a.words.isEmpty()) {
+        const auto collections = take(documents.collections());
+        Array rows;
+        for (auto it = collections.begin(); it != collections.end(); ++it) {
+            const auto m = take(s.get(it.key()));
+            if (m.status == MemoryStatus::Active)
+                rows.append(Object{{"collection", m.id}, {"name", m.activityTitle()}, {"files", it->count},
+                                   {"sensitivity", toText(m.sensitivity)}});
+        }
+        return rows;
+    }
+    const auto id = a.pop();
+    const auto memory = take(s.get(id));
+    const auto files = take(documents.list(id));
+    if (op == "list") {
+        require(a.words.isEmpty());
+        return fileRows(files);
+    }
+    require(!a.words.isEmpty());
+    if (memory.status != MemoryStatus::Active)
+        throw Outcome::rejected(RejectReason::InvalidState, "Restore this note before changing its files.");
+    QMap<qint64, QString> before;
+    for (const auto &file : files)
+        before.insert(file.id, file.name);
+    QString folder;
+    if (a.has("folder")) {
+        const auto found = folders::resolve(before.values(), a.opt("folder"), a.has("create"));
+        if (!found && found.code() == ResultCode::NotFound)
+            throw Outcome::notFound(found.message() + " Add --create to make it.");
+        folder = take(found);
+    }
+    if (op == "move") {
+        QList<qint64> ids;
+        for (const auto &word : a.words) {
+            QList<qint64> matches;
+            for (const auto &file : files) {
+                if (QString::number(file.id) == word || file.name == word) {
+                    matches = {file.id};
+                    break;
+                }
+                if (file.name.section('/', -1) == word)
+                    matches << file.id;
+            }
+            if (matches.isEmpty())
+                throw Outcome::notFound("No file " + word + " in this note.");
+            if (matches.size() > 1)
+                throw Outcome::conflict("Several files are named " + word + ". Use the number from brain files list " + id + ".");
+            if (!ids.contains(matches.first()))
+                ids << matches.first();
+        }
+        check(documents.move(id, ids, folder));
+    } else {
+        Array paths;
+        for (const auto &word : a.words) {
+            if (!QFileInfo::exists(word))
+                throw Outcome::notFound("Can't find " + word + ". Nothing was added.");
+            paths.append(QFileInfo(word).absoluteFilePath());
+        }
+        Object request{{"memory", id}, {"paths", paths}};
+        if (a.has("folder"))
+            request["folder"] = folder;
+        attachWithApp(request);
+    }
+    return fileRows(take(documents.list(id)), before);
+}
+
 Memory visible(Store &s, const ScopeDecision &scope, const QString &id)
 {
     auto m = s.getForAgent(id, scope.allowPrivate);
@@ -440,11 +560,13 @@ QJsonValue run(QString cmd, Args &a)
     }
     const auto paths = Paths::fromEnvironment();
     Database db;
-    bool read = cmd == "search" || cmd == "get" || part == "overview" || part == "notes" || part == "suggestions" || part == "history" ||
+    bool read = (cmd == "files" && a.words.value(0) == "list") || cmd == "search" || cmd == "get" || part == "overview" || part == "notes" || part == "suggestions" || part == "history" ||
                 ((cmd == "reconcile" || cmd == "privacy") && a.has("dry-run"));
     check(db.open(paths.databasePath(), {read ? Database::Mode::ReadOnly : Database::Mode::ReadWrite, 3000}));
     Store s(db);
     Scopes scopes(db);
+    if (cmd == "files")
+        return filesCommand(a, db, s);
     if (cmd == "audit") {
         a.pop();
         if (part == "overview" || part == "notes") {
@@ -856,6 +978,10 @@ QString line(const Object &o)
 {
     if (o.contains("prompt"))
         return o["prompt"].toString().trimmed();
+    if (o.contains("collection"))
+        return o["collection"].toString() + "  " + o["name"].toString() + "  (" + plural(o["files"].toInt(), "file") + ")";
+    if (o.contains("file"))
+        return QString::number(o["file"].toInteger()) + "  " + o["name"].toString();
     if (o.contains("message")) {
         const auto flags = o["flags"].toVariant().toStringList();
         return o["id"].toString() + " " + o["message"].toString() +
@@ -935,7 +1061,7 @@ int main(int argc, char **argv)
                                              providerFor(agent) ? agent : QString("cli"), RecallTrigger::Explicit, hits,
                                              text.toUtf8().size()});
         }
-        if ((cmd == "user" && args.value(0) != "history") || (cmd == "inbox" && (args.value(0) == "accept" || args.value(0) == "undo")) ||
+        if ((cmd == "user" && args.value(0) != "history") || (cmd == "files" && args.value(0) == "add") || (cmd == "inbox" && (args.value(0) == "accept" || args.value(0) == "undo")) ||
             (cmd == "audit" && args.value(0) == "apply" && !args.contains("--dry-run"))) {
             Database db;
             if (db.open(Paths::fromEnvironment().databasePath())) {

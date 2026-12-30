@@ -6,6 +6,81 @@
 #include <cmath>
 
 namespace brain {
+namespace folders {
+namespace {
+QString key(const QString &path) { return path.normalized(QString::NormalizationForm_C).toCaseFolded(); }
+} // namespace
+
+QStringList all(const QStringList &names)
+{
+    QStringList out;
+    for (const auto &name : names)
+        for (auto path = name.section('/', 0, -2); !path.isEmpty(); path = path.section('/', 0, -2))
+            if (!out.contains(path))
+                out << path;
+    std::sort(out.begin(), out.end(), [](const QString &a, const QString &b) {
+        return QString::localeAwareCompare(a, b) < 0;
+    });
+    return out;
+}
+
+QString top(const QStringList &names)
+{
+    QString shared;
+    for (const auto &name : names) {
+        if (!name.contains('/'))
+            continue;
+        const auto first = name.section('/', 0, 0);
+        if (!shared.isEmpty() && shared != first)
+            return {};
+        shared = first;
+    }
+    return shared;
+}
+
+Result<QString> resolve(const QStringList &names, const QString &wanted, bool create)
+{
+    QStringList parts;
+    for (const auto &part : wanted.normalized(QString::NormalizationForm_C).split('/')) {
+        const auto name = part.simplified();
+        if (name.isEmpty())
+            continue;
+        if (name.startsWith('.') || name.size() > 120 ||
+            std::any_of(name.begin(), name.end(), [](QChar c) { return !c.isPrint(); }))
+            return Outcome::rejected(RejectReason::Validation, "Choose another folder name.");
+        parts << name;
+    }
+    if (parts.isEmpty())
+        return QString();
+    if (parts.size() > 16)
+        return Outcome::rejected(RejectReason::Validation, "That folder is nested too deeply.");
+    const auto existing = all(names);
+    // A new folder can sit inside an existing one that was named by its end alone.
+    for (int n = parts.size(); n > 0; --n) {
+        const auto path = key(parts.mid(0, n).join('/'));
+        QStringList matches;
+        for (const auto &folder : existing) {
+            if (key(folder) == path) {
+                matches = {folder};
+                break;
+            }
+            if (key(folder).endsWith('/' + path))
+                matches << folder;
+        }
+        if (matches.size() > 1)
+            return Outcome::conflict("Several folders match. Give the full path: " + matches.join(", ") + ".");
+        if (matches.size() == 1)
+            return (matches + parts.mid(n)).join('/');
+        if (!create)
+            return Outcome::notFound("No folder named " + parts.join('/') + ". " +
+                                     (existing.isEmpty() ? QString("There are no folders yet.")
+                                                         : "Folders: " + existing.join(", ") + "."));
+    }
+    const auto shared = top(names);
+    return (shared.isEmpty() ? parts : QStringList{shared} + parts).join('/');
+}
+} // namespace folders
+
 Result<bool> Documents::hasFiles(const QString &memoryId)
 {
     auto q = db.prepare("SELECT EXISTS(SELECT 1 FROM documents WHERE memory_id=?)");
@@ -204,5 +279,37 @@ Result<Memory> Documents::save(const QString &memoryId, int rev, MemoryFields fi
     }
     BRAIN_TRY(tx.commit());
     return saved;
+}
+
+Outcome Documents::move(const QString &memoryId, const QList<qint64> &ids, const QString &folder)
+{
+    Transaction tx(db);
+    BRAIN_TRY(tx.status());
+    const auto memory = Store(db).get(memoryId);
+    if (!memory)
+        return memory.outcome();
+    auto files = list(memoryId);
+    if (!files)
+        return files.outcome();
+    QMap<qint64, QString> original;
+    int found = 0;
+    for (auto &file : files.value()) {
+        original.insert(file.id, file.name);
+        if (!ids.contains(file.id))
+            continue;
+        ++found;
+        const auto base = file.name.section('/', -1);
+        file.name = folder.isEmpty() ? base : folder + '/' + base;
+    }
+    if (found != ids.size())
+        return Outcome::notFound("File no longer available.");
+    // save() would otherwise reseal the memory and rewrite a blank note.
+    MemoryFields same;
+    same.body = memory->body;
+    same.sensitivity = memory->sensitivity;
+    const auto saved = save(memoryId, memory->rev, same, original, *files);
+    if (!saved)
+        return saved.outcome();
+    return tx.commit();
 }
 } // namespace brain

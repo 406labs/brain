@@ -47,11 +47,24 @@ Choose **New memory** or drop files or folders onto the library. Add a title and
 
 Search returns a separate result for each matching document. Open a result to read the extracted text, jump to a matching passage when available or save a copy of the original. Brain suggests up to three related files within the collection using the folder, filenames and a sample of the extracted text. Connections are computed locally. They can be approximate. File results and links stay in the app.
 
+Files can move between folders. Open the collection, choose **Edit**, then the folder icon on a file's row. Pick a folder or type a new one, then save. A loose file added to a saved collection starts in its top folder.
+
+From the terminal:
+
+```sh
+brain files list                                       # collections and their IDs
+brain files list ID                                    # files, with their folders
+brain files add ID ~/Downloads/Lease.pdf --folder Contracts
+brain files move ID Lease.pdf --folder Taxes/2026 --create
+```
+
+`--folder` takes a full path or just its end. `--create` allows a new folder. `add` needs the command bundled with the app and follows the limits below. To have an agent do this, ask it to. File names stay hidden from agents unless they pass `--on-behalf` with what you asked for. That flag relies on the agent being honest and isn't a security boundary.
+
 Use the folder icon beside **Attach files** or drag a folder into the editor. Brain retains searchable paths such as `Records/2026/Receipt.pdf`. To extend an existing memory, open it and choose **Edit** first. Brain skips hidden items, links, app bundles and unsupported files. Identical contents share one copy per memory. Older attachments without paths appear together at the top level. Dropping their parent folder in Edit adds paths when names and contents match. Check the count and any skipped files before saving. Stop reading keeps completed files in the draft. Cancel discards the draft.
 
 **Attach files** accepts PDF, PNG, JPEG, plain text, Markdown, CSV, JSON and HTML. Choose up to 64 files, 20 MiB each and 64 MiB total per memory. Saving keeps a local copy. Changes to the originals do not sync. Use **View text** to check what Brain can search and the download button to save a copy. To remove a file, edit the memory, remove the attachment and save. Archiving keeps the attachments.
 
-Adding a file sets the memory to **Sealed**. The app can search filenames and extracted text. Agents never receive the file index. While a file is attached, automatic recall skips the entire memory, including its title and note. If you change privacy, explicit agent searches and lookups can return the title and note under the new setting. A blank note uses filenames as its text. Sealing controls access through Brain. Files and their text are stored unencrypted in the local database and its backups. Attachments can contain secrets, so only attach files you want to keep there.
+Adding a file sets the memory to **Sealed**. The app can search filenames and extracted text. Agents never receive the file index, except names when you ask one to manage files with `brain files`. While a file is attached, automatic recall skips the entire memory, including its title and note. If you change privacy, explicit agent searches and lookups can return the title and note under the new setting. A blank note uses filenames as its text. Sealing controls access through Brain. Files and their text are stored unencrypted in the local database and its backups. Attachments can contain secrets, so only attach files you want to keep there.
 
 On macOS, Brain reads PDF text and uses on-device text recognition for images and PDF pages without text. Recognition can miss or misread words. **Name only** means no text was readable. **Partial text** indicates skipped pages or truncated text. Brain reads up to 100 PDF pages and indexes up to 250,000 characters per file. On other platforms, images and PDFs are searchable by name.
 

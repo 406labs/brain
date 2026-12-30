@@ -1,12 +1,18 @@
 #include "documentdraft.h"
 #include <QCryptographicHash>
 #include <QDirIterator>
+#include <QEventLoop>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLocale>
 #include <QSaveFile>
 #include <QTextDocument>
 #include <QThread>
 #include <algorithm>
+#include <brain/paths.h>
+#include <cstdio>
 
 using namespace brain;
 namespace {
@@ -226,7 +232,32 @@ QString DocumentDraft::message() const
     return busy() ? QString("Reading files on this device… %1 left").arg(remaining) : feedback;
 }
 
-void DocumentDraft::add(QList<QUrl> urls)
+QStringList DocumentDraft::names() const
+{
+    QStringList list;
+    for (const auto &file : files)
+        list << file.name;
+    return list;
+}
+
+QStringList DocumentDraft::folders() const { return brain::folders::all(names()); }
+
+QString DocumentDraft::move(int index, QString folder)
+{
+    if (busy() || index < 0 || index >= files.size())
+        return {};
+    const auto target = brain::folders::resolve(names(), folder, true);
+    if (!target)
+        return target.message();
+    auto &name = files[index].name;
+    const auto base = name.section('/', -1);
+    name = target->isEmpty() ? base : *target + '/' + base;
+    feedback.clear();
+    emit changed();
+    return {};
+}
+
+void DocumentDraft::add(QList<QUrl> urls, std::optional<QString> folder)
 {
     if (urls.isEmpty() || busy())
         return;
@@ -239,9 +270,16 @@ void DocumentDraft::add(QList<QUrl> urls)
         known.insert(file.digest, file.name);
         available -= file.size;
     }
-    auto thread = QThread::create([this, urls, known, available, token = generation]() mutable {
+    // A loose file would otherwise split a saved collection from its folder name.
+    const auto top = memoryId.isEmpty() ? QString() : brain::folders::top(original.values());
+    auto thread = QThread::create([this, urls, known, available, folder, top, token = generation]() mutable {
         Batch batch;
         batch.collect(urls);
+        for (auto &source : batch.inputs) {
+            const auto parent = folder ? *folder : source.name.contains('/') ? QString() : top;
+            if (!parent.isEmpty())
+                source.name.prepend(parent + '/');
+        }
         int left = batch.inputs.size();
         for (const auto &source : std::as_const(batch.inputs)) {
             if (!batch.error.isEmpty())
@@ -351,4 +389,48 @@ Result<Memory> DocumentDraft::save(QString id, int rev, MemoryFields fields)
     if (id != memoryId || busy())
         return Outcome::error("Wait for files to finish loading before saving.");
     return documents.save(id, rev, fields, original, files);
+}
+
+int attachFilesFromInput()
+{
+    const auto reply = [](const QJsonObject &result) {
+        const auto line = QJsonDocument(result).toJson(QJsonDocument::Compact) + '\n';
+        std::fwrite(line.constData(), 1, size_t(line.size()), stdout);
+        return result.contains("error") ? 1 : 0;
+    };
+    QFile input;
+    if (!input.open(stdin, QIODevice::ReadOnly))
+        return 1;
+    const auto request = QJsonDocument::fromJson(input.readAll()).object();
+    QList<QUrl> urls;
+    for (const auto &path : request["paths"].toArray())
+        urls << QUrl::fromLocalFile(path.toString());
+    const auto id = request["memory"].toString();
+    if (id.isEmpty() || urls.isEmpty())
+        return reply({{"error", "Nothing to attach."}});
+    Database db;
+    const auto opened = db.open(Paths::fromEnvironment().databasePath(), {Database::Mode::ReadWrite, 3000});
+    if (!opened)
+        return reply({{"error", opened.message()}});
+    const auto memory = Store(db).get(id);
+    if (!memory)
+        return reply({{"error", memory.message()}});
+    DocumentDraft draft(db);
+    draft.reset(id);
+    const auto before = draft.rows();
+    QEventLoop loop;
+    QObject::connect(&draft, &DocumentDraft::changed, &loop, [&] {
+        if (!draft.busy())
+            loop.quit();
+    });
+    draft.add(urls, request.contains("folder") ? std::optional<QString>(request["folder"].toString()) : std::nullopt);
+    if (draft.busy())
+        loop.exec();
+    if (draft.rows() == before)
+        return reply({{"error", draft.message().isEmpty() ? QString("Nothing to attach.") : draft.message()}});
+    MemoryFields fields;
+    fields.body = memory->body; // files alone leave the note as it is, but seal it
+    const auto notice = draft.message();
+    const auto saved = draft.save(id, memory->rev, fields);
+    return reply(saved ? QJsonObject{{"notice", notice}} : QJsonObject{{"error", saved.message()}});
 }

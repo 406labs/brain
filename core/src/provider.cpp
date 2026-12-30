@@ -1,5 +1,6 @@
 #include <brain/provider.h>
 #include <QDir>
+#include <algorithm>
 
 namespace brain
 {
@@ -42,12 +43,25 @@ QString Provider::home() const
     return qEnvironmentVariable(homeEnv.toLatin1().constData(), QDir::homePath() + "/." + id);
 }
 
+namespace {
+bool runsInside(const Provider &p)
+{
+    return p.markerEnv.isEmpty() ? !qEnvironmentVariableIsEmpty(p.sessionEnv.toLatin1().constData())
+                                 : qEnvironmentVariable(p.markerEnv.toLatin1().constData()) == "1";
+}
+} // namespace
+
+bool insideAgent()
+{
+    const auto &all = providers();
+    return !qEnvironmentVariableIsEmpty("BRAIN_AGENT") || std::any_of(all.begin(), all.end(), runsInside);
+}
+
 QString detectedAgent()
 {
     QString candidate;
     for (const auto &p : providers()) {
-        if (p.markerEnv.isEmpty() ? qEnvironmentVariableIsEmpty(p.sessionEnv.toLatin1().constData())
-                                  : qEnvironmentVariable(p.markerEnv.toLatin1().constData()) != "1")
+        if (!runsInside(p))
             continue;
         if (!candidate.isEmpty())
             return "cli"; // Ambiguous nested harness. Don't attribute another agent's session.

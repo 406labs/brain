@@ -8,6 +8,13 @@ int main(int argc, char **argv)
         core.setApplicationName("Brain");
         return postNotificationsFromInput();
     }
+    // Headless too, but reading HTML needs fonts, and those need a GUI application.
+    if (argc == 2 && qstrcmp(argv[1], "--attach-files") == 0) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        QGuiApplication reader(argc, argv);
+        reader.setApplicationName("Brain");
+        return attachFilesFromInput();
+    }
     QGuiApplication app(argc, argv);
     app.setApplicationName("Brain");
     Window window;
